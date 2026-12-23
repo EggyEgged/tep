@@ -1,0 +1,35 @@
+struct Log:
+    id: i32
+
+impl Drop for Log:
+    fn drop(&mut self):
+        print(self.id)
+
+fn fail() -> Result[(), i32]:
+    return Err(9)
+
+fn work() -> Result[(), i32]:
+    let first = Log(id=1)
+    let second = Log(id=2)
+    if true:
+        let third = Log(id=3)
+        fail()?
+    return Ok(())
+
+fn move_out() -> Log:
+    let first = Log(id=1)
+    let second = Log(id=2)
+    if true:
+        let third = Log(id=3)
+        return second
+    return first
+
+fn main():
+    match work():
+        case Err(n):
+            print(n)
+        case Ok(_):
+            panic("expected an error")
+    let owner = move_out()
+    print("returned")
+    drop(owner)

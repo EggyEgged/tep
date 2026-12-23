@@ -1,0 +1,19 @@
+struct Pair[A, B]:
+    first: A
+    second: B
+
+impl[A, B] Pair[A, B]:
+    fn swap(self) -> Pair[B, A]:
+        return Pair(first=self.second, second=self.first)
+
+fn identity[T](value: T) -> T:
+    return value
+
+fn main():
+    var x = 12
+    let y = 34
+    let p = Pair(first=&x, second=&y)
+    let result = p.swap().first
+    x += 1
+    print(result)
+    print(identity(&x))

@@ -1,0 +1,17 @@
+struct Views['a, 'b]:
+    first: &'a i32
+    second: &'b i32
+
+fn first['x, 'y](pair: Views['x, 'y]) -> &'x i32:
+    return pair.first
+
+fn main():
+    let x = 18
+    var y = 24
+    let view = first(Views(first=&x, second=&y))
+    y += 1
+    var items: Vec[&i32] = []
+    items.push(view)
+    items.push(&y)
+    print(items[0])
+    print(items[1])

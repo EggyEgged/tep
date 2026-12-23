@@ -1,0 +1,360 @@
+use super::*;
+
+impl Parser<'_> {
+    pub(super) fn item(&mut self, context: Context) -> DResult<Item> {
+        let start = self.span();
+        let doc = self.doc();
+        let mut attrs: Vec<Attribute> = vec![];
+        while self.eat("@") {
+            let name = self.name()?;
+            if attrs.iter().any(|a| a.name.kind == name.kind) {
+                return Err(Diagnostic::new("E0103", name.span, "duplicate attribute"));
+            }
+            let value = match name.kind.as_str() {
+                "repr" => {
+                    self.require("(")?;
+                    let value = self.name()?;
+                    if !matches!(value.kind.as_str(), "C" | "u8" | "u16" | "u32" | "u64") {
+                        return Err(Diagnostic::new(
+                            "E0103",
+                            value.span,
+                            "unknown representation",
+                        ));
+                    }
+                    self.require(")")?;
+                    Some(value.kind)
+                }
+                "link" | "export" => {
+                    self.require("(")?;
+                    let value = self.take(Kind::Text, "a string")?.value().to_string();
+                    self.require(")")?;
+                    Some(value)
+                }
+                "non_exhaustive" => None,
+                _ => return Err(Diagnostic::new("E0103", name.span, "unknown attribute")),
+            };
+            self.nl()?;
+            attrs.push(Attribute { name, value });
+        }
+        let public = self.eat("pub");
+        let mut params = vec![];
+        let name;
+        let kind = if context == Context::Module && self.eat("import") {
+            let path = self.path()?;
+            name = if self.eat("as") {
+                self.name()?
+            } else {
+                path.last().unwrap().clone()
+            };
+            self.nl()?;
+            ItemKind::Import(path)
+        } else if context == Context::Module && !public && self.eat("test") {
+            let t = self.take(Kind::Text, "a test label")?;
+            name = Name::new(t.value().into(), t.span);
+            ItemKind::Test(self.block()?)
+        } else if context == Context::Module && self.eat("const") {
+            name = self.name()?;
+            self.require(":")?;
+            let ty = self.ty()?;
+            self.require("=")?;
+            let value = self.expr()?;
+            self.nl()?;
+            ItemKind::Constant(ty, value)
+        } else if self.eat("type") {
+            name = self.name()?;
+            let kind = match context {
+                Context::Module => {
+                    params = self.params()?;
+                    self.require("=")?;
+                    ItemKind::Alias(self.ty()?)
+                }
+                Context::Trait => ItemKind::Associated(None),
+                Context::Impl => {
+                    self.require("=")?;
+                    ItemKind::Associated(Some(self.ty()?))
+                }
+            };
+            self.nl()?;
+            kind
+        } else if context == Context::Module && self.eat("struct") {
+            name = self.name()?;
+            params = self.params()?;
+            self.start_suite()?;
+            let mut fields = vec![];
+            while !self.done() {
+                let doc = self.doc();
+                let public = self.eat("pub");
+                let name = self.name()?;
+                self.require(":")?;
+                let ty = self.ty()?;
+                self.nl()?;
+                fields.push(Field {
+                    name,
+                    ty,
+                    public,
+                    doc,
+                });
+            }
+            self.end_suite()?;
+            ItemKind::Struct(fields)
+        } else if context == Context::Module && self.eat("enum") {
+            name = self.name()?;
+            params = self.params()?;
+            self.start_suite()?;
+            let mut variants = vec![];
+            while !self.done() {
+                let doc = self.doc();
+                let name = self.name()?;
+                let fields = if self.eat("(") {
+                    if self.at(")") {
+                        return Err(self.expected("a payload type"));
+                    }
+                    self.comma_list(")", Self::ty)?
+                } else {
+                    vec![]
+                };
+                self.nl()?;
+                variants.push(Variant { name, fields, doc });
+            }
+            self.end_suite()?;
+            ItemKind::Enum(variants)
+        } else if context == Context::Module && self.eat("trait") {
+            name = self.name()?;
+            params = self.params()?;
+            self.start_suite()?;
+            let mut members = vec![];
+            while !self.done() {
+                members.push(self.item(Context::Trait)?);
+            }
+            self.end_suite()?;
+            ItemKind::Trait(members)
+        } else if context == Context::Module && !public && self.eat("impl") {
+            params = self.params()?;
+            let first = self.ty()?;
+            let (interface, target) = if self.eat("for") {
+                (Some(first), self.ty()?)
+            } else {
+                (None, first)
+            };
+            name = Name::new(format!("impl@{}", start.start), target.span);
+            self.start_suite()?;
+            let mut members = vec![];
+            if self.eat("pass") {
+                self.nl()?
+            } else {
+                while !self.done() {
+                    members.push(self.item(Context::Impl)?);
+                }
+            }
+            self.end_suite()?;
+            ItemKind::Impl {
+                interface,
+                target,
+                members,
+            }
+        } else {
+            let unsafe_ = context != Context::Trait && self.eat("unsafe");
+            let abi = if context == Context::Module && self.eat("extern") {
+                Some(
+                    self.take(Kind::Text, "a calling convention")?
+                        .value()
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            if !self.eat("fn") {
+                return Err(self.expected("a declaration"));
+            }
+            name = self.name()?;
+            params = self.params()?;
+            self.require("(")?;
+            let mut first = true;
+            let args = self.comma_list(")", |p| {
+                let receiver = std::mem::take(&mut first) && context != Context::Module;
+                if receiver && (p.at("self") || p.at("&")) {
+                    let start = p.span();
+                    let by_ref = p.eat("&");
+                    let life = if by_ref && p.is(Kind::Life) {
+                        Some(p.bump().raw.clone())
+                    } else {
+                        None
+                    };
+                    let mutable = by_ref && p.eat("mut");
+                    let span = p.span();
+                    p.require("self")?;
+                    let mut ty = Type::named(Name::new("Self".into(), span));
+                    if by_ref {
+                        ty = Type::new(TypeKind::Ref(life, mutable, Box::new(ty)), p.since(start))
+                    }
+                    Ok((Name::new("self".into(), span), ty))
+                } else {
+                    let name = p.name()?;
+                    p.require(":")?;
+                    Ok((name, p.ty()?))
+                }
+            })?;
+            let output = if self.eat("->") {
+                self.ty()?
+            } else {
+                Type::unit(self.span())
+            };
+            let body = if (abi.is_some() || context == Context::Trait) && self.is(Kind::Nl) {
+                self.nl()?;
+                None
+            } else {
+                Some(self.block()?)
+            };
+            ItemKind::Function(Function {
+                args,
+                output,
+                body,
+                unsafe_,
+                abi,
+            })
+        };
+        for attr in &attrs {
+            let ok = match attr.name.kind.as_str() {
+                "repr" if attr.value.as_deref() == Some("C") => matches!(kind, ItemKind::Struct(_)),
+                "repr" | "non_exhaustive" => matches!(kind, ItemKind::Enum(_)),
+                "link" => {
+                    matches!(&kind,ItemKind::Function(f) if f.abi.is_some()&&f.body.is_none())
+                }
+                "export" => {
+                    matches!(&kind,ItemKind::Function(f) if f.abi.is_some()&&f.body.is_some())
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(Diagnostic::new(
+                    "E0103",
+                    attr.name.span,
+                    "attribute does not apply to this declaration",
+                ));
+            }
+        }
+        Ok(Item {
+            name,
+            public,
+            doc,
+            attrs,
+            params,
+            kind,
+            span: self.since(start),
+        })
+    }
+    fn params(&mut self) -> DResult<Vec<Generic>> {
+        if !self.eat("[") {
+            return Ok(vec![]);
+        }
+        if self.at("]") {
+            return Err(self.expected("a generic parameter"));
+        }
+        let mut types = false;
+        self.comma_list("]", |p| {
+            let mut bounds = vec![];
+            let name = if p.is(Kind::Life) && !types {
+                let t = p.bump();
+                Name::new(t.raw.clone(), t.span)
+            } else {
+                types = true;
+                let name = p.name()?;
+                if p.eat(":") {
+                    loop {
+                        bounds.push(p.ty_path()?);
+                        if !p.eat("+") {
+                            break;
+                        }
+                    }
+                }
+                name
+            };
+            Ok(Generic { name, bounds })
+        })
+    }
+    fn ty_path(&mut self) -> DResult<Type> {
+        let start = self.span();
+        let path = self.path()?;
+        let args = if self.eat("[") {
+            if self.at("]") {
+                return Err(self.expected("a type argument"));
+            }
+            let mut types = false;
+            self.comma_list("]", |p| {
+                let start = p.span();
+                if p.is(Kind::Life) && !types {
+                    return Ok(Type::new(TypeKind::Lifetime(p.bump().raw.clone()), start));
+                }
+                types = true;
+                if p.is(Kind::Name) && p.look(1).raw == "=" {
+                    let name = p.name()?;
+                    p.require("=")?;
+                    let ty = p.ty()?;
+                    return Ok(Type::new(
+                        TypeKind::Binding(name, Box::new(ty)),
+                        p.since(start),
+                    ));
+                }
+                p.ty()
+            })?
+        } else {
+            vec![]
+        };
+        Ok(Type::new(TypeKind::Path(path, args), self.since(start)))
+    }
+    pub(super) fn ty(&mut self) -> DResult<Type> {
+        self.nested(Self::ty_inner)
+    }
+    fn ty_inner(&mut self) -> DResult<Type> {
+        let start = self.span();
+        let kind = if self.eat("&") {
+            let life = if self.is(Kind::Life) {
+                Some(self.bump().raw.clone())
+            } else {
+                None
+            };
+            TypeKind::Ref(life, self.eat("mut"), Box::new(self.ty()?))
+        } else if self.eat("*") {
+            let mutable = self.eat("mut");
+            if !mutable {
+                self.require("const")?;
+            }
+            TypeKind::Raw(mutable, Box::new(self.ty()?))
+        } else if self.eat("[") {
+            let inner = Box::new(self.ty()?);
+            let size = if self.eat(";") {
+                let start = self.span();
+                let s = if self.is(Kind::Integer) {
+                    self.bump().raw.clone()
+                } else {
+                    dotted(&self.path()?)
+                };
+                Some(Name::new(s, self.since(start)))
+            } else {
+                None
+            };
+            self.require("]")?;
+            TypeKind::Array(inner, size)
+        } else if self.eat("(") {
+            let mut tys = vec![];
+            if !self.eat(")") {
+                tys.push(self.ty()?);
+                self.require(",")?;
+                tys.extend(self.comma_list(")", Self::ty)?);
+            }
+            TypeKind::Tuple(tys)
+        } else if self.eat("fn") {
+            self.require("(")?;
+            let args = self.comma_list(")", Self::ty)?;
+            self.require("->")?;
+            TypeKind::Function(args, Box::new(self.ty()?))
+        } else if self.eat("!") {
+            TypeKind::Never
+        } else if self.eat("dyn") {
+            TypeKind::Dyn(Box::new(self.ty_path()?))
+        } else {
+            return self.ty_path();
+        };
+        Ok(Type::new(kind, self.since(start)))
+    }
+}

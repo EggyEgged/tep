@@ -1,0 +1,8 @@
+fn main():
+    let s = String.from("one,,é,")
+    let parts = s.split(",")
+    print(parts.len())
+    print(parts[2])
+    print(s.replace(",", " / "))
+    print("éa".replace("", "-"))
+    print("abc".split("longer").len())

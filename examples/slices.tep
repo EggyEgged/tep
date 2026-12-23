@@ -1,0 +1,18 @@
+fn total(values: &[i32]) -> i64:
+    var sum: i64 = 0
+    for value in values:
+        sum += i64.from(*value)
+    return sum
+
+fn clamp_high(values: &mut [i32], limit: i32):
+    for value in values:
+        if *value > limit:
+            *value = limit
+
+fn main():
+    var scores: [i32; 3] = [12, 105, 74]
+    clamp_high(&mut scores, 100)
+    print(scores[1])
+    print(total(&scores))
+    let empty: [i32; 0] = []
+    print(total(&empty))

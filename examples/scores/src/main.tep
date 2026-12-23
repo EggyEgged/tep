@@ -1,0 +1,19 @@
+import std.fs
+import scores
+
+fn main() -> i32:
+    match fs.read_text("scores.txt"):
+        case Err(error):
+            eprint(error)
+            return 1
+        case Ok(text):
+            match scores.summarize(&text):
+                case Ok(report):
+                    print(f"{report.passing} of {report.count} passed")
+                    return 0
+                case Err(scores.Problem.Invalid(line)):
+                    eprint(f"line {line} needs an unsigned integer")
+                    return 2
+                case Err(scores.Problem.TooLarge(line)):
+                    eprint(f"line {line} exceeds 100")
+                    return 2

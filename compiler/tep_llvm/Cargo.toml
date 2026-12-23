@@ -1,0 +1,14 @@
+[package]
+name = "tep_llvm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tep_frontend.workspace = true
+tep_compiler.workspace = true
+tempfile.workspace = true
+anyhow.workspace = true

@@ -1,0 +1,29 @@
+pub struct Report:
+    pub count: usize
+    pub passing: usize
+
+pub enum Problem:
+    Invalid(usize)
+    TooLarge(usize)
+
+pub fn summarize(input: &str) -> Result[Report, Problem]:
+    var report = Report(count=0, passing=0)
+    var number: usize = 0
+
+    for raw in input.lines():
+        number += 1
+        let line = raw.trim()
+        if line.is_empty():
+            continue
+
+        match line.parse_u32():
+            case Ok(score):
+                if score > 100:
+                    return Err(Problem.TooLarge(number))
+                report.count += 1
+                if score >= 60:
+                    report.passing += 1
+            case Err(_):
+                return Err(Problem.Invalid(number))
+
+    return Ok(report)

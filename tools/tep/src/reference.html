@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{title}} · tep API</title>
+<style>
+:root{color-scheme:light dark;--ink:#1e2f33;--paper:#f9faf7;--tint:#edf3ee;--accent:#006a59;--line:#d6e3dd}
+@media(prefers-color-scheme:dark){:root{--ink:#eef1f1;--paper:#132020;--tint:#1a3031;--accent:#8ee0cb;--line:#37504d}}
+body{max-width:68rem;margin:0 auto;padding:3rem 6vw;background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif}
+header{border-bottom:1px solid var(--line)}h1,h2{line-height:1.2;letter-spacing:-.03em}
+main{display:grid;grid-template-columns:13rem minmax(0,1fr);gap:3rem}
+nav{padding-top:2rem;overflow-wrap:anywhere}a{display:block;text-decoration:none;padding:.3rem 0}a:hover{text-decoration:underline}
+article{border-bottom:1px solid var(--line);padding:1rem 0}article:target h2,a,code,header strong{color:var(--accent)}
+pre,code,a{font: .96rem/1.6 ui-monospace,monospace}pre{padding:1rem;overflow:auto;background:var(--tint);border-left:3px solid var(--accent)}
+p,code{white-space:pre-wrap;overflow-wrap:anywhere}small{float:right;margin-top:1.4rem;opacity:.7}div{padding-left:1rem}
+@media(max-width:45rem){main{display:block}a{display:inline-block;margin-right:1rem}}
+</style>
+<header><strong>tep / API reference</strong><h1>{{title}}</h1></header>
+<main><nav aria-label="Public declarations">{{index}}</nav><section>{{entries}}</section></main>
+</html>

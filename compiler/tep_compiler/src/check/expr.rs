@@ -1,0 +1,198 @@
+use super::*;
+impl Checker<'_> {
+    pub(super) fn expr(&mut self, e: &Expr, expected: Option<&Ty>) -> DResult<Local> {
+        let span = e.span;
+        if let Some(path) = e.path()
+            && self.lookup(&path).is_none()
+            && self.guard_storage(&path).is_none()
+        {
+            let key = self.world.canonical(&path, span);
+            if let Some(sig) = self.world.functions.get(&key) {
+                if sig.unsafe_
+                    || sig.import.is_some()
+                    || sig.export.is_some()
+                    || !sig.params.is_empty()
+                    || self.world.has_ref(&sig.output)
+                    || sig
+                        .inputs
+                        .iter()
+                        .any(|m| m.values().any(|l| l == "'static"))
+                {
+                    return Err(Diagnostic::new(
+                        "E0303",
+                        span,
+                        "expected a safe, non-generic tep function without a borrowed result or static input",
+                    ));
+                }
+                let ty = Ty::Fn(sig.args.clone(), Box::new(sig.output.clone()));
+                let id = self.value(ty, Rvalue::Function(key), span);
+                if let Some(t) = expected {
+                    self.expect(id, t, span)?
+                }
+                return Ok(id);
+            }
+            if matches!(
+                self.world.items.get(&key).map(|item| &item.kind),
+                Some(ItemKind::Constant(..))
+            ) {
+                let (ty, v) = self.world.constant(&key, span)?;
+                let id = self.constant_value(ty, v, span);
+                if let Some(t) = expected {
+                    self.expect(id, t, span)?
+                }
+                return Ok(id);
+            }
+        }
+        let id = match &e.kind {
+            ExprKind::Lit(l) => self.literal(l, span),
+            ExprKind::Format(parts) => self.format_text(parts, span)?,
+            ExprKind::Try(x) => self.propagate(x, span)?,
+            ExprKind::Name(name)
+                if self.lookup(name).is_none() && self.guard_storage(name).is_none() =>
+            {
+                self.constructor(name, None, expected, span)?
+                    .ok_or_else(|| unknown(name, span))?
+            }
+            ExprKind::Field(base, field) if self.is_static_path(e) => {
+                let path = self.world.canonical(&e.path().unwrap(), span);
+                if let Some(Ty::Int(n)) = Ty::primitive(&base.path().unwrap())
+                    && matches!(field.kind.as_str(), "MIN" | "MAX")
+                {
+                    let ptr = self.world.config.pointer_width;
+                    let v = if field.kind == "MIN" {
+                        n.min_bits(ptr)
+                    } else {
+                        n.max(ptr)
+                    };
+                    self.constant(Ty::Int(n), Constant::Int(v), span)
+                } else {
+                    self.constructor(&path, None, expected, span)?
+                        .ok_or_else(|| unknown(&path, span))?
+                }
+            }
+            ExprKind::Name(_) | ExprKind::Field(..) | ExprKind::Index(..) => {
+                let s = self.storage(e, true)?;
+                self.read_storage(s, span, expected)?
+            }
+            ExprKind::Unary(op, _) if op == "*" => {
+                let s = self.storage(e, true)?;
+                self.read_storage(s, span, expected)?
+            }
+            ExprKind::Unary(op, x) if op == "&" || op == "&mut" => {
+                self.borrow_expr(x, op == "&mut", expected, span)?
+            }
+            ExprKind::List(xs) => self.list(xs, expected, span)?,
+            ExprKind::Tuple(xs) => self.tuple(xs, expected, span)?,
+            ExprKind::Unary(op, x)
+                if op == "-" && matches!(&x.kind, ExprKind::Lit(Literal::Int(_))) =>
+            {
+                let ExprKind::Lit(Literal::Int(n)) = &x.kind else {
+                    unreachable!()
+                };
+                self.literal(&Literal::Int(format!("-{n}")), span)
+            }
+            ExprKind::Unary(op, x) => {
+                let value = self.expr(x, None)?;
+                let ty = self.ty(value);
+                self.value(ty, Rvalue::Unary(op.clone(), value), span)
+            }
+            ExprKind::Binary(op, a, b) if op == "and" || op == "or" => {
+                self.logical(op, a, b, span)?
+            }
+            ExprKind::Binary(op, a, b) => {
+                if op == ".." {
+                    return Err(Diagnostic::unsupported(span, "a range outside iteration"));
+                }
+                let left = self.expr(a, None)?;
+                let ty = self.ty(left);
+                let want = if matches!(op.as_str(), "<<" | ">>") {
+                    Ty::U32
+                } else {
+                    ty.clone()
+                };
+                let right = self.expr(b, Some(&want))?;
+                let out = if matches!(op.as_str(), "==" | "!=" | ">" | "<" | ">=" | "<=") {
+                    Ty::Bool
+                } else {
+                    ty
+                };
+                self.value(out, Rvalue::Binary(op.clone(), left, right), span)
+            }
+            ExprKind::Call(callee, args) => {
+                if let Some(chain) = super::iterate::chain(e) {
+                    self.pipeline(chain, None, span)?
+                } else {
+                    self.call(callee, args, expected, span)?
+                }
+            }
+            ExprKind::Closure(m, names, body) => self.closure(*m, names, body, expected, span)?,
+        };
+        if let Some(t) = expected {
+            self.expect(id, t, span)?;
+        }
+        Ok(id)
+    }
+    fn constant_value(&mut self, t: Ty, v: crate::constants::Value, span: Span) -> Local {
+        match v {
+            crate::constants::Value::Scalar(c) => self.constant(t, c, span),
+            crate::constants::Value::Fields(values) => {
+                let fields = if let Ty::Array(elem, n) = &t {
+                    vec![(**elem).clone(); *n]
+                } else {
+                    self.world.fields(&t)
+                };
+                let ids = fields
+                    .into_iter()
+                    .zip(values)
+                    .map(|(ty, val)| self.constant_value(ty, val, span))
+                    .collect();
+                self.value(t, Rvalue::Aggregate(None, ids), span)
+            }
+        }
+    }
+    pub(super) fn literal(&mut self, l: &Literal, span: Span) -> Local {
+        match l {
+            Literal::Int(s) | Literal::Float(s) => {
+                let class = if matches!(l, Literal::Int(_)) {
+                    Class::Integer
+                } else {
+                    Class::Float
+                };
+                let ty = self.inf.fresh(class, span);
+                self.value(ty, Rvalue::Number(s.clone()), span)
+            }
+            Literal::Text(s) => self.constant(Ty::text(), Constant::Text(s.clone()), span),
+            Literal::Bool(b) => self.constant(Ty::Bool, Constant::Bool(*b), span),
+            Literal::Char(c) => self.constant(Ty::Char, Constant::Char(*c), span),
+        }
+    }
+    fn logical(&mut self, op: &str, a: &Expr, b: &Expr, span: Span) -> DResult<Local> {
+        let is_or = op == "or";
+        let left = self.expr(a, Some(&Ty::Bool))?;
+        let rhs = self.new_block();
+        let end = self.new_block();
+        let result = self.constant(Ty::Bool, Constant::Bool(is_or), span);
+        self.end(if is_or {
+            Term::If(left, end, rhs)
+        } else {
+            Term::If(left, rhs, end)
+        });
+        self.current = rhs;
+        let right = self.expr(b, Some(&Ty::Bool))?;
+        self.set(result, Rvalue::Read(Place::new(right)), b.span);
+        self.jump(end);
+        self.current = end;
+        Ok(result)
+    }
+}
+pub(super) fn arity(found: usize, expected: usize, span: Span) -> DResult<()> {
+    if found == expected {
+        Ok(())
+    } else {
+        Err(Diagnostic::new(
+            "E0301",
+            span,
+            format!("expected {expected} arguments, found {found}"),
+        ))
+    }
+}

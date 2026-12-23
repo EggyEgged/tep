@@ -1,0 +1,5 @@
+fn main():
+    let port: Option[u16] = None
+    match port:
+        case Some(number):
+            print(number)

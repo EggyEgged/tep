@@ -1,0 +1,363 @@
+use tep_compiler::{Config, check};
+use tep_frontend::{Diagnostic, Sources, parser::frontend};
+fn checked(code: &str) -> Result<(), Diagnostic> {
+    let mut db = Sources::default();
+    db.add("ownership.tep", code);
+    let (m, errors) = frontend(&db[0]);
+    assert!(errors.is_empty(), "{code} {errors:?}");
+    check(
+        m,
+        Config {
+            executable: false,
+            ..Config::default()
+        },
+    )
+    .map(|_| ())
+    .map_err(|e| e[0].clone())
+}
+fn reject(code: &str, src: &str) -> Diagnostic {
+    let error = checked(src).expect_err(src);
+    assert_eq!(error.code, code, "{src} {error:?}");
+    error
+}
+const RECORD: &str = "struct Value:\n    n: i32\n";
+fn function(stmts: &str) -> String {
+    format!(
+        "{RECORD}fn run(flag: bool):\n    {}",
+        stmts.replace('\n', "\n    ")
+    )
+}
+#[test]
+fn move_joins_and_back_edges() {
+    for stmts in [
+        "let x = Value(n=1)\nlet y = x\nprint(x.n)",
+        "let x = Value(n=1)\nif flag:\n    drop(x)\nprint(x.n)",
+        "let x = Value(n=1)\nwhile flag:\n    print(x.n)\n    drop(x)",
+        "let x = Value(n=1)\nwhile flag:\n    if flag:\n        drop(x)\n        continue\n    print(x.n)",
+    ] {
+        let e = reject("E0401", &function(stmts));
+        assert!(!e.labels.is_empty());
+    }
+    checked(&function(
+        "let x = Value(n=1)\nif flag:\n    drop(x)\n    return\nprint(x.n)",
+    ))
+    .unwrap();
+    checked(&function(
+        "var x = Value(n=1)\ndrop(x)\nx = Value(n=2)\nprint(x.n)",
+    ))
+    .unwrap();
+}
+#[test]
+fn partial_moves() {
+    let s = format!(
+        "{RECORD}struct Pair:\n    a: Value\n    b: Value\nfn use_pair(p: Pair):\n    var q = p\n    let first = q.a\n    print(q.b.n)\n"
+    );
+    checked(&s).unwrap();
+    reject("E0401", &format!("{s}    drop(q)"));
+    checked(&format!("{s}    q.a = first\n    drop(q)")).unwrap();
+}
+#[test]
+fn disjoint_fields_overlapping_indices() {
+    checked(include_str!("../../../examples/points.tep")).unwrap();
+    let e = reject(
+        "E0410",
+        &function(
+            "var data: [i32; 2] = [0, 1]\nlet a = &mut data[0]\nlet b = &mut data[1]\n*a = 3\n*b = 2",
+        ),
+    );
+    assert!(e.labels.len() >= 2);
+    assert!(e.help.unwrap().contains("split"));
+}
+#[test]
+fn loans_end_at_last_use() {
+    checked(&function("var x = 2\nlet r = &x\nprint(*r)\nx += 1")).unwrap();
+    reject(
+        "E0410",
+        &function("var x = 2\nlet r = &x\nx += 1\nprint(*r)"),
+    );
+    reject(
+        "E0410",
+        &function("var x = 2\nlet r = &mut x\nprint(x)\n*r += 1"),
+    );
+    reject(
+        "E0410",
+        &function("var x = 2\nlet a = &mut x\nlet b = &*a\n*a = 4\nprint(b)"),
+    );
+    reject("E0402", &function("let x = 2\nlet a = &mut x"));
+    reject("E0402", &function("var x = 2\nlet a = &x\n*a = 4"));
+}
+#[test]
+fn regions() {
+    reject("E0411", "fn bad() -> &i32:\n    let x = 1\n    return &x");
+    reject("E0411", "fn bad(a: &i32, b: &i32) -> &i32:\n    return a");
+    reject(
+        "E0411",
+        "fn bad['a, 'b](a: &'a i32, b: &'b i32) -> &'a i32:\n    return b",
+    );
+    checked("fn choose['a](a: &'a i32, b: &'a i32, l: bool) -> &'a i32:\n    if l:\n        return a\n    return b").unwrap();
+    reject(
+        "E0411",
+        "fn id(a: &i32) -> &i32:\n    return a\nfn bad() -> &i32:\n    let x = 1\n    return id(&x)",
+    );
+    reject(
+        "E0411",
+        "fn bad(a: &i32):\n    var b = a\n    if true:\n        let x = 1\n        b = &x\n    print(b)",
+    );
+}
+#[test]
+fn reborrow() {
+    checked("fn add_one(a: &mut i32):\n    *a += 1\nfn add_two(a: &mut i32):\n    add_one(a)\n    add_one(a)").unwrap();
+    reject(
+        "E0401",
+        "fn move_ref(a: &mut i32):\n    let b = a\n    *a += 1",
+    );
+    checked(include_str!("../../../examples/slices.tep")).unwrap();
+}
+
+#[test]
+fn owned_buffers() {
+    checked(include_str!("../../../examples/buffers.tep")).unwrap();
+    reject(
+        "E0401",
+        &function("let x = String.from(\"x\")\nlet owner = x\nprint(&x)"),
+    );
+    reject(
+        "E0401",
+        &function("let v = [String.from(\"x\")]\nlet owner = v[0]"),
+    );
+    reject(
+        "E0410",
+        &function("var v = [1]\nlet first = &v[0]\nv.push(2)\nprint(first)"),
+    );
+    reject(
+        "E0410",
+        &function("var v: Vec[usize] = []\nv.push(v.len())"),
+    );
+    reject(
+        "E0410",
+        &function("var x = String.from(\"a\")\nlet v = x.as_str()\nx.push('b')\nprint(v)"),
+    );
+    reject(
+        "E0411",
+        "fn bad() -> &str:\n    let x = String.from(\"x\")\n    return &x",
+    );
+    reject(
+        "E0411",
+        "fn bad() -> &[i32]:\n    let v = [1, 2]\n    return &v[0..1]",
+    );
+}
+
+#[test]
+fn stored_borrows_and_destructor_liveness() {
+    checked(include_str!("../../../tests/runtime/watch.tep")).unwrap();
+    let watcher = "struct Watch['a]:\n    source: &'a str\nimpl Drop for Watch:\n    fn drop(&mut self):\n        print(self.source)";
+    for owner in [
+        "Watch(source=s.as_str())",
+        "Box.new(Watch(source=s.as_str()))",
+    ] {
+        reject(
+            "E0410",
+            &format!(
+                "{watcher}\nfn f():\n    var s = String.from(\"before\")\n    let x = {owner}\n    s.push('!')"
+            ),
+        );
+    }
+    let header = "struct View['a]:\n    text: &'a str\nfn f():\n    var s = String.from(\"before\")\n    let view = View(text=s.as_str())\n    let p = &view";
+    reject(
+        "E0410",
+        &format!("{header}\n    s.push('!')\n    print(p.text)"),
+    );
+    reject(
+        "E0410",
+        &format!("{header}\n    let borrowed = p.text\n    s.push('!')\n    print(borrowed)"),
+    );
+    checked(&format!("{header}\n    print(p.text)\n    s.push('!')")).unwrap();
+}
+
+#[test]
+fn projected_loans_and_aggregate_escape() {
+    checked(include_str!("../../../examples/split.tep")).unwrap();
+    checked(include_str!("../../../examples/regions.tep")).unwrap();
+    reject(
+        "E0411",
+        "struct Views['a, 'b]:\n    first: &'a i32\n    second: &'b i32\nfn wrong['x, 'y](p: Views['x, 'y]) -> &'x i32:\n    return p.second",
+    );
+    reject(
+        "E0411",
+        "fn f() -> Option[&i32]:\n    let x = 1\n    return Some(&x)",
+    );
+    reject(
+        "E0411",
+        "fn f() -> Vec[&i32]:\n    let x = 1\n    var v = []\n    v.push(&x)\n    return v",
+    );
+    for src in [
+        "var a = [1, 2]\nlet (l, r) = a.split_at_mut(1)\na.push(3)\nprint(r[0])",
+        "var x = 0\nvar v = []\nv.push(&x)\nx = 2\nprint(v[0])",
+        "var a = [1, 2]\nlet (l, r) = a.split_at_mut(1)\nlet p = &mut l[0]\nl[0] = 2\nprint(*p)",
+        "var a = [1, 2]\nlet p = &a[0]\nwhile flag:\n    print(p)\n    a.push(1)",
+    ] {
+        reject("E0410", &function(src));
+    }
+    reject(
+        "E0402",
+        &function("let a = [1, 2]\nlet p = a.split_at_mut(0)"),
+    );
+    reject(
+        "E0401",
+        &function("let v = String.from(\"x\")\ndrop(v)\ndrop(v)"),
+    );
+}
+
+#[test]
+fn closure_ownership() {
+    for (code, src) in [
+        (
+            "E0401",
+            "let text=String.from(\"lost\")\nlet once=move || text\nprint(once())\nprint(once())",
+        ),
+        (
+            "E0401",
+            "let text=String.from(\"moved\")\nlet read=move || text.len()\nprint(text)",
+        ),
+        ("E0410", "var x=2\nlet add=|v| v+x\nx=9\nprint(add(1))"),
+        (
+            "E0410",
+            "var text=String.new()\nvar add=|c| text.push(c)\nprint(text)\nadd('x')",
+        ),
+        (
+            "E0402",
+            "var text=String.new()\nlet add=|c| text.push(c)\nadd('x')",
+        ),
+        ("E0301", "let x=1\nlet f: fn(i32) -> i32 = |n| n+x"),
+        ("E0411", "let x=1\nlet f=|| &x\nprint(f())"),
+    ] {
+        reject(code, &function(src));
+    }
+    reject(
+        "E0501",
+        "fn twice[F: Fn[i32, String]](f:F):\n    print(f(0))\nfn bad():\n    let s=String.new()\n    twice(move |x| s)",
+    );
+}
+
+#[test]
+fn trait_and_callback_contracts() {
+    let src = include_str!("../../../examples/associated.tep");
+    reject(
+        "E0501",
+        &src.replace("Item=u8", "Item=i32").replace(
+            "source: &mut S) -> Option[u8]",
+            "source: &mut S) -> Option[i32]",
+        ),
+    );
+    reject("E0501", &src.replace("type Item = u8", "type Missing = u8"));
+    reject(
+        "E0501",
+        &src.replace(
+            "fn read(&mut self) -> Option[Self.Item]:",
+            "fn read(&self) -> Option[Self.Item]:",
+        ),
+    );
+    let generic = include_str!("../../../examples/impl.tep");
+    let err = reject(
+        "E0502",
+        &format!(
+            "{generic}\nimpl[A, B] Width for Pair[A, B]:\n    fn width(&self) -> usize:\n        return 0"
+        ),
+    );
+    assert_eq!(err.labels.len(), 1);
+    let conflict = "trait A:\n    fn get(&self) -> i32\ntrait B:\n    fn get(&self) -> i32\nstruct S:\n    n: i32\nimpl A for S:\n    fn get(&self) -> i32:\n        return 1\nimpl B for S:\n    fn get(&self) -> i32:\n        return 2\nfn f(s:S):\n    print(s.get())";
+    assert_eq!(reject("E0503", conflict).labels.len(), 2);
+    checked(&conflict.replace("s.get()", "A.get(&s)")).unwrap();
+    reject(
+        "E0504",
+        "trait Bad:\n    fn take(self)\nfn f(x: &dyn Bad):\n    pass",
+    );
+    reject(
+        "E0504",
+        "trait Bad:\n    fn make(&self) -> Self\nfn f(x: &dyn Bad):\n    pass",
+    );
+    reject(
+        "E0501",
+        "trait A:\n    fn f(&self)\nstruct S:\n    n:i32\nfn g(s:S):\n    let x: &dyn A = &s",
+    );
+    reject(
+        "E0411",
+        "trait A:\n    fn f(&self)\nstruct S:\n    n:i32\nimpl A for S:\n    fn f(&self):\n        pass\nfn g() -> &dyn A:\n    let s=S(n=1)\n    return &s",
+    );
+    reject(
+        "E0301",
+        "fn f(x:i32) -> i32:\n    return x\nfn g():\n    let callback: fn(i32) -> bool = f",
+    );
+    reject(
+        "E0303",
+        "unsafe fn danger():\n    pass\nfn g():\n    let f=danger",
+    );
+    reject("E0303", &function("let x=42\nx()"));
+}
+
+#[test]
+fn iterator_and_library_rejections() {
+    for (code, src) in [
+        ("E0410", "var v=[1,2]\nfor n in v.iter():\n    v.push(3)"),
+        ("E0402", "let v=[1,2]\nfor n in v.iter_mut():\n    *n=1"),
+        (
+            "E0401",
+            "let v=[1,2]\nlet n=v.into_iter().sum()\nprint(v.len())",
+        ),
+        ("E0301", "let v=[1].into_iter().filter(|x| *x).count()"),
+        ("E0301", "let v=Some(1).filter(|x| 1)"),
+        ("E0410", "var v=[1]\nlet r=&v[0]\nv.reserve(5)\nprint(r)"),
+        ("E0410", "var v=[1]\nlet r=&v[0]\nv.clear()\nprint(r)"),
+        ("E0410", "var x=1\nswap(&mut x,&mut x)"),
+        (
+            "E0410",
+            "var x=Some(1)\nlet y=x.as_ref()\nlet z=x.take()\nprint(y.is_some())",
+        ),
+    ] {
+        reject(code, &function(src));
+    }
+    let src = include_str!("../../../examples/iterator.tep");
+    reject(
+        "E0501",
+        &src.replace(
+            "type Item = i32\n    type Iter",
+            "type Item = bool\n    type Iter",
+        ),
+    );
+}
+
+#[test]
+fn borrowed_specialization_has_no_lifetime_extension() {
+    let src = include_str!("../../../examples/borrowed_generics.tep");
+    reject("E0410", &src.replace("p.swap().first", "p.swap().second"));
+    reject(
+        "E0411",
+        "fn id[T](x:T) -> T:\n    return x\nfn bad() -> &i32:\n    let local=0\n    return id(&local)",
+    );
+    reject(
+        "E0411",
+        "fn bad() -> Vec[&str]:\n    let local=String.from(\"xy\")\n    return local.split(\"x\")",
+    );
+    reject(
+        "E0410",
+        &function(
+            "var s=String.from(\"abc\")\nlet pieces=s.split(\"a\")\ns.push('d')\nprint(pieces[0])",
+        ),
+    );
+    reject(
+        "E0301",
+        &function("let n=[1].into_iter().chain([true]).count()"),
+    );
+    reject("E0301", &function("let v=[1]\nprint(v.contains(&true))"));
+}
+
+#[test]
+fn growing_instantiation_reports_user_chain() {
+    let error = reject(
+        "E0501",
+        "fn nest[T](x:T):\n    nest([x])\nfn start():\n    nest(0)",
+    );
+    assert!(error.message.contains("specialization limit"));
+    assert!(error.labels.iter().any(|(_, s)| s.contains("nest")));
+    assert!(error.labels.iter().all(|(_, s)| !s.contains("__instance")));
+}

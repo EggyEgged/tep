@@ -1,0 +1,306 @@
+//! The initial x86-64 System V boundary accepts scalar arguments and pointers.
+//! Record by-value classification is deliberately rejected until it is tested.
+use crate::{World, resolve::Signature, types::Ty};
+use std::fmt::Write;
+use tep_frontend::{
+    DResult, Diagnostic,
+    ast::{Function, Item, ItemKind},
+};
+
+fn scalar(t: &Ty) -> bool {
+    matches!(t,Ty::Int(i) if i.bits!=128) || matches!(t, Ty::Float(_))
+}
+fn c_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "auto"
+            | "break"
+            | "case"
+            | "char"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extern"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "register"
+            | "restrict"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "typedef"
+            | "union"
+            | "unsigned"
+            | "void"
+            | "volatile"
+            | "while"
+            | "_Bool"
+            | "_Alignas"
+            | "_Alignof"
+            | "_Atomic"
+            | "_Complex"
+            | "_Generic"
+            | "_Imaginary"
+            | "_Noreturn"
+            | "_Static_assert"
+            | "_Thread_local"
+    )
+}
+
+impl World {
+    fn c_record(&self, ty: &Ty) -> bool {
+        self.def(ty)
+            .is_some_and(|(d, _)| d.repr.as_deref() == Some("C"))
+    }
+    fn compatible(&self, t: &Ty) -> bool {
+        scalar(t) || matches!(t,Ty::Raw(_,inner) if scalar(inner) || self.c_record(inner))
+    }
+    pub(crate) fn validate_records(&self) -> DResult<()> {
+        for (name, d) in &self.defs {
+            if d.repr.as_deref() != Some("C") {
+                continue;
+            }
+            if !self.items[name].params.is_empty()
+                || d.destructor.is_some()
+                || d.fields.is_empty()
+                || c_keyword(name)
+            {
+                return Err(Diagnostic::new(
+                    "E0610",
+                    d.span,
+                    "expected a non-empty, non-generic C record without a destructor",
+                ));
+            }
+            for member in &d.fields {
+                let mut t = &member.ty;
+                while let Ty::Array(elem, len) = t {
+                    if *len == 0 {
+                        break;
+                    }
+                    t = elem;
+                }
+                if c_keyword(&member.name) || !(self.compatible(t) || self.c_record(t)) {
+                    return Err(Diagnostic::new(
+                        "E0610",
+                        member.span,
+                        format!(
+                            "field '{}' cannot be represented in a C header",
+                            member.name
+                        ),
+                    ));
+                }
+            }
+            self.layout(&Ty::adt(name, vec![]), d.span)?;
+        }
+        Ok(())
+    }
+
+    fn emit_record(
+        &self,
+        ty: &Ty,
+        seen: &mut std::collections::BTreeSet<String>,
+        text: &mut String,
+    ) {
+        let mut ty = ty;
+        while let Ty::Raw(_, t) | Ty::Array(t, _) = ty {
+            ty = t
+        }
+        let Ty::Adt(name, _) = ty else { return };
+        if !seen.insert(name.clone()) {
+            return;
+        }
+        let def = &self.defs[name];
+        // Raw pointer fields may refer to incomplete struct tags. Complete all
+        // by-value dependencies first, then follow pointers for their definitions.
+        for m in &def.fields {
+            let mut inner = &m.ty;
+            while let Ty::Array(t, _) = inner {
+                inner = t
+            }
+            if self.c_record(inner) {
+                self.emit_record(inner, seen, text)
+            }
+        }
+        let _ = writeln!(text, "{} {{", spelling(ty));
+        for field in &def.fields {
+            let mut declarator = field.name.clone();
+            let mut inner = &field.ty;
+            while let Ty::Array(t, n) = inner {
+                let _ = write!(declarator, "[{n}]");
+                inner = t;
+            }
+            let _ = writeln!(text, "    {} {declarator};", spelling(inner));
+        }
+        text.push_str("};\n\n");
+    }
+
+    pub(crate) fn validate_abi(
+        &self,
+        item: &Item,
+        f: &Function,
+        sig: &mut Signature,
+    ) -> DResult<()> {
+        if f.abi.is_none() {
+            return Ok(());
+        }
+        let err = |message: &str| Diagnostic::new("E0610", item.name.span, message);
+        if f.abi.as_deref() != Some("C") || !item.params.is_empty() {
+            return Err(err("expected a non-generic C declaration"));
+        }
+        for ((name, _), ty) in f.args.iter().zip(&sig.args) {
+            if !self.compatible(ty) {
+                return Err(Diagnostic::new(
+                    "E0610",
+                    name.span,
+                    format!("'{ty}' is not a supported C parameter type"),
+                ));
+            }
+        }
+        if sig.output != Ty::Unit && !self.compatible(&sig.output) {
+            return Err(err("unsupported C return type"));
+        }
+        if let Some(lib) = item.attr("link")
+            && (!tep_frontend::lexer::valid_name(lib) || lib.starts_with('_'))
+        {
+            return Err(err("expected a logical library name"));
+        }
+        let symbol = if f.body.is_some() {
+            if !item.public {
+                return Err(err("a C export must be public"));
+            }
+            item.attr("export")
+                .ok_or_else(|| err("a C export requires @export(\"symbol\")"))?
+        } else {
+            item.name.kind.as_str()
+        };
+        if c_keyword(symbol)
+            || symbol == "main"
+            || symbol.starts_with("tep_rt_")
+            || !tep_frontend::lexer::valid_name(symbol)
+        {
+            return Err(err("invalid or reserved C symbol"));
+        }
+        if let Some(existing) = self
+            .functions
+            .values()
+            .find(|s| s.export.as_deref().or(s.import.as_deref()) == Some(symbol))
+        {
+            return Err(err("duplicate C symbol").label(existing.span, "first declared here"));
+        }
+        if f.body.is_none() {
+            sig.import = Some(symbol.into());
+            sig.unsafe_ = true
+        } else {
+            sig.export = Some(symbol.into())
+        }
+        Ok(())
+    }
+    pub fn libraries(&self) -> Vec<String> {
+        let mut libs = vec![];
+        for item in self.items.values() {
+            if let Some(lib) = item.attr("link")
+                && !libs.iter().any(|s| s == lib)
+            {
+                libs.push(lib.to_owned())
+            }
+        }
+        libs
+    }
+    pub fn header(&self) -> String {
+        let mut text = String::from("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n\n");
+        let mut seen = std::collections::BTreeSet::new();
+        for sig in self.functions.values().filter(|s| s.export.is_some()) {
+            for ty in sig.args.iter().chain([&sig.output]) {
+                self.emit_record(ty, &mut seen, &mut text);
+            }
+        }
+        // Follow pointer-only edges after the by-value declaration order is fixed.
+        let mut pending = seen.iter().cloned().collect::<Vec<_>>();
+        let mut expanded = std::collections::BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !expanded.insert(name.clone()) {
+                continue;
+            }
+            for m in &self.defs[&name].fields {
+                let mut ty = &m.ty;
+                while let Ty::Array(t, _) = ty {
+                    ty = t
+                }
+                if let Ty::Raw(_, inner) = ty
+                    && self.c_record(inner)
+                {
+                    let before = seen.len();
+                    self.emit_record(inner, &mut seen, &mut text);
+                    if seen.len() > before {
+                        pending.extend(seen.difference(&expanded).cloned());
+                    }
+                }
+            }
+        }
+        for (key, sig) in &self.functions {
+            let Some(symbol) = &sig.export else { continue };
+            let item = &self.items[key];
+            let ItemKind::Function(f) = &item.kind else {
+                unreachable!()
+            };
+            if !item.doc.is_empty() {
+                let _ = writeln!(text, "/* {} */", item.doc.replace("*/", "* /"));
+            }
+            let mut params = sig
+                .args
+                .iter()
+                .zip(&f.args)
+                .map(|(ty, (n, _))| {
+                    if c_keyword(&n.kind) {
+                        spelling(ty)
+                    } else {
+                        format!("{} {}", spelling(ty), n.kind)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if params.is_empty() {
+                params.push_str("void")
+            }
+            let _ = writeln!(text, "{} {symbol}({params});", spelling(&sig.output));
+        }
+        text
+    }
+}
+fn spelling(ty: &Ty) -> String {
+    match ty {
+        Ty::Unit => "void".into(),
+        Ty::Float(32) => "float".into(),
+        Ty::Float(64) => "double".into(),
+        Ty::Int(i) if i.bits == 0 => {
+            if i.signed {
+                "ptrdiff_t".into()
+            } else {
+                "size_t".into()
+            }
+        }
+        Ty::Int(i) => format!("{}int{}_t", if i.signed { "" } else { "u" }, i.bits),
+        Ty::Adt(n, _) => {
+            if let Some(rest) = n.strip_prefix("__") {
+                format!("struct tep_{rest}")
+            } else {
+                format!("struct {n}")
+            }
+        }
+        Ty::Raw(m, t) => format!("{}{} *", if *m { "" } else { "const " }, spelling(t)),
+        _ => unreachable!("validated C header type"),
+    }
+}

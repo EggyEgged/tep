@@ -1,0 +1,13 @@
+fn first_even(numbers: &[i32]) -> Option[i32]:
+    for n in numbers:
+        if *n % 2 == 0:
+            return Some(*n)
+    return None
+
+fn main():
+    let samples = [7, 11, 18, 21]
+    match first_even(&samples):
+        case Some(n):
+            print(n)
+        case None:
+            print("no even sample")

@@ -1,0 +1,9 @@
+fn main():
+    let text: Option[String] = Some(String.from("still owned"))
+    match text:
+        case Some(value) if value.is_empty():
+            print("empty")
+        case Some(value):
+            print(value)
+        case None:
+            panic("missing")

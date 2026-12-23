@@ -1,0 +1,38 @@
+import core.ptr
+import core.slice
+
+## For a supported nonzero len, non-null data must address that many bytes
+## of initialized readable storage in one allocation. No concurrent writes.
+## A non-null out must point to exclusive aligned writable usize storage
+## disjoint from data. The function retains neither pointer.
+@export("tep_count_byte")
+pub unsafe extern "C" fn count_byte(
+    data: *const u8,
+    len: usize,
+    wanted: u8,
+    out: *mut usize,
+) -> i32:
+    if out.is_null():
+        return 1
+    if len == 0:
+        unsafe:
+            # The caller supplies writable output storage.
+            ptr.write(out, 0)
+        return 0
+    if data.is_null():
+        return 1
+    if len > usize.MAX / 2:
+        return 2
+    unsafe:
+        # The extent is checked. The remaining pointer guarantees
+        # come from the caller and the view stays inside this call.
+        let bytes: &[u8] = slice.from_raw_parts(data, len)
+        ptr.write(out, count(bytes, wanted))
+    return 0
+
+fn count(data: &[u8], wanted: u8) -> usize:
+    var found: usize = 0
+    for byte in data:
+        if *byte == wanted:
+            found += 1
+    return found

@@ -1,0 +1,21 @@
+fn main():
+    let numbers = [1, 2, 3, 4, 5]
+    let result = (
+        numbers.into_iter()
+            .filter(|x| *x % 2 == 0)
+            .map(|x| x * 10)
+            .sum()
+    )
+    print(result)
+    var nums = [1, 2, 3]
+    for n in nums.iter_mut():
+        *n += 1
+    let more = nums.iter().map(|x| *x + 1).skip(1).take(2).collect()
+    print(more.iter().map(|x| *x).fold(0, |acc, x| acc + x))
+    print(more.into_iter().find(|x| *x > 4).unwrap_or(0))
+    print(nums.iter().any(|x| *x == 3))
+    print(nums.iter().all(|x| *x > 0))
+    for (i, n) in nums.iter().enumerate():
+        print(i)
+        print(*n)
+    print(nums.into_iter().count())

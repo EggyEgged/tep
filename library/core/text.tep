@@ -1,0 +1,43 @@
+## Parse one or more ASCII decimal digits, rejecting signs, whitespace and overflow.
+fn parse_u32(text: &str) -> Result[u32, ParseIntError]:
+    if text.is_empty():
+        return Err(ParseIntError.Empty)
+    var result: u32 = 0
+    for byte in text.bytes():
+        if *byte < 48 or *byte > 57:
+            return Err(ParseIntError.InvalidDigit)
+        let digit = u32.from(*byte) - 48
+        if result > (u32.MAX - digit) / 10:
+            return Err(ParseIntError.Overflow)
+        result = result * 10 + digit
+    return Ok(result)
+
+fn starts_with(text: &str, prefix: &str) -> bool:
+    match text.get_range(0..prefix.len()):
+        case Some(part):
+            return part == prefix
+        case None:
+            return false
+
+fn ends_with(text: &str, suffix: &str) -> bool:
+    if text.len() < suffix.len():
+        return false
+    let start = text.len() - suffix.len()
+    match text.get_range(start..text.len()):
+        case Some(part):
+            return part == suffix
+        case None:
+            return false
+
+fn contains(text: &str, needle: &str) -> bool:
+    if needle.len() > text.len():
+        return false
+    let end = text.len() - needle.len() + 1
+    for i in 0..end:
+        match text.get_range(i..i + needle.len()):
+            case Some(part):
+                if part == needle:
+                    return true
+            case None:
+                pass
+    return false

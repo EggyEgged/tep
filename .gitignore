@@ -1,0 +1,7 @@
+/target/
+**/build/
+*.tep-artifact
+/examples/hello
+/examples/add
+/examples/evens
+/core.[0-9]*

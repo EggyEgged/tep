@@ -1,0 +1,17 @@
+const N: usize = 2 + 2
+
+type Row[T] = [T; N]
+
+const BYTES: Row[u8] = [1, 2, 3, 4]
+
+const LIMIT: u8 = u8.MAX - 1
+
+const PAIR: (i8, bool) = (-128, 1 < 2)
+
+fn main():
+    print(BYTES[3])
+    print(N)
+    print(LIMIT)
+    let (x, b) = PAIR
+    print(x)
+    print(b)

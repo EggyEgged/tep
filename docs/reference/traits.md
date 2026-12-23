@@ -1,0 +1,135 @@
+# Traits and generics
+
+[Handbook](../../README.md) · [Data](data.md) · [Modules](modules.md)
+
+Generic definitions are checked once against their declared bounds. A function cannot assume an operation just because all current callers happen to support it. The normal native implementation specializes generic code for concrete arguments. Choosing a trait object requests indirect dispatch.
+
+## A first trait
+
+```tep
+pub trait Measure:
+    fn size(&self) -> usize
+
+    fn empty(&self) -> bool:
+        return self.size() == 0
+
+pub struct Span:
+    pub length: usize
+
+impl Measure for Span:
+    fn size(&self) -> usize:
+        return self.length
+
+pub fn bigger[T: Measure](left: T, right: T) -> T:
+    if left.size() >= right.size():
+        return left
+    return right
+```
+
+`bigger` borrows for comparison and moves the selected value. The other value is dropped. A tie preserves the first argument. Both parameters must have the same type. Calling `bigger(Span(length=3), Span(length=5))` infers `T = Span`.
+
+A trait declares required methods and may supply defaults. A default can use only the trait contract. An implementation supplies every required member with matching parameter types, receiver mode, generic constraints and result. Trait members inherit the trait's visibility. Do not repeat `pub` on them.
+
+## Generic containers
+
+```tep
+pub struct Slot[T]:
+    value: Option[T]
+
+impl[T] Slot[T]:
+    pub fn empty() -> Self:
+        return Slot(value=None)
+
+    pub fn take(&mut self) -> Option[T]:
+        return self.value.take()
+
+    pub fn put(&mut self, value: T) -> Option[T]:
+        return self.value.replace(value)
+```
+
+```tep
+var slot: Slot[String] = Slot.empty()
+let previous = slot.put(String.from("one"))
+let current = slot.take()
+```
+
+Here `previous` is `None` and `current` owns the original string. No cloning is required. `Slot.empty()` uses the expected type to infer its parameter. In expressions square brackets always index, so use an annotation to resolve an otherwise unconstrained constructor. Generic type arguments appear in type positions.
+
+A generic parameter has an implicit sized requirement. Unsized inputs appear behind a supported pointer type in concrete signatures. The initial user-defined generic system has type and lifetime parameters. Array lengths are concrete integer constants. Generic arithmetic on lengths, specialization and higher-kinded types are deferred.
+
+## Associated types
+
+```tep
+trait Source:
+    type Item
+    fn read(&mut self) -> Option[Self.Item]
+
+fn next_byte[S: Source[Item=u8]](source: &mut S) -> Option[u8]:
+    return source.read()
+```
+
+An implementation selects a single `Item` for each trait and implementing type combination. Inside a generic function write `S.Item` when exactly one visible bound supplies that member. Reject ambiguous projections. A named equality such as `Item=u8` constrains the projection. Positional arguments to the trait come before equalities.
+
+The library's `Iterator` has an associated `Item` and `next(&mut self) -> Option[Self.Item]`. `IntoIterator` additionally associates an iterator type whose `Item` must match the declared item. The compiler validates that library relationship when checking a `for` statement.
+
+## Resolution and coherence
+
+- Define inherent methods only in the package defining the receiver type. Associated functions are selected through the type, for example `Span.make(...)` if that function exists.
+- For `receiver.method(...)`, inspect the receiver and then built-in reference and `Box` dereferences. At each level prefer an applicable inherent method, then visible trait methods. Stop at the first level with candidates. Never insert a clone or move out of a borrowed owner.
+- A `self` receiver consumes the value. `&self` and `&mut self` request implicit loans. An inaccessible or conflicting method produces an error with candidate locations. Use `Measure.size(&span)` to choose the trait explicitly.
+- Trait implementations are visible through package metadata even if the method name needs a trait import. A package must own the trait or the outer nominal implementing type. An alias does not confer ownership.
+- Reject two implementations if their heads may unify for any permitted substitution. The initial checker is conservative and does not use absence of another trait implementation to prove disjointness. No specialization or negative user implementations.
+- Bound solving uses finite obligations, a recursion limit with a readable chain and cycle detection. Ordinary recursive obligations cannot prove themselves. Structurally derived thread markers have a separate rule.
+
+A wrapper such as `struct LocalTime` containing a foreign time value gives a package its own type on which to implement another package's trait without creating a conflict for every other user of that value.
+
+## Static or dynamic?
+
+```tep
+fn report_size(value: &dyn Measure):
+    print(value.size())
+
+fn main():
+    let span = Span(length=8)
+    report_size(&span)
+```
+
+The borrowed trait object carries access to the original value and a table of operations. Coercing a reference needs no heap allocation. An owned `Box[dyn Measure]` uses owned storage. The object cannot outlive any captured borrow. The dispatch table layout is private to the compiler.
+
+A dynamically usable trait must have callable methods with a borrowed receiver, no method-level type parameters and no use of bare `Self` outside the receiver. Fix all associated types in the object type. An implementation may have other inherent functions, which remain inaccessible through the object.
+
+| Choose | When | Cost to measure |
+| --- | --- | --- |
+| `T: Measure` | Concrete types known at each call | Specializations, build time and code size |
+| `&dyn Measure` | Heterogeneous borrowed values | Indirect calls and missed inlining |
+| An enum | Small closed family of alternatives | Largest payload, tag and branches |
+| `fn(A) -> B` | Callback needs no environment | Indirect call |
+
+## Compiler-recognized contracts
+
+`Copy` and `Drop` are mutually exclusive. The prelude also supplies `Display` for references to displayable values, forwarding to the referent. A user requests a structurally valid copy implementation with `impl Copy for Point:` followed by an indented `pass`. Empty marker implementations are the only implementation suites allowing `pass`. `Send` and `Sync` are inferred by the compiler with library-specific rules. User overrides are deferred. `Clone`, `Display`, `Debug`, `Eq`, `Ord` and `Hash` are library traits.
+
+Primitive operators are fixed in the first edition. Equality on user types calls `Eq.eq(&self, other: &Self) -> bool` with borrowed operands. Relational comparison uses `Ord.compare` returning `Ordering`. Floating-point comparison is a primitive exception and does not confer total ordering. No automatic fieldwise equality on records. Arithmetic operator overloading is deferred.
+
+## Experimental implementation
+
+[Pair](../../examples/impl.tep) supports generic inherent methods and a trait
+implementation. The supported head binds each type parameter exactly once,
+in order. All substitutions share the same implementation. Overlapping heads
+for one trait and nominal owner produce E0502. A method supplied by two
+visible traits produces E0503 at the ambiguous call. Use `Width.width(&pair)`
+to select one implementation. Multiple ordinary bounds use `+`.
+
+[Source](../../examples/associated.tep) illustrates `Self.Item`, `S.Item` and
+a named equality. A missing or incompatible associated type produces E0501.
+The compiler checks unused generic bodies and default methods before emitting
+specializations. Generic trait declarations, method type parameters inside
+traits, borrowed associated types and specialized implementation heads remain
+outside the supported subset.
+
+[Shape](../../examples/dispatch.tep) demonstrates two tables for the same
+interface. The supported objects are shared or exclusive references to
+non-generic nominal implementations. Each method needs a borrowed receiver,
+owned arguments and an owned result. Associated types and other uses of
+`Self` disqualify the interface. E0504 points to the incompatible member.
+The compiler rejects owned `Box[dyn Trait]` objects.

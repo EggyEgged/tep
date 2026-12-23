@@ -1,0 +1,144 @@
+fn advance(x: usize, offset: usize) -> usize:
+    return x.wrapping_mul(1664525).wrapping_add(offset)
+
+fn step(x: usize) -> usize:
+    return x.wrapping_mul(1664525).wrapping_add(1013904223)
+
+fn other(x: usize) -> usize:
+    return x.wrapping_mul(1664525).wrapping_add(7)
+
+trait Transform:
+    fn apply(&self, x: usize) -> usize
+
+struct First:
+    offset: usize
+
+struct Second:
+    offset: usize
+
+impl Transform for First:
+    fn apply(&self, x: usize) -> usize:
+        return x.wrapping_mul(1664525).wrapping_add(self.offset)
+
+impl Transform for Second:
+    fn apply(&self, x: usize) -> usize:
+        return x.wrapping_add(self.offset)
+
+fn specialize[T: Transform](t: T, n: usize) -> usize:
+    var x: usize = 1
+    for i in 0..n:
+        x = t.apply(x)
+    return x
+
+fn virtual_loop(t: &dyn Transform, n: usize) -> usize:
+    var x: usize = 1
+    for i in 0..n:
+        x = t.apply(x)
+    return x
+
+fn callback(f: fn(usize) -> usize, n: usize) -> usize:
+    var x: usize = 1
+    for i in 0..n:
+        x = f(x)
+    return x
+
+@export("bench_direct")
+pub extern "C" fn direct(n: usize) -> usize:
+    var x: usize = 1
+    for i in 0..n:
+        x = step(x)
+    return x
+
+@export("bench_generic")
+pub extern "C" fn generic(n: usize) -> usize:
+    return specialize(First(offset=1013904223), n)
+
+@export("bench_dynamic")
+pub extern "C" fn dynamic(n: usize) -> usize:
+    let a = First(offset=1013904223)
+    let b = Second(offset=7)
+    var t: &dyn Transform = &a
+    if n % 2 == 1:
+        t = &b
+    return virtual_loop(t, n)
+
+@export("bench_indirect")
+pub extern "C" fn indirect(n: usize) -> usize:
+    var f = step
+    if n % 2 == 1:
+        f = other
+    return callback(f, n)
+
+@export("bench_empty")
+pub extern "C" fn empty(n: usize) -> usize:
+    let f = |x| step(x)
+    var x: usize = 1
+    for i in 0..n:
+        x = f(x)
+    return x
+
+@export("bench_capture")
+pub extern "C" fn capture(n: usize) -> usize:
+    let offset: usize = 1013904223
+    let f = |x| advance(x, offset)
+    var x: usize = 1
+    for i in 0..n:
+        x = f(x)
+    return x
+
+@export("bench_option")
+pub extern "C" fn optional(n: usize) -> usize:
+    var x: usize = 1
+    for i in 0..n:
+        x = Some(x).map(step).unwrap_or(0)
+    return x
+
+@export("bench_result")
+pub extern "C" fn outcome(n: usize) -> usize:
+    var x: usize = 1
+    for i in 0..n:
+        let value: Result[usize, u8] = Ok(x)
+        x = value.map(step).unwrap_or(0)
+    return x
+
+@export("bench_box")
+pub extern "C" fn boxes(n: usize) -> usize:
+    var x: usize = 1
+    for i in 0..n:
+        let owner = Box.new(step(x))
+        x = *owner
+    return x
+
+fn fill(n: usize, cap: usize) -> Vec[usize]:
+    var v: Vec[usize] = Vec.with_capacity(cap)
+    var x: usize = 1
+    for i in 0..n:
+        x = step(x)
+        v.push(x)
+    return v
+
+fn reduce(v: Vec[usize]) -> usize:
+    var total: usize = 0
+    for x in v:
+        if x % 2 == 0:
+            total += x % 1000
+    return total
+
+@export("bench_hand")
+pub extern "C" fn hand(n: usize) -> usize:
+    return reduce(fill(n, n))
+
+@export("bench_grow")
+pub extern "C" fn grow(n: usize) -> usize:
+    return reduce(fill(n, 0))
+
+@export("bench_chain")
+pub extern "C" fn pipeline(n: usize) -> usize:
+    let v = fill(n, n)
+    return v.into_iter().filter(|x| *x % 2 == 0).map(|x| x % 1000).sum()
+
+@export("bench_table")
+pub extern "C" fn table(n: usize) -> usize:
+    let functions: [fn(usize) -> usize; 4] = [step, other, step, other]
+    let operation = functions[n % 4]
+    return callback(operation, n)

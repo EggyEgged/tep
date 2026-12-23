@@ -1,0 +1,6 @@
+fn main():
+    var rows = [1, 2]
+    let first = &rows[0]
+    print(first)
+    rows.push(3)
+    assert(rows.len() == 3)

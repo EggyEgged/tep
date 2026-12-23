@@ -1,0 +1,109 @@
+# Conformance and performance plan
+
+[Handbook](../../README.md) · [Compiler](compiler.md) · [Release gates](roadmap.md)
+
+The first [byte-counting experiment](../../benchmarks/count/README.md) covers one Linux host. The [implementation tracker](../../PROGRESS.md) lists current conformance tests. This chapter defines the evidence required before making claims about correctness, ease of use, safety, native performance or replacement readiness.
+
+## Test structure
+
+Keep source fixtures with expected acceptance, diagnostic code and primary span for rejected cases, or output bytes, status and observable cleanup events for successful cases. Declare required runtime layer, targets and profiles for each case. Run complete programs separately from fragments needing a fixture. Include regression cases for every confirmed compiler defect.
+
+| Suite | Oracle | Failure condition |
+| --- | --- | --- |
+| Token and layout | Expected tokens and original spans | Lost comment, wrong dedent or unstable offset |
+| Parse and format | Normalized tree before and after formatting | Changed meaning or non-idempotent formatting |
+| Check-pass | Typed tree and accepted obligations | Valid program rejected |
+| Compile-fail | Error code, key spans and notes | Invalid program accepted or wrong cause reported |
+| Run-pass | Interpreter and native outputs | Divergence across backends or profiles |
+| Panic | Subprocess status and panic category | Normal return or unspecified failure |
+| ABI | Independently compiled C harness | Wrong offsets, call results or ownership effects |
+| Tools | Isolated filesystem and controlled dependency index | Unexpected edits, resolution changes or stale artifacts |
+
+## Seed cases
+
+The identifiers below are permanent proposed fixture names. A negative test should introduce one fault at a time. Where several analyses can reject one program, choose and document the earliest responsible phase.
+
+| ID | Input or variation | Expected outcome |
+| --- | --- | --- |
+| L01 | CRLF, comment-only lines and no final newline | Same tree as LF with final newline |
+| L02 | Dedent between two established columns | E0101 at first token on line |
+| L03 | `1..3`, `1.0`, `1e-3` | Correct token boundaries |
+| L04 | Nested call split across lines inside a suite | No layout tokens inside parentheses |
+| T01 | `let n: u8 = 256` | Reject literal outside declared range |
+| T02 | `let items = []` with no further use | E0302 requiring element type |
+| T03 | Add an `i32` local to a `u32` local | E0301 without numeric promotion |
+| T04 | `-128` in `i8` context | Accepted signed minimum |
+| T05 | Runtime `u8` addition of 250 and 10 | Overflow panic in dev and release |
+| T06 | Same inputs through wrapping and checked addition | 4 and `None` |
+| T07 | `"café".get_range(0..4)` | `None` without invalid UTF-8 |
+| F01 | `false and fail()` with a panicking boolean function | No call to `fail` |
+| F02 | `for` over reversed range | Zero iterations |
+| F03 | Value-returning function with reachable fallthrough | E0310 |
+| M01 | Match `Option` with only `Some` | E0320 with `None` witness |
+| M02 | Guarded wildcard as only case | E0320 |
+| M03 | Catch-all before a specific case | E0321 on later case |
+| M04 | Guard fails before a payload move | Next case gets intact owned payload |
+| O01 | Read a moved string | E0401 with both spans |
+| O02 | Move on one branch, read after join | E0401 unless branch returns |
+| O03 | Borrow element, push, use element | E0410 including later use |
+| O04 | Same borrow ends before push | Accepted |
+| O05 | Return a reference to a local owner | E0411 |
+| O06 | Borrow distinct direct fields exclusively | Accepted |
+| O07 | Two simultaneous exclusive indexed borrows | E0410, suggest a disjoint split |
+| O08 | Early error after partial construction | Each initialized field dropped once |
+| O09 | Destructor reads an otherwise unused borrow | Loan remains live until destruction |
+| O10 | Move at loop tail and read on next iteration | E0401 on back edge |
+| G01 | Two potentially overlapping trait implementations | E0502 with both sites |
+| G02 | Indirect call through borrowed trait object | Same result as direct call, no boxing |
+| E01 | `?` with unrelated error type | E0331 |
+| E02 | Ignore a result-returning expression | E0330 |
+| U01 | Raw pointer dereference in safe context | E0601 |
+| U02 | Pass a native vector in an imported signature | E0610 |
+| C01 | Move a local reference-counted owner into a thread | E0501 for `Send` |
+| C02 | Return a view protected by an expired lock guard | E0411 |
+| B01 | Use `Vec` in a core-only target | E0701 |
+| B02 | Frozen build after a requirement changes incompatibly | P0102 with unmodified lockfile |
+| B03 | Edit a generic body without changing its public signature | Rebuild the affected specialization |
+
+### Cleanup witness
+
+Define a test-only owner whose destructor records a numeric ID in a preallocated log. Construct local 1, local 2 and inner local 3. Propagate an error from the inner block. Expect the log `[3, 2, 1]`. Repeat after moving 2 into the return value. Expect `[3, 1]` until the caller drops the result, then `[3, 1, 2]`. Test conditional initialization, assignment and short-circuiting separately. Panic tests must not expect cleanup.
+
+## Independent safety checks
+
+Use a checked interpreter that tracks allocation identity, bounds, initialization, active loans and drop events. Compare short, well-typed generated programs against native builds. Reduce any mismatch to a standalone fixture. Generate invalid programs by changing one lifetime, mutability qualifier or ownership edge and confirm rejection where the reference requires it.
+
+Review unsafe library blocks against written preconditions. Exercise wrappers with boundary values permitted by their contracts. Use instrumented builds to identify invalid accesses, leaked ownership and race defects. Run small concurrent examples under a controlled scheduler with forced context switches at each synchronization point. Testing provides evidence, not a formal proof. An unresolved safe-code soundness defect blocks stabilization.
+
+## Performance experiments
+
+Use matched algorithms, data representations, output contracts and error behavior in tep, C and Rust. Maintain a readable idiomatic implementation and, where relevant, a tuned version for each. Publish differences in checking and allocation. Never use a baseline with undefined input behavior to justify a speed claim.
+
+| Workload | Primary measurement | Secondary evidence |
+| --- | --- | --- |
+| Byte counting over several buffer sizes | Bytes per second | Loop instructions, vectorization and checks |
+| Little-endian length decoder | Records per second | Failure-path cost, allocation count |
+| Array transform and reduction | Time per element | Bounds elimination and cache behavior |
+| Enum-driven state machine | Events per second | Branches, tag layout and code size |
+| Generic versus dynamic dispatch | Calls per second | Text size and indirect branch count |
+| File report with valid and invalid data | End-to-end wall time | Peak resident memory and I/O volume |
+| Growing vector and map | Insertions per second | Allocations, reallocation bytes and peak capacity |
+| Bounded producer and consumer | Throughput and p95 latency | Queue depth, CPU time and contention |
+| Freestanding switch | Cycles per sample | Linked sections, worst observed stack and helper imports |
+| Medium multi-package edit | Time to first diagnostic and new executable | Cold, warm, private-edit and public-edit timings |
+
+### Measurement protocol
+
+1. Record source revisions, exact commands, compiler and backend versions, host, CPU features, target, profile, linker, allocator and enabled checks. Use the same instruction-set policy.
+2. Generate an immutable input corpus with a recorded seed. Include tiny, cache-sized and larger working sets. Validate results before timing and consume outputs so work cannot be optimized away.
+3. Separate I/O, setup and measured computation unless measuring the complete application. Record warm-up policy. Interleave implementations to reduce drift.
+4. Start with at least 20 independent measured runs per configuration. Report raw samples, median, dispersion and uncertainty. Increase repetitions when uncertainty obscures a decision. For tail metrics collect sufficient individual event samples.
+5. Compare each workload separately. Investigate slowdowns with generated code, allocation traces and profiles. Retain unfavorable results alongside improvements.
+
+**Provisional investigation thresholds** · Flag a sustained median slowdown above 10% against the faster matched native baseline on a core loop. Flag any unexpected allocation in a promised allocation-free path. Flag a linked-size regression above 5% against the previous tep release on a fixed target. These are review triggers, not measured results or promises. An allocation contract violation blocks release regardless of timing.
+
+## Usability experiments
+
+Recruit participants with scripting, systems and first-language backgrounds. Ask each to run one file, repair a type mismatch, handle a missing case, keep a borrowed view valid and split code into modules. Record completion, elapsed time, incorrect repairs and whether a diagnostic alone supplied the missing concept. Avoid leading hints. Compare successive drafts with the same tasks and report sample sizes.
+
+A candidate stable release needs an evidence bundle for each supported target, including conformance results, outstanding defects, ABI probes, portability limits, toolchain versions, performance data and a migration report. Link every published claim to a reproducible artifact.

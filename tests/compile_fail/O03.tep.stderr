@@ -1,0 +1,11 @@
+error[E0410] conflicting access to 'rows' while borrowed
+  --> O03.tep:4:5
+  4 |     rows.push(3)
+    |     ^^^^^^^^^^^^
+  --> O03.tep:3:17
+  3 |     let first = &rows[0]
+    |                 -------- shared borrow starts here
+  --> O03.tep:5:11
+  5 |     print(first)
+    |           ----- reference is still needed here
+ help: finish using the borrowed element before changing the vector, since it may relocate its elements

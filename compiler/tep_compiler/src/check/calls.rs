@@ -1,0 +1,821 @@
+use super::expr::arity;
+use super::place::Storage;
+use super::*;
+
+impl Checker<'_> {
+    pub(super) fn resolve_method(
+        &self,
+        owner: &str,
+        method: &str,
+        explicit: Option<&str>,
+        span: Span,
+    ) -> DResult<String> {
+        let key = format!("{owner}.{method}");
+        if explicit.is_none() && self.world.methods.contains_key(&key) {
+            return Ok(key);
+        }
+        let methods = self
+            .world
+            .traits
+            .methods
+            .get(&(owner.into(), method.into()));
+        if let Some(name) = explicit {
+            return methods.and_then(|m| m.get(name)).cloned().ok_or_else(|| {
+                Diagnostic::new(
+                    "E0501",
+                    span,
+                    format!("'{owner}' does not implement '{name}.{method}'"),
+                )
+            });
+        }
+        let Some(methods) = methods else {
+            return Ok(key);
+        };
+        if methods.len() > 1 {
+            let mut error = Diagnostic::new(
+                "E0503",
+                span,
+                format!("more than one trait supplies '{method}'"),
+            )
+            .help("select a trait explicitly with Trait.method(receiver, ...)");
+            for (name, key) in methods {
+                error = error.label(self.world.items[key].span, format!("candidate from {name}"))
+            }
+            return Err(error);
+        }
+        Ok(methods.values().next().unwrap().clone())
+    }
+    pub(super) fn call(
+        &mut self,
+        callee: &Expr,
+        args: &[(Option<Name>, Expr)],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> DResult<Local> {
+        let path = callee.path().map(|n| self.world.canonical(&n, span));
+        if let Some((alias, method)) = path.as_deref().and_then(|n| n.split_once('.'))
+            && let Some(module) = self.world.intrinsics.get(&(span.file, alias.into()))
+        {
+            if self.unsafe_depth == 0 {
+                return Err(Diagnostic::new(
+                    "E0601",
+                    span,
+                    "raw operation requires an unsafe block",
+                ));
+            }
+            arity(args.len(), 2, span)?;
+            let ptr = self.expr(&args[0].1, None)?;
+            let Ty::Raw(m, t) = self.ty(ptr) else {
+                return Err(Diagnostic::new("E0301", span, "expected a raw pointer"));
+            };
+            if module == "core.ptr"
+                && method == "write"
+                && m
+                && self.world.copy(&t)
+                && !self.world.has_ref(&t)
+            {
+                let v = self.expr(&args[1].1, Some(&t))?;
+                return Ok(self.value(
+                    Ty::Unit,
+                    Rvalue::Builtin(Builtin::RawWrite, vec![ptr, v]),
+                    span,
+                ));
+            }
+            if module == "core.slice"
+                && method == "from_raw_parts"
+                && self.world.copy(&t)
+                && !self.world.has_ref(&t)
+            {
+                let len = self.expr(&args[1].1, Some(&Ty::USIZE))?;
+                return Ok(self.value(
+                    Ty::Slice(t).reference(false),
+                    Rvalue::Builtin(Builtin::RawSlice, vec![ptr, len]),
+                    span,
+                ));
+            }
+            return Err(Diagnostic::unsupported(span, "this raw operation"));
+        }
+        if let Some(alias) = self.world.std_fs.get(&span.file)
+            && path.as_ref() == Some(&format!("{alias}.read_text"))
+            && self.lookup(alias).is_none()
+        {
+            arity(args.len(), 1, span)?;
+            if args[0].0.is_some() {
+                return Err(Diagnostic::new(
+                    "E0301",
+                    span,
+                    "expected a positional path argument",
+                ));
+            }
+            let value = self.expr(&args[0].1, Some(&Ty::text()))?;
+            return Ok(self.value(
+                Ty::result(Ty::string(), Ty::adt("IoError", vec![])),
+                Rvalue::Builtin(Builtin::ReadText, vec![value]),
+                span,
+            ));
+        }
+        if let Some(name) = &path
+            && self.lookup(name).is_none()
+            && let Some(value) = self.constructor(name, Some(args), expected, span)?
+        {
+            return Ok(value);
+        }
+        if args.iter().any(|a| a.0.is_some()) {
+            return Err(Diagnostic::new(
+                "E0301",
+                span,
+                "only record constructors take labeled arguments",
+            ));
+        }
+        if let Some(name) = &path {
+            if self.lookup(name).is_some() || self.guard_storage(name).is_some() {
+                let obj = self.storage(callee, true)?;
+                return self.call_value(obj, args, span);
+            }
+            if matches!(
+                name.as_str(),
+                "String.new" | "String.from" | "Vec.new" | "Vec.with_capacity" | "Box.new"
+            ) {
+                return self.alloc_fn(name, args, expected, span);
+            }
+            if name.ends_with(".__drop") {
+                return Err(Diagnostic::new(
+                    "E0401",
+                    span,
+                    "use drop(value) to destroy a value",
+                ));
+            }
+            if self.world.functions.contains_key(name) {
+                return self.invoke(name, None, args, span);
+            }
+            if let Some((owner, method)) = name.rsplit_once('.')
+                && self.world.defs.contains_key(owner)
+                && self
+                    .world
+                    .traits
+                    .methods
+                    .contains_key(&(owner.into(), method.into()))
+            {
+                let key = self.resolve_method(owner, method, None, span)?;
+                if matches!(&self.world.items[&key].kind, ItemKind::Function(f) if f.args.first().is_none_or(|a|a.0.kind!="self"))
+                {
+                    return self.invoke(&key, None, args, span);
+                }
+            }
+        }
+        if let Some((name, method)) = path.as_deref().and_then(|p| p.rsplit_once('.'))
+            && matches!(
+                self.world.items.get(name).map(|i| &i.kind),
+                Some(ItemKind::Trait(_))
+            )
+        {
+            let Some((_, first)) = args.first() else {
+                return Err(Diagnostic::new(
+                    "E0501",
+                    span,
+                    "explicit trait call needs a receiver",
+                ));
+            };
+            let receiver = self.expr(first, None)?;
+            let recv_ty = self.ty(receiver);
+            let inner = if let Ty::Ref(_, t) = &recv_ty {
+                t.as_ref()
+            } else {
+                &recv_ty
+            };
+            let (Ty::Param(owner) | Ty::Adt(owner, _)) = inner else {
+                return Err(Diagnostic::new("E0501", span, "invalid trait receiver"));
+            };
+            let key = self.resolve_method(owner, method, Some(name), span)?;
+            let sig = &self.world.functions[&key];
+            if sig.args.is_empty()
+                || !matches!(&self.world.items[&key].kind,ItemKind::Function(f) if f.args[0].0.kind=="self")
+            {
+                return Err(Diagnostic::new(
+                    "E0501",
+                    span,
+                    "expected a trait method with self",
+                ));
+            }
+            let mut obj = Storage::temp(receiver, recv_ty.clone());
+            if let Ty::Ref(m, _) = sig.args[0] {
+                if !matches!(recv_ty,Ty::Ref(orig,_) if orig==m) {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        first.span,
+                        "pass a reference matching the trait receiver",
+                    ));
+                }
+                obj = obj.deref(span, false)?;
+            } else if matches!(recv_ty, Ty::Ref(..)) {
+                return Err(Diagnostic::new(
+                    "E0301",
+                    first.span,
+                    "expected an owned receiver",
+                ));
+            }
+            return self.invoke(&key, Some(obj), &args[1..], span);
+        }
+        if path.as_deref() == Some("take") {
+            arity(args.len(), 1, span)?;
+            let a = self.expr(&args[0].1, None)?;
+            let Ty::Ref(true, t) = self.ty(a) else {
+                return Err(Diagnostic::new(
+                    "E0402",
+                    span,
+                    "take requires an exclusive reference",
+                ));
+            };
+            let empty = if t.is_adt("Option") {
+                self.value((*t).clone(), Rvalue::Aggregate(Some(0), vec![]), span)
+            } else if t.is_adt("Vec") || t.is_adt("String") {
+                self.alloc_fn(
+                    if t.is_adt("Vec") {
+                        "Vec.new"
+                    } else {
+                        "String.new"
+                    },
+                    &[],
+                    Some(&t),
+                    span,
+                )?
+            } else {
+                return Err(Diagnostic::new(
+                    "E0301",
+                    span,
+                    "take expects an Option, Vec or String",
+                ));
+            };
+            return Ok(self.value(*t, Rvalue::Builtin(Builtin::Replace, vec![a, empty]), span));
+        }
+        if let Some(op @ ("replace" | "swap")) = path.as_deref() {
+            arity(args.len(), 2, span)?;
+            let a = self.expr(&args[0].1, None)?;
+            let Ty::Ref(true, t) = self.ty(a) else {
+                return Err(Diagnostic::new(
+                    "E0402",
+                    span,
+                    "expected an exclusive reference to a mutable place",
+                ));
+            };
+            self.world.ensure_sized(&t, span)?;
+            if self.world.has_ref(&t) {
+                return Err(Diagnostic::unsupported(
+                    span,
+                    "exchanging reference-bearing values",
+                ));
+            }
+            let (builtin, want, out) = if op == "swap" {
+                (Builtin::Swap, self.ty(a), Ty::Unit)
+            } else {
+                (Builtin::Replace, (*t).clone(), *t)
+            };
+            let b = self.expr(&args[1].1, Some(&want))?;
+            return Ok(self.value(out, Rvalue::Builtin(builtin, vec![a, b]), span));
+        }
+        if let Some(op @ ("size_of" | "align_of" | "offset_of")) = path.as_deref() {
+            return self.query_layout(op, args, span);
+        }
+        if let ExprKind::Field(base, field) = &callee.kind {
+            if let Some(name) = base.path()
+                && let Some(target) = Ty::primitive(&name)
+            {
+                return self.primitive_fn(&target, &field.kind, args, span);
+            }
+            let obj = self.storage(base, true)?;
+            let mut field_obj = obj.clone().auto(span)?;
+            if let Some((def, _)) = self.world.def(&field_obj.ty)
+                && let Some(i) = def.fields.iter().position(|m| m.name == field.kind)
+            {
+                if !def.fields[i].public && def.fields[i].span.file != span.file {
+                    return Err(Diagnostic::new("E0210", field.span, "field is private"));
+                }
+                field_obj.ty = self.world.fields(&field_obj.ty)[i].clone();
+                field_obj.place.path.push(Projection::Field(i));
+                return self.call_value(field_obj, args, span);
+            }
+            return self.method(obj, field, args, expected, span);
+        }
+        let Some(name) = path else {
+            let obj = self.storage(callee, true)?;
+            return self.call_value(obj, args, span);
+        };
+        let (builtin, input, output) = match name.as_str() {
+            "print" | "eprint" => {
+                self.world.require(Layer::Std, span, &name)?;
+                (Builtin::Print(name == "eprint"), None, Ty::Unit)
+            }
+            "assert" => (Builtin::Assert, Some(Ty::Bool), Ty::Unit),
+            "panic" => (Builtin::Panic, Some(Ty::text()), Ty::Never),
+            "drop" => (Builtin::Drop, None, Ty::Unit),
+            _ => return Err(unknown(&name, callee.span)),
+        };
+        arity(args.len(), 1, span)?;
+        let x = &args[0].1;
+        let value = if matches!(builtin, Builtin::Print(_)) {
+            self.print_arg(x)?
+        } else {
+            self.expr(x, input.as_ref())?
+        };
+        Ok(self.value(output, Rvalue::Builtin(builtin, vec![value]), span))
+    }
+    pub(super) fn print_arg(&mut self, x: &Expr) -> DResult<Local> {
+        let s = self.storage(x, true)?;
+        if matches!(s.ty, Ty::Ref(true, _)) {
+            let referent = s.deref(x.span, false)?;
+            return self.borrow_storage(referent, false, None, x.span);
+        }
+        if self.world.copy(&s.ty) {
+            self.read_storage(s, x.span, None)
+        } else {
+            self.borrow_storage(s, false, None, x.span)
+        }
+    }
+    pub(super) fn invoke(
+        &mut self,
+        name: &str,
+        receiver: Option<Storage>,
+        args: &[(Option<Name>, Expr)],
+        span: Span,
+    ) -> DResult<Local> {
+        let sig = &self.world.functions[name];
+        let skip = usize::from(receiver.is_some());
+        if skip > sig.args.len() {
+            return Err(Diagnostic::new(
+                "E0301",
+                span,
+                "associated function has no receiver",
+            ));
+        }
+        arity(args.len(), sig.args.len() - skip, span)?;
+        if sig.unsafe_ && self.unsafe_depth == 0 {
+            return Err(Diagnostic::new(
+                "E0601",
+                span,
+                "unsafe call requires an explicit unsafe block",
+            ));
+        }
+        let mut substitutions = Substitution::new();
+        for (key, t) in &sig.params {
+            if key != "Self"
+                && !key.contains('.')
+                && let Ty::Param(id) = t
+            {
+                substitutions.insert(id.clone(), self.inf.fresh(Class::Any, span));
+                if let Some(fields) = self.world.traits.projections.get(id) {
+                    for (name, t) in fields {
+                        let field = format!("{id}.{name}");
+                        if *t == Ty::Param(field.clone()) {
+                            substitutions.insert(field, self.inf.fresh(Class::Any, span));
+                        }
+                    }
+                }
+            }
+        }
+        let mut values = vec![];
+        if let Some(obj) = receiver {
+            let target = sig.args[0].substitute(&substitutions);
+            let expected = &target;
+            let value = if let Ty::Ref(m, inner) = expected {
+                self.borrow_storage(obj, *m, Some(inner), span)?
+            } else {
+                self.read_storage(obj, span, Some(expected))?
+            };
+            self.expect(value, expected, span)?;
+            values.push(value);
+        }
+        for ((_, e), ty) in args.iter().zip(&sig.args[skip..]) {
+            let expected = ty.substitute(&substitutions);
+            if let (Ty::Param(id), ExprKind::Closure(m, names, body)) = (ty, &e.kind)
+                && let Some((_, signature)) = self.world.traits.callables.get(id)
+            {
+                let sig = signature.substitute(&substitutions);
+                let value = self.closure(*m, names, body, Some(&sig), e.span)?;
+                self.expect(value, &expected, e.span)?;
+                values.push(value)
+            } else {
+                values.push(self.expr(e, Some(&expected))?)
+            }
+        }
+        let result = self.value(
+            sig.output.substitute(&substitutions),
+            Rvalue::Call(name.into(), values),
+            span,
+        );
+        if !substitutions.is_empty() {
+            self.body.instances.insert(result, substitutions);
+        }
+        Ok(result)
+    }
+    pub(super) fn method(
+        &mut self,
+        obj: Storage,
+        field: &Name,
+        args: &[(Option<Name>, Expr)],
+        _expected: Option<&Ty>,
+        span: Span,
+    ) -> DResult<Local> {
+        let name = field.kind.as_str();
+        if name == "__drop" {
+            return Err(Diagnostic::new(
+                "E0401",
+                span,
+                "use drop(value) to destroy a value",
+            ));
+        }
+        let obj = obj.auto(span)?;
+        let ty = self.inf.defaulted(&obj.ty);
+        if let Ty::Dyn(interface) = &ty {
+            let methods = self.world.object_methods(interface, span)?;
+            let index = methods
+                .iter()
+                .position(|m| m.name.kind == name)
+                .ok_or_else(|| unknown(name, field.span))?;
+            let key =
+                self.resolve_method(&format!("__trait_{interface}"), name, Some(interface), span)?;
+            let sig = &self.world.functions[&key];
+            arity(args.len(), sig.args.len() - 1, span)?;
+            let mut values = vec![self.borrow_storage(
+                obj,
+                matches!(sig.args[0], Ty::Ref(true, _)),
+                None,
+                span,
+            )?];
+            for ((_, arg), t) in args.iter().zip(&sig.args[1..]) {
+                values.push(self.expr(arg, Some(t))?)
+            }
+            return Ok(self.value(sig.output.clone(), Rvalue::Virtual(index, values), span));
+        }
+        if (ty.is_adt("Option") || ty.is_adt("Result"))
+            && let Some(result) = self.outcome_method(&obj, name, args, span)?
+        {
+            return Ok(result);
+        }
+        if name == "is_null" && matches!(ty, Ty::Raw(..)) {
+            arity(args.len(), 0, span)?;
+            let id = self.read_storage(obj, span, None)?;
+            return Ok(self.value(Ty::Bool, Rvalue::Builtin(Builtin::IsNull, vec![id]), span));
+        }
+        if name == "split_at_mut"
+            && let Some(elem) = ty.sequence_item()
+        {
+            arity(args.len(), 1, span)?;
+            obj.writable(&self.body, span)?;
+            let slice = Ty::Slice(Box::new(elem.clone())).reference(true);
+            let view = self.value(slice.clone(), Rvalue::Slice(true, obj.place, None), span);
+            let pivot = self.expr(&args[0].1, Some(&Ty::USIZE))?;
+            return Ok(self.value(
+                Ty::Tuple(vec![slice.clone(), slice]),
+                Rvalue::Builtin(Builtin::Split, vec![view, pivot]),
+                span,
+            ));
+        }
+        if matches!(name, "get" | "get_mut" | "get_range")
+            && (ty.sequence_item().is_some()
+                || (name == "get_range" && (ty == Ty::Str || ty.is_adt("String"))))
+        {
+            arity(args.len(), 1, span)?;
+            let mutable = name == "get_mut";
+            let range = name == "get_range";
+            let (view, item) = if let Some(elem) = ty.sequence_item() {
+                if mutable {
+                    obj.writable(&self.body, span)?;
+                }
+                let slice = Ty::Slice(Box::new(elem.clone())).reference(mutable);
+                let view = self.value(slice.clone(), Rvalue::Slice(mutable, obj.place, None), span);
+                (
+                    view,
+                    if range {
+                        slice
+                    } else {
+                        elem.clone().reference(mutable)
+                    },
+                )
+            } else {
+                (
+                    self.value(Ty::text(), Rvalue::View(obj.place), span),
+                    Ty::text(),
+                )
+            };
+            let index = &args[0].1;
+            let call = if range {
+                let ExprKind::Binary(op, lo, hi) = &index.kind else {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        index.span,
+                        "expected a half-open range 'start..end'",
+                    ));
+                };
+                if op != ".." {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        index.span,
+                        "expected a half-open range 'start..end'",
+                    ));
+                }
+                let lo = self.expr(lo, Some(&Ty::USIZE))?;
+                let hi = self.expr(hi, Some(&Ty::USIZE))?;
+                Rvalue::Builtin(Builtin::GetRange, vec![view, lo, hi])
+            } else {
+                let at = self.expr(index, Some(&Ty::USIZE))?;
+                Rvalue::Builtin(Builtin::Get, vec![view, at])
+            };
+            return Ok(self.value(Ty::option(item), call, span));
+        }
+        if name == "as_ptr"
+            && let Some(elem) = ty.sequence_item()
+        {
+            arity(args.len(), 0, span)?;
+            let slice = self.value(
+                Ty::Slice(Box::new(elem.clone())).reference(false),
+                Rvalue::Slice(false, obj.place, None),
+                span,
+            );
+            return Ok(self.value(
+                Ty::Raw(false, Box::new(elem.clone())),
+                Rvalue::Builtin(Builtin::Pointer, vec![slice]),
+                span,
+            ));
+        }
+        if let Ty::Adt(n, _) | Ty::Param(n) = &ty {
+            let key = self.resolve_method(n, name, None, field.span)?;
+            if let Some(item) = self.world.items.get(&key)
+                && item.span.file != span.file
+                && !item.public
+            {
+                return Err(Diagnostic::new("E0210", span, "method is private")
+                    .label(item.name.span, "declared here"));
+            }
+            if let Some(Item {
+                kind: ItemKind::Function(f),
+                ..
+            }) = self.world.items.get(&key)
+            {
+                if f.args.first().is_none_or(|a| a.0.kind != "self") {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        span,
+                        "use the type name to call this associated function",
+                    ));
+                }
+                return self.invoke(&key, Some(obj), args, span);
+            }
+        }
+        if matches!(name, "len" | "is_empty")
+            && (ty.sequence_item().is_some() || ty == Ty::Str || ty.is_adt("String"))
+        {
+            arity(args.len(), 0, span)?;
+            let len = self.value(Ty::USIZE, Rvalue::Len(obj.place), span);
+            if name == "len" {
+                return Ok(len);
+            }
+            let zero = self.constant(Ty::USIZE, Constant::Int(0), span);
+            return Ok(self.value(Ty::Bool, Rvalue::Binary("==".into(), len, zero), span));
+        }
+        if name == "clone" && self.world.copy(&ty) {
+            arity(args.len(), 0, span)?;
+            return self.read_storage(obj, span, None);
+        }
+        if (ty == Ty::Str || ty.is_adt("String")) && matches!(name, "split" | "replace") {
+            self.world.require(Layer::Alloc, span, name)?;
+            let split = name == "split";
+            arity(args.len(), if split { 1 } else { 2 }, span)?;
+            let mut values = vec![self.value(Ty::text(), Rvalue::View(obj.place), span)];
+            for (_, e) in args {
+                values.push(self.expr(e, Some(&Ty::text()))?)
+            }
+            let key = if split {
+                "__core.split"
+            } else {
+                "__core.replace_text"
+            };
+            return Ok(self.value(
+                self.world.functions[key].output.clone(),
+                Rvalue::Call(key.into(), values),
+                span,
+            ));
+        }
+        if (ty == Ty::Str || ty.is_adt("String"))
+            && matches!(name, "starts_with" | "ends_with" | "contains")
+        {
+            arity(args.len(), 1, span)?;
+            let input = self.value(Ty::text(), Rvalue::View(obj.place), span);
+            let needle = self.expr(&args[0].1, Some(&Ty::text()))?;
+            return Ok(self.value(
+                Ty::Bool,
+                Rvalue::Call(format!("__core.{name}"), vec![input, needle]),
+                span,
+            ));
+        }
+        if (ty == Ty::Str || ty.is_adt("String")) && matches!(name, "bytes" | "trim" | "parse_u32")
+        {
+            arity(args.len(), 0, span)?;
+            let view = self.value(Ty::text(), Rvalue::View(obj.place), span);
+            return Ok(match name {
+                "bytes" => self.value(
+                    Ty::Slice(Box::new(Ty::U8)).reference(false),
+                    Rvalue::Read(Place::new(view)),
+                    span,
+                ),
+                "trim" => self.value(Ty::text(), Rvalue::Builtin(Builtin::Trim, vec![view]), span),
+                _ => self.value(
+                    Ty::result(Ty::U32, Ty::adt("ParseIntError", vec![])),
+                    Rvalue::Call("__core.parse_u32".into(), vec![view]),
+                    span,
+                ),
+            });
+        }
+        if ty.is_adt("Vec") && name == "contains" {
+            arity(args.len(), 1, span)?;
+            return self.contains_item(obj, &args[0].1, span);
+        }
+        if ty.is_buffer()
+            && let Some(value) = self.buffer_method(&obj, name, args, span)?
+        {
+            return Ok(value);
+        }
+        if ty.numeric() {
+            if let Some(op @ ("add" | "sub" | "mul" | "div" | "rem")) =
+                name.strip_prefix("checked_")
+                && matches!(ty, Ty::Int(_))
+            {
+                arity(args.len(), 1, span)?;
+                let a = self.read_storage(obj, span, None)?;
+                let b = self.expr(&args[0].1, Some(&self.ty(a)))?;
+                return Ok(self.value(
+                    Ty::option(self.ty(a)),
+                    Rvalue::Builtin(Builtin::Checked(op.into()), vec![a, b]),
+                    span,
+                ));
+            }
+            let kind = if let Some(op) = name.strip_prefix("wrapping_") {
+                Some((false, op))
+            } else {
+                name.strip_prefix("saturating_").map(|op| (true, op))
+            };
+            if let Some((saturate, op @ ("add" | "sub" | "mul"))) = kind
+                && matches!(ty, Ty::Int(_))
+            {
+                arity(args.len(), 1, span)?;
+                let a = self.read_storage(obj, span, None)?;
+                let b = self.expr(&args[0].1, Some(&self.ty(a)))?;
+                let op = if saturate {
+                    Builtin::Saturating(op.into())
+                } else {
+                    Builtin::Wrapping(op.into())
+                };
+                return Ok(self.value(self.ty(a), Rvalue::Builtin(op, vec![a, b]), span));
+            }
+            if name == "trunc_i32" && matches!(ty, Ty::Float(_)) {
+                arity(args.len(), 0, span)?;
+                let x = self.read_storage(obj, span, None)?;
+                return Ok(self.value(
+                    Ty::option(Ty::I32),
+                    Rvalue::Builtin(Builtin::TruncI32, vec![x]),
+                    span,
+                ));
+            }
+            let output = match (name, &ty) {
+                ("to_f64", Ty::Int(_)) => Some(Ty::Float(64)),
+                ("to_bits", Ty::Float(w)) => Some(Ty::Int(Int {
+                    bits: *w,
+                    signed: false,
+                })),
+                (s, Ty::Int(_)) if s.starts_with("truncate_") => {
+                    Ty::primitive(&s[9..]).filter(|t| matches!(t, Ty::Int(_)))
+                }
+                _ => None,
+            };
+            if let Some(out) = output {
+                arity(args.len(), 0, span)?;
+                let arg = self.read_storage(obj, span, None)?;
+                return Ok(self.value(
+                    out,
+                    Rvalue::Builtin(
+                        if matches!(name, "from_bits" | "to_bits") {
+                            Builtin::Bits
+                        } else {
+                            Builtin::Convert
+                        },
+                        vec![arg],
+                    ),
+                    span,
+                ));
+            }
+        }
+        Err(Diagnostic::new(
+            "E0201",
+            field.span,
+            format!("'{ty}' has no method '{name}'"),
+        ))
+    }
+    fn query_layout(
+        &mut self,
+        op: &str,
+        args: &[(Option<Name>, Expr)],
+        span: Span,
+    ) -> DResult<Local> {
+        arity(args.len(), if op == "offset_of" { 2 } else { 1 }, span)?;
+        let expr = &args[0].1;
+        let name = expr
+            .path()
+            .ok_or_else(|| Diagnostic::new("E0301", expr.span, "expected a named type"))?;
+        let annotation = Type::named(Name::new(name, expr.span));
+        let ty = self.world.value_with(&annotation, &self.sig.params)?;
+        let layout = self.world.layout(&ty, expr.span)?;
+        let number = match op {
+            "size_of" => layout.size,
+            "align_of" => layout.align,
+            _ => {
+                let field = &args[1].1;
+                let Some((def, _)) = self.world.def(&ty) else {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        expr.span,
+                        "expected a record type",
+                    ));
+                };
+                let ExprKind::Name(n) = &field.kind else {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        field.span,
+                        "expected a field name",
+                    ));
+                };
+                let i = def
+                    .fields
+                    .iter()
+                    .position(|m| m.name == *n)
+                    .ok_or_else(|| unknown(n, field.span))?;
+                let member = &def.fields[i];
+                if !member.public && member.span.file != span.file {
+                    return Err(Diagnostic::new("E0210", field.span, "field is private"));
+                }
+                layout.offsets[i]
+            }
+        };
+        Ok(self.constant(Ty::USIZE, Constant::Int(u128::from(number)), span))
+    }
+    fn primitive_fn(
+        &mut self,
+        target: &Ty,
+        name: &str,
+        args: &[(Option<Name>, Expr)],
+        span: Span,
+    ) -> DResult<Local> {
+        arity(args.len(), 1, span)?;
+        if name == "from_u32" && *target == Ty::Char {
+            let x = self.expr(&args[0].1, Some(&Ty::U32))?;
+            return Ok(self.value(
+                Ty::option(Ty::Char),
+                Rvalue::Builtin(Builtin::ScalarFromU32, vec![x]),
+                span,
+            ));
+        }
+        let want = if name == "from_bits"
+            && let Ty::Float(w) = target
+        {
+            Some(Ty::Int(Int {
+                bits: *w,
+                signed: false,
+            }))
+        } else {
+            None
+        };
+        let arg = self.expr(&args[0].1, want.as_ref())?;
+        let from = self.inf.defaulted(self.body.ty(arg));
+        self.expect(arg, &from, args[0].1.span)?;
+        let ptr = self.world.config.pointer_width;
+        if name == "try_from" && matches!((&from, target), (Ty::Int(_), Ty::Int(_))) {
+            let result = Ty::result(target.clone(), Ty::adt("RangeError", vec![]));
+            return Ok(self.value(result, Rvalue::Builtin(Builtin::TryFrom, vec![arg]), span));
+        }
+        let valid = match (name, &from, target) {
+            ("from", Ty::Int(a), Ty::Int(b)) => {
+                (!a.signed || b.signed) && (*a).max(ptr) <= (*b).max(ptr)
+            }
+            ("from_bits", Ty::Int(i), Ty::Float(w)) => !i.signed && i.bits == *w,
+            ("from", Ty::Float(32), Ty::Float(64)) => true,
+            _ => false,
+        };
+        if !valid {
+            return Err(Diagnostic::new(
+                "E0301",
+                span,
+                format!("cannot use {target}.{name} with {from}"),
+            ));
+        }
+        Ok(self.value(
+            target.clone(),
+            Rvalue::Builtin(
+                if matches!(name, "from_bits" | "to_bits") {
+                    Builtin::Bits
+                } else {
+                    Builtin::Convert
+                },
+                vec![arg],
+            ),
+            span,
+        ))
+    }
+}

@@ -1,0 +1,12 @@
+fn main():
+    var text = String.from("tep")
+    var append = |c| text.push(c)
+    append('!')
+    append('?')
+    print(text)
+    let length = move || text.len()
+    print(length())
+    print(length())
+    let saved = String.from("moved")
+    let once = move || saved
+    print(once())

@@ -1,0 +1,26 @@
+trait Shape:
+    fn area(&self) -> f64
+
+struct Rectangle:
+    width: f64
+    height: f64
+
+impl Shape for Rectangle:
+    fn area(&self) -> f64:
+        return self.width * self.height
+
+struct Square:
+    side: f64
+
+impl Shape for Square:
+    fn area(&self) -> f64:
+        return self.side * self.side
+
+fn show_area(shape: &dyn Shape):
+    print(shape.area())
+
+fn main():
+    let rectangle = Rectangle(width=5.0, height=4.0)
+    let square = Square(side=3.0)
+    show_area(&rectangle)
+    show_area(&square)

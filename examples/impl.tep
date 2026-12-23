@@ -1,0 +1,27 @@
+struct Pair[A, B]:
+    first: A
+    second: B
+
+impl[A, B] Pair[A, B]:
+    fn swap(self) -> Pair[B, A]:
+        return Pair(first=self.second, second=self.first)
+
+    fn with_first[C](self, x: C) -> Pair[C, B]:
+        return Pair(first=x, second=self.second)
+
+trait Width:
+    fn width(&self) -> usize
+
+impl[A, B] Width for Pair[A, B]:
+    fn width(&self) -> usize:
+        return 2
+
+fn main():
+    let pair = Pair(first=10, second=20)
+    let reversed = pair.swap()
+    print(reversed.first)
+    let words = Pair(first=String.from("hello"), second=Some(7))
+    let changed = words.with_first(String.from("new"))
+    print(Width.width(&changed))
+    print(changed.first)
+    print(changed.second.unwrap_or(0))

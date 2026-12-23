@@ -1,0 +1,27 @@
+enum Failure:
+    Negative
+    Zero
+
+fn validate(x: i32) -> Result[i32, Failure]:
+    if x < 0:
+        return Err(Failure.Negative)
+    if x == 0:
+        return Err(Failure.Zero)
+    return Ok(x)
+
+fn twice(x: i32) -> Result[i32, Failure]:
+    let n = validate(x)?
+    return Ok(n * 2)
+
+fn main():
+    for i in -1..4:
+        match twice(i):
+            case Ok(n) if n == 2:
+                print("two")
+            case Ok(n):
+                print(n)
+            case Err(Failure.Negative) | Err(Failure.Zero):
+                print("invalid")
+    let (a, b) = (1, true)
+    print(a)
+    print(b)

@@ -1,0 +1,14 @@
+fn adjust(data: &mut [i32]):
+    let (left, right) = data.split_at_mut(2)
+    left[0] += 10
+    right[0] += left[0]
+    let (empty, rest) = right.split_at_mut(0)
+    assert(empty.is_empty())
+    print(rest[0])
+
+fn main():
+    var data = [1, 2, 3, 4]
+    adjust(&mut data)
+    let (whole, empty) = data.split_at_mut(4)
+    assert(empty.is_empty())
+    print(whole[0])

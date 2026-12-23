@@ -1,0 +1,47 @@
+fn second_byte(bytes: &[u8]) -> Option[u8]:
+    let item = bytes.get(1)?
+    return Some(*item)
+
+pub fn lookup['a](names: &'a [String], index: usize) -> Option[&'a str]:
+    let name = names.get(index)?
+    return Some(name.as_str())
+
+fn fallback() -> String:
+    print("evaluated")
+    return String.from("unused")
+
+fn main():
+    let a: u8 = 250
+    print(a.wrapping_add(10))
+    print(a.checked_add(10).is_none())
+    print(a.checked_add(5).expect("fits"))
+    let b: i8 = -128
+    assert(b.checked_sub(1).is_none())
+    assert(b.checked_mul(-1).is_none())
+    assert(b.checked_div(-1).is_none())
+    assert(b.checked_rem(-1).is_none())
+    assert(b.checked_div(0).is_none())
+    print(b.checked_div(2).unwrap_or(0))
+    let word = "café"
+    print(word.get_range(0..4).is_none())
+    print(word.get_range(0..3).expect("prefix"))
+    print(word.get_range(3..5).expect("suffix"))
+    assert(word.get_range(4..5).is_none())
+    assert(word.get_range(5..5).is_some())
+    assert(word.get_range(5..3).is_none())
+    assert(word.get_range(0..usize.MAX).is_none())
+    assert("".get_range(0..0).is_some())
+    print(second_byte(word.bytes()).unwrap_or(0))
+    var values: [i32; 3] = [10, 20, 30]
+    let item = values.get_mut(1).expect("second slot")
+    *item += 1
+    print(*values.get(1).expect("updated"))
+    print(values.get_range(1..3).expect("tail").len())
+    assert(values.get_range(3..1).is_none())
+    assert(values.get_range(3..4).is_none())
+    assert(values.get(usize.MAX).is_none())
+    let names = [String.from("Ada")]
+    print(lookup(&names, 0).expect("first name"))
+    print(lookup(&names, 1).ok_or("missing").is_err())
+    let owned: Option[String] = Some(String.from("chosen"))
+    print(owned.unwrap_or(fallback()))

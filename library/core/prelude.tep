@@ -1,0 +1,34 @@
+## An optional value. None represents absence.
+pub enum Option[T]:
+    None
+    Some(T)
+
+## A value or a recoverable error.
+pub enum Result[T, E]:
+    Ok(T)
+    Err(E)
+
+pub enum RangeError:
+    OutsideRange
+
+pub enum Ordering:
+    Less
+    Equal
+    Greater
+
+pub enum ParseIntError:
+    Empty
+    InvalidDigit
+    Overflow
+
+pub trait Iterator:
+    type Item
+    fn next(&mut self) -> Option[Self.Item]
+
+pub trait IntoIterator:
+    type Item
+    type Iter
+    fn into_iter(self) -> Self.Iter
+
+pub enum AllocError:
+    AllocationFailed

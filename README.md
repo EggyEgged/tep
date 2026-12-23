@@ -1,0 +1,129 @@
+# tep
+
+**A proposed general-purpose language for writing small programs and native systems software in the same language.**
+
+Start with a file, a function and a few values. When the job calls for a fixed memory budget, a particular data layout or an existing C library, keep the same control flow, types and tools.
+
+```tep
+fn first_even(numbers: &[i32]) -> Option[i32]:
+    for n in numbers:
+        if *n % 2 == 0:
+            return Some(*n)
+    return None
+
+fn main():
+    let samples = [7, 11, 18, 21]
+    match first_even(&samples):
+        case Some(n):
+            print(n)
+        case None:
+            print("no even sample")
+```
+
+This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
+
+**Status · Experimental compiler, design draft 0.1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+
+## Build and run
+
+The initial host is x86-64 Linux with stable Rust 1.91 or newer, Clang/LLVM 23 and a C toolchain. From this directory run the following commands.
+
+```sh
+cargo build --locked
+export PATH="$PWD/target/debug:$PATH"
+tep check examples/hello.tep
+tep run examples/add.tep
+tep build examples/evens.tep --release
+./examples/evens
+tep run examples/checked.tep
+tep build tests/ffi/count.tep --emit staticlib --out-dir target/ffi
+(cd examples/scores && tep test --frozen && tep run --frozen && tep doc --frozen)
+cargo test --workspace --locked
+```
+
+The compiler generates LLVM IR directly. The resulting native programs run independently of Cargo, Clang and tep. The [examples](examples) directory contains runnable sources. Use `tep help` for the commands in this build.
+
+For an optimized compiler, run `cargo build --release --locked` and use
+`target/release/tep`. The score report reads `scores.txt` relative to the current
+working directory. The [compiler notes](IMPLEMENTATION.md) cover verification,
+the [byte benchmark](benchmarks/count/README.md), and the core-only link example.
+
+## Try the experimental abstraction checkpoint
+
+Run `tep run examples/chains.tep` for a lazy filter and map whose first
+result is 60. Use `tep interpret` on the same file to check the lowered
+program. Explore these standalone examples next.
+
+| Task | Runnable sources |
+| --- | --- |
+| Keep two borrows independent | [Slice splitting](examples/split.tep), [mixed lifetimes](examples/regions.tep), [generic fields](examples/borrowed_generics.tep) |
+| Specialize a method or use an associated type | [Pair](examples/impl.tep), [Source](examples/associated.tep) |
+| Choose a callable | [Pointers](examples/functions.tep), [inferred closures](examples/closures.tep), [mutable and move captures](examples/capture.tep), [borrowed trait objects](examples/dispatch.tep) |
+| Traverse a collection | [Custom iterators](examples/iterator.tep), [adapter chains](examples/chains.tep), [zip and chain](examples/paired.tep) |
+| Work with owned values | [Option and Result](examples/functional.tep), [fallible growth](examples/growth.tep), [UTF-8 splitting](examples/text.tep) |
+
+The [abstraction benchmarks](benchmarks/abstractions/README.md) include
+allocation counts and assembly observations. Check the [supported subset
+and remaining limitations](PROGRESS.md) before using these features.
+
+## Read by task
+
+| I want to… | Start here | Then try |
+| --- | --- | --- |
+| See how tep feels | [First program](docs/guide/first-program.md) | [Build a small report tool](docs/guide/report.md) |
+| Understand what makes a program valid | [Values and types](docs/reference/types.md) | [Ownership](docs/reference/ownership.md) |
+| Evaluate tep for an existing codebase | [Moving from C or Rust](docs/guide/migration.md) | [C boundaries](docs/systems/c-interop.md) |
+| Implement a frontend | [Lexical rules and grammar](docs/reference/grammar.md) | [Compiler plan](docs/project/compiler.md) |
+| Challenge a design choice | [Design brief](docs/project/design.md) | [Decision log](docs/project/decisions.md) |
+| Decide whether tep is ready | [Release plan](docs/project/roadmap.md) | [Evidence required](docs/project/validation.md) |
+
+## Complete handbook
+
+### Learning tep
+
+[Quick reference](docs/guide/quick-reference.md) — common forms, signatures, borrowing and error handling at a glance.
+
+1. [First program](docs/guide/first-program.md) — files, bindings, branches, loops, functions and a first borrow.
+2. [A report tool from end to end](docs/guide/report.md) — input, validation, typed errors, tests and exit status.
+3. [Migration playbook](docs/guide/migration.md) — replacing a C component, porting Rust abstractions and adapting habits from Python and Lua.
+
+### Language reference
+
+1. [Source and grammar](docs/reference/grammar.md) — tokens, indentation, precedence and a parser blueprint.
+2. [Values and types](docs/reference/types.md) — primitive types, literals, arithmetic, conversions, containers and inference.
+3. [Functions and control flow](docs/reference/flow.md) — calls, evaluation, loops, closures and iterators.
+4. [Records, enums and patterns](docs/reference/data.md) — construction, destructuring, guards and coverage.
+5. [Ownership and borrowing](docs/reference/ownership.md) — moves, references, lifetimes, mutation and destruction.
+6. [Traits and generics](docs/reference/traits.md) — bounds, implementations, coherence and dispatch.
+7. [Errors and panics](docs/reference/errors.md) — propagation, recovery, termination and cleanup.
+8. [Modules and visibility](docs/reference/modules.md) — imports, privacy, name resolution and package interfaces.
+
+### Systems programming
+
+1. [Execution, memory and layout](docs/systems/memory.md) — representation, initialization, allocation, raw operations and the unsafe contract.
+2. [C interoperability](docs/systems/c-interop.md) — imports, exports, ownership across the ABI and a checked wrapper.
+3. [Concurrency](docs/systems/concurrency.md) — thread transfer, synchronization, scoped access and atomics.
+4. [Embedded and freestanding tep](docs/systems/embedded.md) — fixed storage, startup, device access and a small state machine.
+5. [Standard library](docs/systems/library.md) — library layers, contracts, costs and module inventory.
+
+### Development experience
+
+1. [Command line and builds](docs/tools/cli.md) — file mode, project mode, profiles, testing and editor integration.
+2. [Packages and dependencies](docs/tools/packages.md) — manifests, resolution, lockfiles, workspaces and publishing.
+3. [Diagnostics and style](docs/tools/diagnostics.md) — messages, fixes, formatting and lint policies.
+
+### Building the language
+
+1. [Design brief](docs/project/design.md) — user needs, design constraints and trade-offs.
+2. [Compiler plan](docs/project/compiler.md) — stages, internal representations, safety checks and code generation.
+3. [Validation plan](docs/project/validation.md) — conformance cases, differential tests and performance experiments.
+4. [Release plan](docs/project/roadmap.md) — dependency order, deliverables, gates and stabilization.
+5. [Decision log](docs/project/decisions.md) — rationale, alternatives, unresolved questions and change process.
+
+## How to read the draft
+
+The **reference** defines source semantics. **Systems** defines the runtime, library and foreign interfaces. **Tools** defines the intended developer workflow. The guides illustrate those contracts. Project pages explain how to build and evaluate them. In a conflict, prefer the page that owns the contract and file a documentation defect against the other page.
+
+Unless a passage says *candidate*, *open* or *later*, it describes the proposed first stable language. Earlier milestones implement subsets. `must` describes a requirement on an implementation, `may` grants permission, and a snippet marked **rejected** specifies a negative test. Examples without a module declaration are in a package root. Fragments may omit surrounding declarations identified in the text.
+
+The replacement goal is **source migration and incremental integration**. C library interfaces are the first bridge. Existing Rust callers can use that same bridge. Neither language's source files are valid tep by assumption, and the draft promises no binary compatibility with a Rust-specific calling convention.

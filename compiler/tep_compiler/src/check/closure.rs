@@ -1,0 +1,240 @@
+//! Lift expression bodies into ordinary functions. Infer capture modes from
+//! the operations emitted for each free binding, before rewriting their places.
+use super::{expr::arity, place::Storage, *};
+use AccessMode::*;
+use tep_frontend::lexer::FormatPart;
+
+fn names(e: &Expr, bound: &mut Vec<String>, out: &mut Vec<Name>) {
+    let mut record = |n: &String| {
+        if !bound.contains(n) && !out.iter().any(|x| x.kind == *n) {
+            out.push(Name::new(n.clone(), e.span))
+        }
+    };
+    match &e.kind {
+        ExprKind::Name(n) => record(n),
+        ExprKind::Field(x, _) | ExprKind::Unary(_, x) | ExprKind::Try(x) => names(x, bound, out),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            names(a, bound, out);
+            names(b, bound, out)
+        }
+        ExprKind::Call(f, args) => {
+            names(f, bound, out);
+            for (_, arg) in args {
+                names(arg, bound, out)
+            }
+        }
+        ExprKind::Tuple(xs) | ExprKind::List(xs) => {
+            for x in xs {
+                names(x, bound, out)
+            }
+        }
+        ExprKind::Format(parts) => {
+            for p in parts {
+                if let FormatPart::Field(path) = p {
+                    record(&path[0])
+                }
+            }
+        }
+        ExprKind::Closure(_, args, body) => {
+            let len = bound.len();
+            bound.extend(args.iter().map(|n| n.kind.clone()));
+            names(body, bound, out);
+            bound.truncate(len)
+        }
+        ExprKind::Lit(_) => {}
+    }
+}
+
+fn capture_mode(checker: &Checker<'_>, id: Local) -> AccessMode {
+    let mut mode = Shared;
+    for inst in checker.body.blocks.iter().flat_map(|b| &b.stmts) {
+        let Op::Set(_, rhs) = &inst.kind else {
+            continue;
+        };
+        match rhs {
+            Rvalue::Object(true, p, _) | Rvalue::Borrow(true, p) | Rvalue::Slice(true, p, _)
+                if p.base == id =>
+            {
+                mode = Exclusive
+            }
+            Rvalue::Read(p) | Rvalue::Unpack(p, _)
+                if p.base == id
+                    && !checker.world.copy(
+                        &checker
+                            .inf
+                            .defaulted(&checker.world.place_ty(&checker.body, p)),
+                    ) =>
+            {
+                return Consume;
+            }
+            _ => {}
+        }
+    }
+    mode
+}
+fn adjust(body: &mut Body, id: Local, mutable: bool) {
+    body.locals[id].ty = body.ty(id).clone().reference(mutable);
+    for inst in body.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        let p = match &mut inst.kind {
+            Op::Bounds(p, _)
+            | Op::Reserve(p)
+            | Op::Release(p)
+            | Op::Set(
+                _,
+                Rvalue::Read(p)
+                | Rvalue::Unpack(p, _)
+                | Rvalue::View(p)
+                | Rvalue::Len(p)
+                | Rvalue::Object(_, p, _)
+                | Rvalue::Borrow(_, p)
+                | Rvalue::Slice(_, p, _)
+                | Rvalue::Tag(p),
+            ) => p,
+            _ => continue,
+        };
+        if p.base == id {
+            p.path.insert(0, Projection::Deref)
+        }
+    }
+}
+impl Checker<'_> {
+    pub(super) fn closure(
+        &mut self,
+        moved: bool,
+        params: &[Name],
+        expr: &Expr,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> DResult<Local> {
+        let mut free = vec![];
+        let mut bound = params.iter().map(|p| p.kind.clone()).collect();
+        names(expr, &mut bound, &mut free);
+        free.retain(|n| self.lookup(&n.kind).is_some() || self.guard_storage(&n.kind).is_some());
+        let captures = free
+            .iter()
+            .map(|n| self.storage(&Expr::new(ExprKind::Name(n.kind.clone()), n.span), false))
+            .collect::<DResult<Vec<_>>>()?;
+        let (inputs, result) =
+            if let Some(Ty::Fn(args, out)) = expected.map(|t| self.inf.resolve(t)) {
+                arity(params.len(), args.len(), span)?;
+                (args, Some(*out))
+            } else {
+                (
+                    params
+                        .iter()
+                        .map(|p| self.inf.fresh(Class::Any, p.span))
+                        .collect(),
+                    None,
+                )
+            };
+        let symbol = format!(
+            "{}.__closure_{}_{}_{}",
+            self.body.name,
+            span.file,
+            span.start,
+            self.body.locals.len()
+        );
+        let mut sig = Signature {
+            args: captures
+                .iter()
+                .map(|s| s.ty.clone())
+                .chain(inputs.clone())
+                .collect(),
+            output: result.clone().unwrap_or(Ty::Unit),
+            span,
+            unsafe_: false,
+            export: None,
+            import: None,
+            inputs: vec![],
+            result_life: Regions::new(),
+            params: self.sig.params.clone(),
+        };
+        let mut child = Checker::new(self.world, &symbol, &sig);
+        child.inf = std::mem::take(&mut self.inf);
+        for (i, (name, ty)) in free.iter().chain(params).zip(&sig.args).enumerate() {
+            child.bind(name, ty.clone(), i < free.len())?;
+        }
+        let ret = child.expr(expr, result.as_ref())?;
+        child.return_value(ret, expr.span);
+        let output = child.ty(ret);
+        let modes: Vec<_> = (0..free.len()).map(|i| capture_mode(&child, i)).collect();
+        for (i, mode) in modes.iter().enumerate() {
+            if *mode != Consume {
+                adjust(&mut child.body, i, *mode == Exclusive)
+            }
+        }
+        self.inf = child.inf;
+        self.warnings.extend(child.warnings);
+        self.lifted.extend(child.lifted);
+        let body = child.body;
+        sig.args = body.locals[..body.args]
+            .iter()
+            .map(|l| l.ty.clone())
+            .collect();
+        sig.output = output.clone();
+        sig.inputs = (0..body.args)
+            .map(|i| Regions::from([(vec![], format!("'capture{i}"))]))
+            .collect();
+        self.lifted.push((sig, body));
+        let signature = Ty::Fn(inputs, Box::new(output));
+        if free.is_empty() {
+            return Ok(self.value(signature, Rvalue::Function(symbol), span));
+        }
+        let mut values = vec![];
+        for ((place, name), mode) in captures.into_iter().zip(&free).zip(&modes) {
+            let value = if moved || *mode == Consume {
+                self.read_storage(place, name.span, None)?
+            } else {
+                self.borrow_storage(place, *mode == Exclusive, None, name.span)
+                    .map_err(|e| e.label(span, format!("closure captures '{}' here", name.kind)))?
+            };
+            values.push(value)
+        }
+        let fields = values.iter().map(|id| self.ty(*id)).collect();
+        let env = Environment {
+            symbol,
+            signature,
+            fields,
+            modes,
+            moved,
+        };
+        Ok(self.value(
+            Ty::Closure(Box::new(env)),
+            Rvalue::Aggregate(None, values),
+            span,
+        ))
+    }
+    pub(super) fn environment_args(
+        &mut self,
+        mut obj: Storage,
+        env: &Environment,
+        span: Span,
+    ) -> DResult<Vec<Local>> {
+        if env.capability() == "FnMut" {
+            obj.writable(&self.body, span)
+                .map_err(|e| e.help("bind this closure with var to call it mutably"))?
+        }
+        if env.capability() == "FnOnce" {
+            let temp = self.read_storage(obj, span, None)?;
+            obj = Storage::temp(temp, self.ty(temp));
+        }
+        let mut args = vec![];
+        for (i, mode) in env.modes.iter().enumerate() {
+            let mut s = Storage {
+                place: obj.place.clone().project(Projection::Field(i)),
+                ty: env.fields[i].clone(),
+                writable: obj.writable,
+            };
+            let value = if *mode == Consume {
+                self.read_storage(s, span, None)?
+            } else {
+                if !env.moved {
+                    s = s.deref(span, false)?
+                }
+                self.borrow_storage(s, *mode == Exclusive, None, span)?
+            };
+            args.push(value)
+        }
+        Ok(args)
+    }
+}

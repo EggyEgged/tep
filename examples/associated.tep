@@ -1,0 +1,22 @@
+trait Source:
+    type Item
+    fn read(&mut self) -> Option[Self.Item]
+
+struct Byte:
+    value: u8
+
+impl Source for Byte:
+    type Item = u8
+    fn read(&mut self) -> Option[Self.Item]:
+        return Some(self.value)
+
+fn next_byte[S: Source[Item=u8]](source: &mut S) -> Option[u8]:
+    return source.read()
+
+fn next_value[S: Source](source: &mut S) -> Option[S.Item]:
+    return source.read()
+
+fn main():
+    var source = Byte(value=23)
+    print(next_byte(&mut source).unwrap_or(0))
+    print(next_value(&mut source).unwrap_or(0))

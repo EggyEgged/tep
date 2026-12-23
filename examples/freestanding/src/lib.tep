@@ -1,0 +1,44 @@
+pub enum Edge:
+    Rising
+    Falling
+
+pub struct Switch:
+    high: bool
+    pending: u8
+
+impl Switch:
+    pub fn new() -> Self:
+        return Switch(high=false, pending=0)
+
+    pub fn sample(&mut self, level: bool) -> Option[Edge]:
+        if level == self.high:
+            self.pending = 0
+            return None
+
+        self.pending += 1
+        if self.pending < 3:
+            return None
+
+        self.pending = 0
+        self.high = level
+        if level:
+            return Some(Edge.Rising)
+        return Some(Edge.Falling)
+
+## Pack the two event ticks as decimal digits. No allocation or I/O.
+@export("tep_trace")
+pub extern "C" fn trace() -> i32:
+    let levels: [bool; 8] = [true, false, true, true, true, false, false, false]
+    var switch = Switch.new()
+    var tick = 0
+    var result = 0
+    for level in levels:
+        tick += 1
+        match switch.sample(level):
+            case Some(Edge.Rising):
+                result = tick * 10
+            case Some(Edge.Falling):
+                result += tick
+            case None:
+                pass
+    return result

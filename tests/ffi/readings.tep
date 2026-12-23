@@ -1,0 +1,27 @@
+@repr(C)
+pub struct Reading:
+    pub tick: u32
+    pub value: i16
+    pub channel: u8
+
+@repr(C)
+pub struct Batch:
+    pub active: u8
+    pub records: [Reading; 3]
+
+## The caller supplies a live, writable and exclusive batch.
+@export("tep_set")
+pub unsafe extern "C" fn set(batch: *mut Batch, sample: i16) -> usize:
+    unsafe:
+        # The pointer contract guarantees valid storage for the entire batch.
+        (*batch).records[1].value = sample
+        (*batch).records[1].tick = 456
+    return size_of(Batch)
+
+@export("tep_alignment")
+pub extern "C" fn alignment() -> usize:
+    return align_of(Batch)
+
+@export("tep_value_offset")
+pub extern "C" fn value_offset() -> usize:
+    return offset_of(Reading, value)

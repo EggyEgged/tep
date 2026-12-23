@@ -1,0 +1,24 @@
+fn main():
+    var names = [String.from("Ada")]
+    let first = &names[0]
+    print(first)
+    names.push(String.from("Lin"))
+    let a = names.remove(0)
+    print(a)
+    match names.pop():
+        case Some(name):
+            print(f"hello {name}")
+        case None:
+            panic("unexpectedly empty")
+    var s = String.from("λ")
+    s.push('🐍')
+    s.push_str("!")
+    let t = s.clone()
+    print(t)
+    print(s.len())
+    var xs = [1, 2]
+    let ys = xs.clone()
+    xs.push(3)
+    print(ys.len())
+    let b = Box.new(String.from("box"))
+    print(*b)

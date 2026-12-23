@@ -1,0 +1,7 @@
+format = 1
+
+[[package]]
+name = "switch_trace"
+version = "0.1.0"
+source = "workspace:switch_trace"
+dependencies = []

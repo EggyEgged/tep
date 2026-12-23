@@ -1,0 +1,32 @@
+## Non-overlapping UTF-8 matches, including leading and trailing empty parts.
+fn split['a](text: &'a str, delimiter: &str) -> Vec[&'a str]:
+    var result: Vec[&str] = []
+    var start: usize = 0
+    var pos: usize = 0
+    if delimiter.len() <= text.len():
+        let last = text.len() - delimiter.len()
+        while pos <= last:
+            let end = pos + delimiter.len()
+            match text.get_range(pos..end):
+                case Some(piece):
+                    if piece == delimiter:
+                        result.push(text.get_range(start..pos).expect("valid delimiter boundary"))
+                        start = end
+                        if end > pos:
+                            pos = end
+                            continue
+                case None:
+                    pass
+            pos += 1
+    result.push(text.get_range(start..text.len()).expect("valid suffix"))
+    return result
+
+fn replace_text(text: &str, old: &str, new: &str) -> String:
+    var result = String.new()
+    var first = true
+    for part in text.split(old):
+        if not first:
+            result.push_str(new)
+        result.push_str(part)
+        first = false
+    return result

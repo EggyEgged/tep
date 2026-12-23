@@ -1,0 +1,13 @@
+struct Watch['a]:
+    source: &'a str
+
+impl Drop for Watch:
+    fn drop(&mut self):
+        print(self.source)
+
+fn main():
+    var text = String.from("observed")
+    let w = Box.new(Watch(source=text.as_str()))
+    drop(w)
+    text.push('!')
+    print(text)

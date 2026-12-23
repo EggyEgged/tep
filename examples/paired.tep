@@ -1,0 +1,8 @@
+fn main():
+    let values = [1, 2].into_iter().chain([3, 4].into_iter()).collect()
+    print(values.contains(&3))
+    for (a, b) in values.into_iter().zip([10, 20]):
+        print(a + b)
+    var text = String.from("taken")
+    print(take(&mut text))
+    print(text.len())

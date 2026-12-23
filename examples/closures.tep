@@ -1,0 +1,17 @@
+fn apply[F: Fn[i32, i32]](operation: F, value: i32) -> i32:
+    return operation(value)
+
+fn pointer(f: fn(i32) -> i32) -> i32:
+    return f(9)
+
+fn main():
+    let double = |x| x * 2
+    print(double(21))
+    let multiplier = 3
+    let multiply = |x| x * multiplier
+    print(multiply(7))
+    let offset = 5
+    print(apply(|x| x + offset, 10))
+    print(pointer(|x| x + 1))
+    let nested = |x| (|y| x + y)(2)
+    print(nested(7))

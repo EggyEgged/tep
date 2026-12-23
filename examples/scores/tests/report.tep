@@ -1,0 +1,30 @@
+import scores
+
+test "the threshold is inclusive":
+    match scores.summarize(" 59\n60\r\n100\n"):
+        case Ok(report):
+            assert(report.count == 3)
+            assert(report.passing == 2)
+        case Err(_):
+            panic("valid scores rejected")
+
+test "blank lines count toward locations":
+    match scores.summarize("40\n\nwrong"):
+        case Err(scores.Problem.Invalid(3)):
+            pass
+        case _:
+            panic("expected invalid input on line three")
+
+test "zero scores are valid":
+    match scores.summarize(""):
+        case Ok(report):
+            assert(report.count == 0 and report.passing == 0)
+        case Err(_):
+            panic("empty input rejected")
+
+test "a score above 100 is a domain error":
+    match scores.summarize("101"):
+        case Err(scores.Problem.TooLarge(1)):
+            pass
+        case _:
+            panic("expected range error")

@@ -1,0 +1,28 @@
+fn main():
+    assert(u8.try_from(-1).is_err())
+    assert(u8.try_from(256).is_err())
+    print(u8.try_from(255).expect("fits a byte"))
+    assert(i128.try_from(u128.MAX).is_err())
+    assert(u128.try_from(i128.MIN).is_err())
+    assert(i128.try_from(i128.MIN).is_ok())
+    let x: i8 = -12
+    print(i64.try_from(x).expect("sign extended"))
+    match i8.try_from(128):
+        case Err(RangeError.OutsideRange):
+            print("outside")
+        case Ok(_):
+            panic("unexpected success")
+    assert(char.from_u32(0xd800).is_none())
+    assert(char.from_u32(0xdfff).is_none())
+    assert(char.from_u32(0x10ffff).is_some())
+    assert(char.from_u32(0x110000).is_none())
+    print(char.from_u32(0x1f40d).expect("valid scalar"))
+    let nan = 0.0 / 0.0
+    assert(nan.trunc_i32().is_none())
+    let inf: f32 = 1.0 / 0.0
+    assert(inf.trunc_i32().is_none())
+    assert(2147483648.0.trunc_i32().is_none())
+    print((-2147483648.9).trunc_i32().expect("minimum after truncation"))
+    print(2147483647.9.trunc_i32().expect("maximum after truncation"))
+    let n: f32 = -3.9
+    print(n.trunc_i32().unwrap_or(0))

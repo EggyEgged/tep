@@ -1,0 +1,619 @@
+mod artifact;
+mod doc;
+mod harness;
+mod lsp;
+mod modules;
+mod package;
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use package::Graph;
+use std::{
+    ffi::OsString,
+    fs,
+    io::IsTerminal,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tep_compiler::{Config, check};
+use tep_frontend::{Diagnostic, Sources, lex, parse};
+use tep_llvm::{Artifact, HOST};
+
+#[derive(Parser)]
+#[command(version, about = "The tep native compiler and development tools")]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// Create a package in a new directory.
+    New {
+        name: PathBuf,
+        #[arg(long)]
+        lib: bool,
+    },
+    /// Initialize the current directory without replacing user files.
+    Init {
+        #[arg(long)]
+        lib: bool,
+    },
+    /// Serve the single-file language server over standard input and output.
+    Lsp,
+    /// Generate local HTML for the checked public API.
+    Doc {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Add a local library and resolve the resulting dependency graph.
+    Add {
+        name: String,
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        requirement: Option<String>,
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+    },
+    /// Remove a direct dependency and refresh the lockfile.
+    Remove {
+        name: String,
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+    },
+    /// Validate and display locally resolved dependencies.
+    Tree(Project),
+    /// Resolve local inputs and write the lockfile.
+    Fetch(Project),
+    /// Refresh version checks and path dependency identities.
+    Update(Project),
+    /// Remove only unchanged, receipted build products.
+    Clean(Project),
+    /// Run inline and integration tests in isolated processes.
+    Test {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long)]
+        no_run: bool,
+    },
+    /// Check code and report non-fatal diagnostics.
+    Lint {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long)]
+        deny_warnings: bool,
+    },
+    /// Canonicalize spacing and indentation after parsing.
+    Fmt {
+        file: Option<PathBuf>,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Evaluate checked MIR with the bounded debugging interpreter.
+    Interpret(Common),
+    /// Report the toolchain version and optional backend details.
+    Version {
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Check source without native compilation.
+    Check(Common),
+    /// Compile a native binary beside the source or inspect compiler output.
+    Build {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long)]
+        emit: Option<Emit>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Build in temporary storage and run with arguments after --.
+    Run {
+        #[command(flatten)]
+        common: Common,
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
+    /// Print all lexical tokens and their original spans.
+    Tokens(Common),
+    /// Print the parsed syntax tree.
+    Ast(Common),
+}
+#[derive(Args)]
+struct Project {
+    #[arg(long)]
+    manifest_path: Option<PathBuf>,
+    #[arg(long)]
+    locked: bool,
+    #[arg(long)]
+    offline: bool,
+    #[arg(long)]
+    frozen: bool,
+}
+impl Project {
+    fn graph(&self) -> Result<Graph> {
+        Graph::resolve(self.manifest_path.as_deref(), self.locked || self.frozen)
+    }
+}
+#[derive(Args)]
+struct Common {
+    /// A single UTF-8 .tep source.
+    file: Option<PathBuf>,
+    #[command(flatten)]
+    project: Project,
+    #[arg(long)]
+    lib: bool,
+    #[arg(long, conflicts_with = "profile")]
+    release: bool,
+    #[arg(long,value_parser=["dev","release","test","size"])]
+    profile: Option<String>,
+    #[arg(long,value_parser=["human","json"],default_value="human")]
+    message_format: String,
+    #[arg(long,value_parser=["auto","always","never"],default_value="auto")]
+    color: String,
+    #[arg(short, long)]
+    verbose: bool,
+}
+#[derive(Clone, Copy, ValueEnum, PartialEq, Debug)]
+enum Emit {
+    Tokens,
+    Ast,
+    Typed,
+    Mir,
+    Ir,
+    Asm,
+    Obj,
+    Header,
+    Staticlib,
+    Cdylib,
+}
+impl Common {
+    fn profile(&self) -> &str {
+        if self.release {
+            "release"
+        } else {
+            self.profile.as_deref().unwrap_or("dev")
+        }
+    }
+    fn diagnostic(&self, db: &Sources, d: &Diagnostic) {
+        if self.message_format == "json" {
+            println!("{}", d.json(db))
+        } else {
+            eprint!(
+                "{}",
+                d.render(
+                    db,
+                    self.color == "always"
+                        || self.color == "auto" && std::io::stderr().is_terminal()
+                )
+            )
+        }
+    }
+}
+fn main() {
+    let cli = Cli::parse();
+    let code = match execute(cli.command) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            3
+        }
+    };
+    std::process::exit(code)
+}
+fn execute(action: Action) -> Result<i32> {
+    let deny = matches!(
+        action,
+        Action::Lint {
+            deny_warnings: true,
+            ..
+        }
+    );
+    let interpret = matches!(action, Action::Interpret(_));
+    let (common, emit, out_dir, output, run, check_only) = match action {
+        Action::Lsp => return lsp::serve(),
+        Action::New { name, lib } => return package::init(&name, lib, true),
+        Action::Init { lib } => return package::init(&std::env::current_dir()?, lib, false),
+        Action::Add {
+            name,
+            path,
+            requirement,
+            manifest_path,
+        } => {
+            package::edit(
+                manifest_path.as_deref(),
+                &name,
+                Some((&path, requirement.as_deref())),
+            )?;
+            return Ok(0);
+        }
+        Action::Remove {
+            name,
+            manifest_path,
+        } => {
+            package::edit(manifest_path.as_deref(), &name, None)?;
+            return Ok(0);
+        }
+        Action::Doc { common, out_dir } => return doc::generate(&common, out_dir),
+        Action::Tree(project) => {
+            let g = project.graph()?;
+            g.tree(&g.root, 0);
+            return Ok(0);
+        }
+        Action::Fetch(project) | Action::Update(project) => {
+            project.graph()?;
+            return Ok(0);
+        }
+        Action::Clean(project) => {
+            let g = project.graph()?;
+            artifact::clean(&g.root.join("build"))?;
+            return Ok(0);
+        }
+        Action::Test {
+            common,
+            filter,
+            no_run,
+        } => return harness::test(&common, filter.as_deref(), no_run),
+        Action::Lint { common, .. } => (common, None, None, None, None, true),
+        Action::Fmt {
+            file: Some(file),
+            check,
+        } => return format_file(&file, check),
+        Action::Fmt { file: None, check } => {
+            let g = Graph::resolve(None, false)?;
+            let mut status = 0;
+            for sub in ["src", "tests"] {
+                for f in harness::files(&g.root.join(sub))? {
+                    status = status.max(format_file(&f, check)?)
+                }
+            }
+            return Ok(status);
+        }
+        Action::Interpret(c) => (c, None, None, None, None, false),
+        Action::Version { verbose } => {
+            println!("tep {}", env!("CARGO_PKG_VERSION"));
+            if verbose {
+                let info = tep_llvm::clang().arg("--version").output()?;
+                println!(
+                    "edition 1\nhost {HOST}\nbackend {}",
+                    String::from_utf8_lossy(&info.stdout)
+                        .lines()
+                        .next()
+                        .unwrap_or("unknown")
+                );
+            }
+            return Ok(0);
+        }
+        Action::Check(c) => (c, None, None, None, None, true),
+        Action::Build {
+            common,
+            emit,
+            out_dir,
+            output,
+        } => (common, emit, out_dir, output, None, false),
+        Action::Run { common, args } => (common, None, None, None, Some(args), false),
+        Action::Tokens(c) => (c, Some(Emit::Tokens), None, None, None, false),
+        Action::Ast(c) => (c, Some(Emit::Ast), None, None, None, false),
+    };
+    if output.is_some() && out_dir.is_some() {
+        eprintln!("error: choose either --output or --out-dir");
+        return Ok(2);
+    }
+    let graph = if common.file.is_none() {
+        Some(common.project.graph()?)
+    } else {
+        None
+    };
+    if graph.is_none()
+        && (common.project.manifest_path.is_some()
+            || common.project.locked
+            || common.project.frozen)
+    {
+        eprintln!("error: manifest and lockfile options require project mode");
+        return Ok(2);
+    }
+    let mut paths = if let Some(g) = &graph {
+        g.targets()?
+    } else {
+        vec![common.file.clone().unwrap()]
+    };
+    if common.lib && graph.is_some() {
+        paths.retain(|p| p.ends_with("lib.tep"))
+    }
+    if run.is_some() && graph.is_some() {
+        paths.retain(|p| p.ends_with("main.tep"))
+    }
+    if paths.is_empty() {
+        eprintln!("error: no matching target");
+        return Ok(2);
+    }
+    if paths.len() > 1 && output.is_some() {
+        eprintln!("error: choose a single target for --output");
+        return Ok(2);
+    }
+    for file in paths {
+        let plan = BuildPlan {
+            common: &common,
+            graph: graph.as_ref(),
+            emit,
+            out_dir: out_dir.as_deref(),
+            output: output.clone(),
+            run: run.as_deref(),
+            check_only,
+            interpret,
+            deny,
+        };
+        let code = plan.process(&file)?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+    Ok(0)
+}
+struct BuildPlan<'a> {
+    common: &'a Common,
+    graph: Option<&'a Graph>,
+    emit: Option<Emit>,
+    out_dir: Option<&'a Path>,
+    output: Option<PathBuf>,
+    run: Option<&'a [OsString]>,
+    check_only: bool,
+    interpret: bool,
+    deny: bool,
+}
+impl BuildPlan<'_> {
+    fn process(self, file: &Path) -> Result<i32> {
+        let Self {
+            common,
+            graph,
+            emit,
+            out_dir,
+            output,
+            run,
+            check_only,
+            interpret,
+            deny,
+        } = self;
+        if matches!(emit, Some(Emit::Tokens | Emit::Ast)) {
+            let mut db = Sources::default();
+            let bytes =
+                fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+            let id = match db.add_bytes(file, bytes) {
+                Ok(id) => id,
+                Err(e) => {
+                    common.diagnostic(&db, &e);
+                    return Ok(1);
+                }
+            };
+            let (tokens, errors) = lex(&db[id]);
+            for e in &errors {
+                common.diagnostic(&db, e)
+            }
+            if !errors.is_empty() {
+                return Ok(1);
+            }
+            if emit == Some(Emit::Tokens) {
+                for t in tokens {
+                    println!("{}..{} {:?} {:?}", t.span.start, t.span.end, t.kind, t.raw);
+                }
+                return Ok(0);
+            }
+            let (module, errors) = parse(&db[id], &tokens);
+            for e in &errors {
+                common.diagnostic(&db, e)
+            }
+            if !errors.is_empty() {
+                return Ok(1);
+            }
+            if emit == Some(Emit::Ast) {
+                println!("{module:#?}");
+                return Ok(0);
+            }
+        }
+        let Some(unit) = modules::load(file, graph, false, common)? else {
+            return Ok(1);
+        };
+        let db = unit.db;
+        let mut config = unit.config;
+        if common.lib {
+            config.executable = false
+        }
+        if matches!(emit, Some(Emit::Header | Emit::Staticlib | Emit::Cdylib)) {
+            config.executable = false
+        }
+        let is_lib = !config.executable;
+        if is_lib && run.is_some() {
+            eprintln!("cannot run a library target");
+            return Ok(2);
+        }
+        let emit = emit.or_else(|| {
+            if is_lib {
+                graph.and_then(|g| match g.node().kind.as_str() {
+                    "staticlib" => Some(Emit::Staticlib),
+                    "cdylib" => Some(Emit::Cdylib),
+                    _ => None,
+                })
+            } else {
+                None
+            }
+        });
+        let module = unit.module;
+        let program = match check(module, config) {
+            Ok(program) => program,
+            Err(errors) => {
+                for e in &errors {
+                    common.diagnostic(&db, e)
+                }
+                return Ok(1);
+            }
+        };
+        for d in &program.warnings {
+            common.diagnostic(&db, d)
+        }
+        if interpret {
+            match tep_compiler::interpreter::interpret(&program, 10_000_000) {
+                Ok(output) => {
+                    print!("{}", output.stdout);
+                    eprint!("{}", output.stderr);
+                    return Ok(output.status);
+                }
+                Err(d) => {
+                    common.diagnostic(&db, &d);
+                    return Ok(1);
+                }
+            }
+        }
+        if deny && !program.warnings.is_empty() {
+            return Ok(1);
+        }
+        if check_only {
+            return Ok(0);
+        }
+        if emit == Some(Emit::Typed) {
+            for (name, body) in &program.functions {
+                println!("fn {name} -> {}", program.world.functions[name].output);
+                for (n, local) in body.locals.iter().enumerate() {
+                    println!(
+                        "  _{n} {}: {}",
+                        local.name.as_deref().unwrap_or("<temp>"),
+                        local.ty
+                    );
+                }
+            }
+            return Ok(0);
+        }
+        if emit == Some(Emit::Mir) {
+            println!("{:#?}", program.functions);
+            return Ok(0);
+        }
+        let libs = program.world.libraries();
+        let hosted = program.world.config.layer != tep_compiler::Layer::Core;
+        let ir = if emit == Some(Emit::Header) {
+            program.world.header()
+        } else {
+            tep_llvm::llvm_ir(&program, &db)?
+        };
+        if emit == Some(Emit::Header) && output.is_none() && out_dir.is_none() {
+            print!("{ir}");
+            return Ok(0);
+        }
+        if emit == Some(Emit::Ir) && output.is_none() && out_dir.is_none() {
+            print!("{ir}");
+            return Ok(0);
+        }
+        let kind = match emit {
+            Some(Emit::Obj) => Artifact::Object,
+            Some(Emit::Staticlib) => Artifact::Static,
+            Some(Emit::Cdylib) => Artifact::Shared,
+            None if is_lib => Artifact::Object,
+            Some(Emit::Asm) => Artifact::Assembly,
+            _ => Artifact::Executable,
+        };
+        if let Some(args) = run {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("program");
+            tep_llvm::compile_linked(&ir, &path, kind, common.profile(), &libs, hosted)?;
+            let status = Command::new(path).args(args).status()?;
+            use std::os::unix::process::ExitStatusExt;
+            return Ok(status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+        }
+        let mut path = if let Some(g) = graph {
+            let dir = g
+                .root
+                .join("build")
+                .join(HOST)
+                .join(common.profile())
+                .join(if is_lib { "lib" } else { "bin" });
+            out_dir.unwrap_or(&dir).join(&g.node().name)
+        } else {
+            out_dir
+                .unwrap_or_else(|| file.parent().unwrap_or(Path::new(".")))
+                .join(file.file_stem().context("missing filename")?)
+        };
+        if let Some(ext) = match emit {
+            Some(Emit::Obj) => Some("o"),
+            Some(Emit::Staticlib) => Some("a"),
+            Some(Emit::Cdylib) => Some("so"),
+            Some(Emit::Header) => Some("h"),
+            None if is_lib => Some("o"),
+            Some(Emit::Asm) => Some("s"),
+            Some(Emit::Ir) => Some("ll"),
+            _ => None,
+        } {
+            path.as_mut_os_string().push(format!(".{ext}"));
+        }
+        let path = output.unwrap_or(path);
+        if path == file {
+            bail!("refusing to overwrite source {}", file.display())
+        }
+        let key = artifact::key(&format!("{ir} {libs:?} {hosted}"), common.profile(), emit)?;
+        // The system linker chooses the actual file behind each -l input. Until
+        // we can fingerprint that resolution, always relink external libraries.
+        let reuse = libs.is_empty() || !matches!(kind, Artifact::Executable | Artifact::Shared);
+        let fresh = artifact::publish(&path, &key, reuse, |temp| {
+            if matches!(emit, Some(Emit::Ir | Emit::Header)) {
+                fs::write(temp, &ir)?;
+                Ok(())
+            } else {
+                tep_llvm::compile_linked(&ir, temp, kind, common.profile(), &libs, hosted)
+            }
+        })?;
+        if matches!(kind, Artifact::Static | Artifact::Shared) {
+            let header = program.world.header();
+            let key = artifact::key(&header, common.profile(), Some(Emit::Header))?;
+            let h = path.with_extension("h");
+            if h != path {
+                artifact::build(&h, &key, |temp| Ok(fs::write(temp, header)?))?;
+            }
+        }
+        if common.verbose {
+            eprintln!(
+                "{} {}",
+                if fresh { "Fresh" } else { "Built" },
+                path.display()
+            );
+        }
+        Ok(0)
+    }
+}
+fn format_file(file: &Path, check: bool) -> Result<i32> {
+    let mut db = Sources::default();
+    let id = match db.add_bytes(file, fs::read(file)?) {
+        Ok(id) => id,
+        Err(d) => {
+            eprint!("{}", d.render(&db, false));
+            return Ok(1);
+        }
+    };
+    let out = match tep_frontend::format::format_source(&db[id]) {
+        Ok(text) => text,
+        Err(errors) => {
+            for d in errors {
+                eprint!("{}", d.render(&db, false))
+            }
+            return Ok(1);
+        }
+    };
+    if out != db[id].text {
+        if check {
+            eprintln!("would reformat {}", file.display());
+            return Ok(1);
+        }
+        let path = file.canonicalize()?;
+        let temp = tempfile::NamedTempFile::new_in(path.parent().context("invalid path")?)?;
+        fs::write(temp.path(), out)?;
+        fs::set_permissions(temp.path(), fs::metadata(&path)?.permissions())?;
+        if fs::read_to_string(&path)? != db[id].text {
+            bail!("source changed while formatting")
+        }
+        temp.persist(path)?;
+    }
+    Ok(0)
+}

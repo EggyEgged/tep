@@ -1,0 +1,28 @@
+struct Counter:
+    n: i32
+
+impl Iterator for Counter:
+    type Item = i32
+    fn next(&mut self) -> Option[i32]:
+        if self.n == 0:
+            return None
+        self.n -= 1
+        return Some(self.n)
+
+struct Countdown:
+    start: i32
+
+impl IntoIterator for Countdown:
+    type Item = i32
+    type Iter = Counter
+    fn into_iter(self) -> Counter:
+        return Counter(n=self.start)
+
+fn main():
+    for n in Countdown(start=4):
+        if n == 1:
+            break
+        print(n)
+    for n in Counter(n=1):
+        print(n)
+    print(Countdown(start=6).into_iter().take(2).map(|x| x * 2).sum())

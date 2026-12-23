@@ -1,0 +1,18 @@
+fn main():
+    let offset = 2
+    let a = Some(3).map(|x| x + offset).filter(|x| *x > 0)
+    print(a.and_then(|x| Some(x * 2)).unwrap_or(0))
+    let bad: Result[i32, i32] = Err(4)
+    print(bad.map_err(|x| x + 3).unwrap_or_else(|e| e * 2))
+    let good: Result[i32, i32] = Ok(20)
+    print(good.map(|x| x + 1).and_then(|x| Ok(x * 2)).unwrap_or(0))
+    var slot = Some(7)
+    *slot.as_mut().expect("item") += 1
+    print(slot.replace(11).unwrap_or(0))
+    print(slot.take().unwrap_or(0))
+    print(slot.unwrap_or_else(|| 13))
+    var x = String.from("one")
+    var y = String.from("two")
+    swap(&mut x, &mut y)
+    print(replace(&mut x, String.new()))
+    print(y)

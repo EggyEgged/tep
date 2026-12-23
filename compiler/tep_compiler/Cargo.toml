@@ -1,0 +1,11 @@
+[package]
+name = "tep_compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tep_frontend.workspace = true

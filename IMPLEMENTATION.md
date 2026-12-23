@@ -1,0 +1,218 @@
+# Implementing tep
+
+The Rust 2024 workspace starts with four components. The frontend owns immutable source
+snapshots, layout, syntax and diagnostics. The compiler owns typed representations and
+control-flow analysis. The LLVM backend emits textual IR and uses Clang for native objects
+and linking. The tep driver owns files and build policy. Keep compiler semantics independent
+of Clang and preserve original UTF-8 byte positions, including the BOM and CRLF.
+
+Use stable Rust with Cargo, rustfmt and Clippy. The initial host is x86-64 Linux with
+Clang/LLVM 23 and a system C toolchain. Use `cargo test --workspace --locked` as the
+workspace test command. Keep new code formatted and add a regression test for each fix.
+
+## Native scalar path
+
+`tep_frontend` lexes original bytes and preserves trivia separately from AST nodes.
+The formatter re-lexes and checks the complete token stream, including layout, before
+offering a write. The recursive-descent parser recovers at sibling boundaries. Any error
+blocks lowering. Syntax fixtures are also extracted from the handbook at test time.
+
+`tep_compiler` collects signatures, checks lexical scopes and builds a typed graph
+during expression checking. Inference variables unify with occurs checks and late
+integer/float defaults. A second pass validates operations and converts literal spellings
+to width-checked bit patterns. The graph has explicit locals, instructions and terminating
+edges. Short-circuiting, loop advancement and returns are branches. The interpreter
+walks that graph with independent Rust checked arithmetic and a step budget.
+
+`tep_llvm` builds LLVM IR text. Stack slots live in the entry block. LLVM's signed and
+unsigned overflow intrinsics and explicit control-flow checks preserve panic semantics.
+Clang produces PIC objects and links them with the hosted primitive object embedded in
+the compiler by build.rs. The hosted primitives include terminal, file, UTF-8, buffer allocation and panic services. No tep
+source is translated to C. Select Clang with TEP_CLANG. No system-wide install is needed.
+
+The driver stages output on the same filesystem. Receipts containing content digests
+protect unrelated and edited files. File-mode run builds into a private temporary directory.
+
+## Ownership and representation
+
+Concrete record and enum metadata lives in World. The core prelude supplies ordinary
+generic Option and Result declarations. Borrow checking is a forward worklist over the
+CFG with backward liveness. Missing move paths are unioned at joins. Locations carried by
+references have a storage root, projections, a loan identity and reborrow parents. Direct
+fields separate, indices overlap. Exit checks include owner storage and signature origins.
+A lifetime proof failure must block emission.
+
+Cleanup elaboration follows verification. Direct fields of plain records and tuples have
+independent drop flags. Each transfer clears the source flag and completed initialization
+sets the destination flag. Overwriting or ending a place conditionally invokes specialized
+drop glue. A destructor runs before field cleanup. A match tests tags before projecting
+payloads and commits moves on guard success. The initial private enum layout uses a
+discriminant and separate aligned slots for each payload. This favors simple checking over
+compact size. Explicit integer representations stay scalar.
+
+## Reproducing this checkpoint
+
+Use a native x86-64 Linux environment with Cargo and Rust 1.91 or newer, Clang,
+LLVM tools (`opt` and `llvm-ar`), binutils, GCC and libc development headers.
+The tested versions are in [PROGRESS.md](PROGRESS.md). The initial Cargo fetch
+may need the network. The tep package resolver uses local paths only.
+
+```sh
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
+tep version --verbose
+tep run examples/first_even.tep
+(cd examples/scores && tep test --frozen && tep run --frozen)
+tep build tests/ffi/count.tep --emit staticlib --out-dir target/ffi
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo test --workspace --locked --release
+scripts/sanitize.sh
+scripts/freestanding.sh
+python3 benchmarks/count/run.py
+python3 benchmarks/abstractions/run.py
+```
+
+The sanitizer script uses Clang's Linux sanitizer libraries and verifies the
+IR before instrumenting it. The freestanding script supplies a minimal Linux
+x86-64 entry point and abort service for a core-only archive. The benchmarks
+need Python 3 and Linux procfs. The byte-count experiment stores samples under
+`target/count`. The [abstraction experiment](benchmarks/abstractions/README.md)
+overwrites `benchmarks/abstractions/linux-x86_64.json` with the new observations.
+
+## Resolution and specialization
+
+The driver discovers the dependency graph and imports, snapshots every loaded
+file and gives module members unique keys. Each file has a table mapping its
+visible names to keys. The compiler collects nominal declarations before their
+fields, checks recursion limits, resolves impls, then checks signatures and bodies.
+The resolved world and typed control-flow graph serve the high-level checking
+and MIR roles. There is no independently serialized HIR. The `typed` view
+lists inferred local types and `mir` shows elaborated blocks.
+
+Constants are evaluated with a bounded, effect-free expression evaluator
+using the scalar oracle's arithmetic. A shared expansion stack detects cycles
+across types, aliases and array length constants. Generic templates are checked
+under declared bounds even when unused. The worklist in `check/specialize.rs`
+interns substitutions per function, rechecks each concrete body, and rewrites
+calls to static symbols. Rechecking resolves methods and concrete drop paths.
+
+## Storage and library boundaries
+
+`layout.rs` implements the current target's scalar alignment, field offsets,
+stride, trailing padding and checked object extents. Keep it synchronized with
+`tep_llvm/src/emit`. Use the GCC probe in `tools/tep/tests/ffi.rs` after any
+representation change. Headers order nested record definitions by value
+dependency. Imported calls are unsafe. Exported wrappers translate C void and
+narrow integer conventions. Native record parameters by value are rejected.
+
+Strings and vectors use a pointer, length and capacity. A borrowed view is
+a pointer and length. Boxes own one allocation. The compiler assigns drop
+flags before code generation. Owners referenced by a live borrowed container
+remain reachable for loan conflict checks. A destructor observing a stored
+borrow counts as a use even if the name is otherwise dead. A shared field
+loaded indirectly is reborrowed for at most the container's loan.
+
+`library/core/prelude.tep` and `library/core/text.tep` are parsed by the
+compiler. Most higher-level library facilities still use checked builtins.
+The C helpers live in `runtime/host.c`, `alloc.inc` and `text.inc`. Core-only
+archives omit these helpers. Their final link must provide any needed platform
+symbols, including a nonreturning `tep_rt_panic` if panic paths remain.
+
+## Tooling and invariants
+
+The driver uses semver requirements and a sorted local graph. Changes to the
+dependency table preserve TOML comments. Staging and rollback cover ordinary
+write errors. A power failure between two renames can still require a lockfile
+refresh. Frozen builds refuse drift. The driver repeats frontend checks and
+caches completed native output by IR, profile, output kind, runtime and Clang
+version. External library links bypass reuse. No distribution or persistent
+per-function cache is implied.
+
+The language server checks in-memory versions without publishing edits or
+executing programs. The renderer escapes user text before writing standalone
+HTML. See the [CLI notes](docs/tools/cli.md) for the implemented scope.
+Keep the workspace's Rust unsafe-code prohibition, preserve source byte spans
+and review each C pointer or allocation operation against the corresponding
+tep invariant. Update all three project trackers with each verified milestone.
+
+## Checked interpreter
+
+`tep interpret` executes the elaborated graph in Rust. A frame gets its own
+range of monotonically allocated storage IDs. Abstract references name a
+storage ID and field or active-variant projections. Reads of noncopyable
+values clear their slots. Separate heap IDs represent boxes, strings and
+vectors, and are removed when their owning values are destroyed. A normal
+entry-point return must balance logical allocations and releases.
+
+Tests check observed user destructor order and deliberately corrupt the
+cleanup plan to test the oracle. This is an execution check on the lowered
+program. Both paths still rely on the same frontend and static loan analysis.
+Logical allocation counters include empty owners and exclude interpreter
+scratch buffers. UTF-8 byte images and selected text views are materialized
+in the interpreter. Refer to the benchmark harness for native measurements.
+The interpreter rejects unsupported operations with diagnostics and never
+participates in native code generation.
+
+## Abstraction checkpoint
+
+The initial baseline was reproduced before editing. For the new measurements run
+`python3 benchmarks/abstractions/run.py`. The [experiment](benchmarks/abstractions/README.md)
+includes native control implementations and allocation counts.
+
+### Borrow analysis and execution
+
+An Origin has a referent path and a separate path inside the value carrying
+the reference. Aggregation prefixes the latter with fields, variant payloads
+or the conservative element index. Projection removes the matching prefix.
+Whole and partial moves retire the transferred origins. Direct writes replace
+the corresponding subtree. The signature region maps in `resolve/regions.rs`
+are used at calls and checked against each return. Shared generic substitutions
+are keyed by formal identity so two equal concrete reference types do not
+silently acquire each other's provenance. Split halves carry distinct path
+components under one exclusive loan. Native splitting emits a bounds guard
+and two pointer-length pairs.
+
+The interpreter recomputes future uses on the elaborated graph. While
+executing a frame, it collects runtime permissions from live values and
+retains caller permissions across calls. Each loan records a fresh identity,
+a parent, a generation, an optional concrete interval and a source span.
+Frame storage expires at End. Growth changes the backing generation even
+if the logical ID is unchanged. Text and byte snapshots keep a connection
+to the dynamic source where available. The test-only buffer limit enables
+deterministic failure during simulated growth. The sanitizer script also
+wraps realloc in an isolated native link and checks the returned item's drop.
+The oracle follows ownership edges through box contents, vector elements,
+record fields and active enum payloads. It limits a child's access to the
+parent projection or slice interval, even after the opposite half of a
+split expires. Element and range lookups create narrower permissions.
+These checks share liveness, type data and lowering with the compiler.
+Arbitrary borrowed indirections, complete view provenance and validation
+of malformed graphs remain open.
+
+### Specialization and calling conventions
+
+Uniform impl parameters become method parameters. Trait methods have separate
+keys per interface. The compiler installs abstract signatures for bounds,
+resolves named associated types, and checks body obligations before concrete
+rechecking. The instance worklist caches substitutions and carries call-site
+labels through its bounded expansion.
+
+Function items lower to typed pointer constants and indirect calls. A closure
+body becomes a separate checked function. Its free bindings are classified
+from MIR reads and borrows, then its projected uses are adjusted to receive
+owned values or references. The environment uses ordinary aggregate storage,
+move paths and field cleanup. Calls pass the projected fields and explicit
+arguments to the lifted function. Noncapturing closures use function pointers.
+Borrowed trait objects use a data pointer plus a pointer to an immutable table
+in declaration order. The virtual instruction loads a method slot and passes
+the data pointer as the concrete receiver. Inspect `examples/dispatch.tep`
+with `tep build examples/dispatch.tep --emit ir`.
+
+The prelude defines the two iterator interfaces. Custom loops check the
+associated item relationship before lowering next and the Option branch.
+Immediate adapter chains use per-stage locals and a single loop with cleanup
+edges on skips, short circuit and exhaustion. Only collect allocates an output
+vector. The core library now includes `outcomes.tep` and, when allocation is
+enabled, `strings.tep`. Unused internal helper bodies are pruned after checking.

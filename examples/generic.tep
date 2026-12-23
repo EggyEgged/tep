@@ -1,0 +1,35 @@
+pub trait Measure:
+    fn size(&self) -> usize
+
+    fn empty(&self) -> bool:
+        return self.size() == 0
+
+pub struct Span:
+    pub length: usize
+
+impl Measure for Span:
+    fn size(&self) -> usize:
+        return self.length
+
+pub fn bigger[T: Measure](left: T, right: T) -> T:
+    if left.size() >= right.size():
+        return left
+    return right
+
+fn identity[T](value: T) -> T:
+    return value
+
+fn repeat[T: Copy](value: T) -> (T, T):
+    return (value, value)
+
+fn show[T: Display](value: T):
+    print(value)
+
+fn main():
+    let span = bigger(Span(length=3), Span(length=5))
+    print(span.size())
+    print(span.empty())
+    print(identity(42))
+    show(identity(String.from("hello")))
+    let (a, b) = repeat(21)
+    print(a + b)

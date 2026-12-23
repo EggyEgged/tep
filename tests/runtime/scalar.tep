@@ -1,0 +1,36 @@
+fn fib(n: i32) -> i32:
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn fail() -> bool:
+    panic("short-circuit failure")
+
+fn main() -> i32:
+    print(fib(10))
+    print(false and fail())
+    print(true or fail())
+    for i in 7..2:
+        panic("reversed range")
+    var n = 0
+    var sum = 0
+    while n < 100:
+        n += 1
+        if n % 2 != 0:
+            continue
+        if n == 10:
+            break
+        sum += n
+    print(sum)
+    let small: i8 = -128
+    print(small)
+    let max: u128 = 340282366920938463463374607431768211455
+    print(max)
+    print('😀')
+    print("zero\0byte")
+    print("a\0b" != "a\0c")
+    print(-7 % 3)
+    print(-4 >> 1)
+    print(1.25 + 0.25)
+    print((0.0 / 0.0) != (0.0 / 0.0))
+    return 17

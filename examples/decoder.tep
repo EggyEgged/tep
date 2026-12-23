@@ -1,0 +1,28 @@
+pub enum DecodeError:
+    MissingHeader
+    Truncated(usize, usize)
+
+pub fn payload(input: &[u8]) -> Result[&[u8], DecodeError]:
+    if input.len() < 2:
+        return Err(DecodeError.MissingHeader)
+
+    let low = usize.from(input[0])
+    let high = usize.from(input[1])
+    let required = low + (high << 8)
+    let available = input.len() - 2
+    if required > available:
+        return Err(DecodeError.Truncated(required, available))
+
+    return Ok(&input[2..2 + required])
+
+fn main():
+    let data: [u8; 5] = [2, 0, 9, 8, 7]
+    match payload(&data):
+        case Ok(view):
+            for byte in view:
+                print(*byte)
+        case Err(DecodeError.MissingHeader):
+            print("no header")
+        case Err(DecodeError.Truncated(required, available)):
+            print(required)
+            print(available)

@@ -1,0 +1,8 @@
+error[E0401] use of moved value 'name'
+  --> O01.tep:4:11
+  4 |     print(name)
+    |           ^^^^
+  --> O01.tep:3:17
+  3 |     let saved = name
+    |                 ---- ownership moved here
+ help: use the new owner, borrow the value, or explicitly clone it before the move

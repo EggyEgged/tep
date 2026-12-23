@@ -1,0 +1,130 @@
+use std::{fs, process::Command};
+fn tep() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tep"))
+}
+
+#[test]
+fn build_guard_and_stale_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("app.tep");
+    let bin = dir.path().join("app");
+    fs::write(&src, "fn main():\n    print(123)").unwrap();
+    fs::write(&bin, "user contents").unwrap();
+    assert!(
+        !tep()
+            .arg("build")
+            .arg(&src)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&bin).unwrap(), "user contents");
+    fs::remove_file(&bin).unwrap();
+    assert!(tep().arg("build").arg(&src).status().unwrap().success());
+    let second = tep()
+        .args(["build", "--verbose"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&second.stderr).contains("Fresh"));
+    let original = fs::read(&bin).unwrap();
+    fs::write(&src, "fn main():\n    let x = 0\n    x += 1").unwrap();
+    for action in ["check", "build", "run"] {
+        let result = tep()
+            .arg(action)
+            .arg(&src)
+            .args(["--message-format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stderr.is_empty());
+        let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(json["code"], "E0402");
+        assert_eq!(json["primary"]["start"], 29);
+    }
+    assert_eq!(original, fs::read(&bin).unwrap());
+}
+
+#[test]
+fn launch_status_and_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.tep");
+    fs::write(&path, "fn main() -> i32:\n    return 23").unwrap();
+    assert_eq!(
+        tep()
+            .arg("run")
+            .arg(&path)
+            .args(["--", "--mine"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(23)
+    );
+    for (arg, ext) in [("asm", "s"), ("obj", "o")] {
+        assert!(
+            tep()
+                .arg("build")
+                .arg(&path)
+                .args(["--emit", arg])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(path.with_extension(ext).metadata().unwrap().len() > 0);
+    }
+    for emit in ["tokens", "ast", "typed", "mir", "ir"] {
+        let result = tep()
+            .arg("build")
+            .arg(&path)
+            .args(["--emit", emit])
+            .output()
+            .unwrap();
+        assert!(result.status.success() && !result.stdout.is_empty());
+    }
+}
+
+#[test]
+fn source_read_failure_is_a_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("directory.tep");
+    fs::create_dir(&path).unwrap();
+    let result = tep().arg("check").arg(&path).output().unwrap();
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("directory.tep"));
+}
+
+#[test]
+fn callback_and_object_diagnostics_are_structured() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("abstract.tep");
+    for (src, code, token) in [
+        ("fn main():\n    let x=2\n    x()", "E0303", "x()"),
+        (
+            "trait Bad:\n    fn consume(self)\nfn f(x: &dyn Bad):\n    pass\nfn main():\n    pass",
+            "E0504",
+            "Bad):",
+        ),
+        (
+            "fn main():\n    var x=1\n    let f=|n| n+x\n    x=2\n    print(f(0))",
+            "E0410",
+            "x=2",
+        ),
+    ] {
+        fs::write(&path, src).unwrap();
+        let out = tep()
+            .arg("check")
+            .arg(&path)
+            .args(["--message-format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(error["code"], code);
+        assert_eq!(
+            error["primary"]["start"],
+            src.rfind(token).unwrap(),
+            "{error}"
+        );
+    }
+}
