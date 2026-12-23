@@ -1,0 +1,57 @@
+impl[T] Vec[T]:
+    pub fn truncate(&mut self, length: usize):
+        while self.len() > length:
+            core.mem.drop(self.pop())
+
+    pub fn swap_at(&mut self, a: usize, b: usize):
+        core.mem.assert(a < self.len() and b < self.len())
+        if a < b:
+            let (left, right) = self.split_at_mut(b)
+            core.mem.swap(&mut left[a], &mut right[0])
+        if b < a:
+            let (left, right) = self.split_at_mut(a)
+            core.mem.swap(&mut right[0], &mut left[b])
+
+    pub fn reverse(&mut self):
+        let n = self.len()
+        for i in 0..n / 2:
+            self.swap_at(i, n - 1 - i)
+
+    pub fn split_off(&mut self, at: usize) -> Vec[T]:
+        core.mem.assert(at <= self.len())
+        var tail: Vec[T] = Vec.with_capacity(self.len() - at)
+        while self.len() > at:
+            tail.push(self.pop().expect("nonempty tail"))
+        tail.reverse()
+        return tail
+
+    pub fn extend(&mut self, items: Vec[T]):
+        self.reserve(items.len())
+        for item in items:
+            self.push(item)
+
+    pub fn append(&mut self, other: &mut Vec[T]):
+        self.extend(core.mem.take(other))
+
+    pub fn retain[F: Fn[&T, bool]](&mut self, keep: F):
+        var out: usize = 0
+        for i in 0..self.len():
+            if keep(&self[i]):
+                if out != i:
+                    self.swap_at(out, i)
+                out += 1
+        self.truncate(out)
+
+    pub fn position[F: Fn[&T, bool]](&self, predicate: F) -> Option[usize]:
+        for i in 0..self.len():
+            if predicate(&self[i]):
+                return Some(i)
+        return None
+
+    pub fn sort_by[F: Fn[&T, &T, bool]](&mut self, less: F):
+        # Stable insertion sort for small buffers.
+        for i in 1..self.len():
+            var j = i
+            while j > 0 and less(&self[j], &self[j - 1]):
+                self.swap_at(j - 1, j)
+                j -= 1

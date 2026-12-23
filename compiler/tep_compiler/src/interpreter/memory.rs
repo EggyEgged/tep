@@ -41,7 +41,7 @@ impl Value {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Part {
     Field(usize),
     Variant(usize),
@@ -133,7 +133,9 @@ impl Machine<'_> {
         Ok(if copy {
             value.clone()
         } else {
-            std::mem::replace(value, Value::Empty)
+            let moved = std::mem::replace(value, Value::Empty);
+            self.retire(at);
+            moved
         })
     }
     pub(super) fn follow(&self, mut at: Address, span: Span) -> DResult<Address> {
@@ -218,17 +220,19 @@ impl Machine<'_> {
                     return Err(failure(span, "missing allocation identity"));
                 };
                 let root = Address::new(id);
+                let start = self.cursors.remove(&id).unwrap_or(0);
                 if name == "Box" {
                     self.destroy(root, &params[0], depth, span)?;
                 } else if name == "Vec" && world.needs_drop(&params[0]) {
                     let (_, _, len) = self.sequence(root.clone(), span)?;
-                    for i in 0..len {
+                    for i in start..len {
                         self.destroy(root.clone().field(i), &params[0], depth, span)?
                     }
                 }
                 if self.memory.remove(&id).is_none() {
                     return Err(failure(span, "allocation already freed"));
                 }
+                self.moved_fields.remove(&id);
                 self.capacity.remove(&id);
                 self.output.frees += 1;
             }

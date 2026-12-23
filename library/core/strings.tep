@@ -30,3 +30,51 @@ fn replace_text(text: &str, old: &str, new: &str) -> String:
         result.push_str(part)
         first = false
     return result
+
+fn repeat(text: &str, count: usize) -> String:
+    var out = String.new()
+    if text.is_empty():
+        return out
+    out.reserve(text.len() * count)
+    for i in 0..count:
+        out.push_str(text)
+    return out
+
+fn split_whitespace(text: &str) -> Vec[&str]:
+    var out: Vec[&str] = []
+    var start: usize = 0
+    let bytes = text.bytes()
+    for i in 0..bytes.len():
+        let c = bytes[i]
+        if c == 32 or (c >= 9 and c <= 13):
+            if start < i:
+                out.push(text.get_range(start..i).expect("ASCII boundary"))
+            start = i + 1
+    if start < text.len():
+        out.push(text.get_range(start..text.len()).expect("valid suffix"))
+    return out
+
+fn replace_once(text: &str, old: &str, new: &str) -> String:
+    match text.split_once(old):
+        case Some(parts):
+            let (left, right) = parts
+            var out = String.from(left)
+            out.push_str(new)
+            out.push_str(right)
+            return out
+        case None:
+            return String.from(text)
+
+fn ascii_case(text: &str, upper: bool) -> String:
+    var out = String.new()
+    out.reserve(text.len())
+    let bytes = text.bytes()
+    var start: usize = 0
+    for i in 0..bytes.len():
+        let b = bytes[i]
+        if (upper and b >= 97 and b <= 122) or (not upper and b >= 65 and b <= 90):
+            out.push_str(text.get_range(start..i).expect("ASCII start"))
+            out.push(char.from_u32(u32.from(b) ^ 32).expect("ASCII scalar"))
+            start = i + 1
+    out.push_str(text.get_range(start..text.len()).expect("valid suffix"))
+    return out

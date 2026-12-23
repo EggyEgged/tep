@@ -1,0 +1,44 @@
+import std.fs
+import std.env
+import std.io
+
+fn matches(line: &str, needle: &str, fold: bool) -> bool:
+    if fold:
+        return line.to_ascii_lowercase().contains(needle)
+    return line.contains(needle)
+
+fn search(path: &str, needle: &str, fold: bool, depth: usize) -> Result[(), io.Error]:
+    if depth > 64:
+        eprint(f"depth limit: {path}")
+        return Ok(())
+    if fs.is_dir(path)?:
+        for name in fs.read_dir(path)?:
+            let child = f"{path}/{name}"
+            match search(&child, needle, fold, depth + 1):
+                case Err(e):
+                    eprint(f"{child}: {e}")
+                case Ok(_):
+                    pass
+    elif fs.is_file(path)?:
+        let text = fs.read_text(path)?
+        var n: usize = 0
+        for line in text.lines():
+            n += 1
+            if matches(line, needle, fold):
+                print(f"{path}:{n}:{line}")
+    return Ok(())
+
+fn main() -> Result[(), io.Error]:
+    let args = env.args()?
+    if args.len() == 3:
+        return search(&args[2], &args[1], false, 0)
+    if args.len() == 4 and args[1].as_str() == "-i":
+        let needle = args[2].to_ascii_lowercase()
+        return search(&args[3], &needle, true, 0)
+    eprint("usage: search [-i] TEXT PATH")
+    return Ok(())
+
+test "line matching":
+    assert(matches("Tep", "tep", true))
+    assert(not matches("Tep", "tep", false))
+    assert(matches("λtest", "λ", false))

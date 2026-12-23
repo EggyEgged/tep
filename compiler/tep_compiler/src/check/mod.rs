@@ -7,6 +7,7 @@ mod calls;
 mod closure;
 mod expr;
 mod flow;
+mod host;
 mod iterate;
 mod matching;
 mod outcome;
@@ -108,6 +109,7 @@ struct Checked {
     lifted: Vec<(Signature, Body)>,
 }
 struct Checker<'a> {
+    adapters: BTreeMap<Local, iterate::Adapter>,
     world: &'a World,
     sig: &'a Signature,
     body: Body,
@@ -124,6 +126,7 @@ struct Checker<'a> {
 impl<'a> Checker<'a> {
     fn new(world: &'a World, name: &str, sig: &'a Signature) -> Self {
         Self {
+            adapters: BTreeMap::new(),
             world,
             sig,
             body: Body {
@@ -430,6 +433,7 @@ impl<'a> Checker<'a> {
     fn local(&mut self, ty: Ty, span: Span) -> Local {
         let id = self.body.locals.len();
         self.body.locals.push(LocalDecl {
+            cursor: false,
             name: None,
             ty,
             mutable: false,

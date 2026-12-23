@@ -176,8 +176,18 @@ ordinary indexing rule still treats all indices as potentially overlapping.
 the supported projection rules. Direct reference fields can have different
 named lifetimes. Reading a field from an owned aggregate projects its stored
 origins. A shared reference loaded indirectly can live at most as long as
-the outer loan. Nonlexical liveness is still computed per local. Keeping
-a record live can keep loans of other fields live as well.
+the outer loan. The checker tracks which direct field paths remain live and unions
+the sets at control-flow joins. Using an entire record, an indirect access,
+an indexed container or a destructor can keep multiple sibling loans live.
+[Nested lifetime records](../../examples/nested_regions.tep) show how
+names on a nested field map back to the containing record. A borrowed
+reference reached via a shared reference cannot outlive that outer loan.
+Nested exclusive dereferences remain restricted.
+
+Consuming an owned vector moves each noncopyable element once. The
+cursor advances before executing the loop body. Early exit drops the
+unconsumed suffix in increasing index order, then frees the original
+allocation. See the [cleanup example](../../examples/cursor.tep).
 
 A local vector may hold references through literals and direct pushes.
 These loans conservatively accumulate until the owner stops being used.

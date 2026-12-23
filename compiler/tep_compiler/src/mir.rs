@@ -42,6 +42,9 @@ pub struct LocalDecl {
     pub name: Option<String>,
     pub ty: Ty,
     pub mutable: bool,
+    /// Private owner produced by IntoCursor. Its capacity word holds
+    /// the initialized suffix start and it never escapes to user code.
+    pub cursor: bool,
     pub span: Span,
 }
 
@@ -150,10 +153,12 @@ pub enum Builtin {
     Assert,
     Panic,
     Drop,
+    Math(String),
+    ParseFloat,
     Trim,
     NextLine,
     NextChar,
-    ReadText,
+    Host(&'static str),
     Pointer,
     IsNull,
     RawSlice,
@@ -167,6 +172,8 @@ pub enum Builtin {
     Clear,
     PushStr,
     PushChar,
+    IntoCursor,
+    CursorNext,
     Pop,
     Remove(bool),
     Capacity,
@@ -230,3 +237,29 @@ impl Rvalue {
         }
     }
 }
+
+/// Public spelling, libm symbol and arity. Only this allowlist reaches LLVM.
+pub const MATH: &[(&str, &str, usize)] = &[
+    ("abs", "fabs", 1),
+    ("min", "fmin", 2),
+    ("max", "fmax", 2),
+    ("floor", "floor", 1),
+    ("ceil", "ceil", 1),
+    ("round", "round", 1),
+    ("trunc", "trunc", 1),
+    ("sqrt", "sqrt", 1),
+    ("cbrt", "cbrt", 1),
+    ("pow", "pow", 2),
+    ("exp", "exp", 1),
+    ("log", "log", 1),
+    ("log2", "log2", 1),
+    ("log10", "log10", 1),
+    ("sin", "sin", 1),
+    ("cos", "cos", 1),
+    ("tan", "tan", 1),
+    ("asin", "asin", 1),
+    ("acos", "acos", 1),
+    ("atan", "atan", 1),
+    ("atan2", "atan2", 2),
+    ("hypot", "hypot", 2),
+];

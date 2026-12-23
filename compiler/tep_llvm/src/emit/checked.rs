@@ -4,7 +4,7 @@ use super::*;
 use anyhow::Context;
 
 impl Emitter<'_> {
-    fn optional(&mut self, item: &Ty, present: &str, payload: &str) -> String {
+    pub(super) fn optional(&mut self, item: &Ty, present: &str, payload: &str) -> String {
         let option = self.ty(&Ty::option(item.clone()));
         let ty = self.ty(item);
         let tag = self.reg(format!("zext i1 {present} to i8"));

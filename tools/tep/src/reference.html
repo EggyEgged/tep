@@ -14,7 +14,24 @@ article{border-bottom:1px solid var(--line);padding:1rem 0}article:target h2,a,c
 pre,code,a{font: .96rem/1.6 ui-monospace,monospace}pre{padding:1rem;overflow:auto;background:var(--tint);border-left:3px solid var(--accent)}
 p,code{white-space:pre-wrap;overflow-wrap:anywhere}small{float:right;margin-top:1.4rem;opacity:.7}div{padding-left:1rem}
 @media(max-width:45rem){main{display:block}a{display:inline-block;margin-right:1rem}}
+.filtered{display:none}input{font:inherit;padding:.4rem;border:1px solid var(--line);border-radius:.3rem;width:min(100%,25rem);background:var(--tint);color:inherit}
 </style>
-<header><strong>tep / API reference</strong><h1>{{title}}</h1></header>
+<header><strong>tep / API reference</strong><h1>{{title}}</h1><p><input type="search" id="query" aria-label="Search declarations" placeholder="Search names, signatures and docs"> <output id="matches"></output></p></header>
 <main><nav aria-label="Public declarations">{{index}}</nav><section>{{entries}}</section></main>
+<script>
+const query = document.getElementById("query")
+query.addEventListener("input", () => {
+  const words = query.value.toLowerCase().trim().split(/\s+/)
+  let count = 0
+  for (const link of document.querySelectorAll("nav a")) {
+    const item = document.getElementById(link.hash.slice(1))
+    const body = item.textContent.toLowerCase()
+    const match = words.every(word => body.includes(word))
+    link.classList.toggle("filtered", !match)
+    item.classList.toggle("filtered", !match)
+    if (match) count++
+  }
+  document.getElementById("matches").value = query.value ? String(count) + " found" : ""
+})
+</script>
 </html>

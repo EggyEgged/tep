@@ -1,0 +1,77 @@
+## Blocking TCP and UDP. Each socket has one owner and a private descriptor.
+pub struct TcpListener:
+    fd: u64
+
+pub struct TcpStream:
+    fd: u64
+
+pub struct UdpSocket:
+    fd: u64
+
+fn release(fd: u64):
+    # A failed close must not be retried on a potentially reused descriptor.
+    match host.close(fd):
+        case Err(error):
+            eprint(error)
+        case Ok(_):
+            pass
+
+impl Drop for TcpListener:
+    fn drop(&mut self):
+        release(self.fd)
+
+impl Drop for TcpStream:
+    fn drop(&mut self):
+        release(self.fd)
+
+impl Drop for UdpSocket:
+    fn drop(&mut self):
+        release(self.fd)
+
+impl TcpListener:
+    pub fn bind(address: &str, port: u64) -> Result[TcpListener, IoError]:
+        return Ok(TcpListener(fd=host.listen(address, port)?))
+
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return host.port(self.fd)
+
+    pub fn accept(&self) -> Result[TcpStream, IoError]:
+        return Ok(TcpStream(fd=host.accept(self.fd)?))
+
+    pub fn set_timeout(&self, millis: u64) -> Result[(), IoError]:
+        return host.timeout(self.fd, millis)
+
+impl TcpStream:
+    pub fn connect(address: &str, port: u64) -> Result[TcpStream, IoError]:
+        return Ok(TcpStream(fd=host.connect(address, port)?))
+
+    pub fn set_timeout(&self, millis: u64) -> Result[(), IoError]:
+        return host.timeout(self.fd, millis)
+
+    pub fn write_all(&mut self, data: &[u8]) -> Result[(), IoError]:
+        return host.send(self.fd, data)
+
+    pub fn read(&mut self, limit: usize) -> Result[Vec[u8], IoError]:
+        return host.receive(self.fd, limit)
+
+    pub fn read_headers(&mut self, limit: usize) -> Result[String, IoError]:
+        return host.headers(self.fd, limit)
+
+    pub fn shutdown(&mut self) -> Result[(), IoError]:
+        return host.shutdown(self.fd)
+
+impl UdpSocket:
+    pub fn bind(address: &str, port: u64) -> Result[UdpSocket, IoError]:
+        return Ok(UdpSocket(fd=host.udp(address, port)?))
+
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return host.port(self.fd)
+
+    pub fn set_timeout(&self, millis: u64) -> Result[(), IoError]:
+        return host.timeout(self.fd, millis)
+
+    pub fn send_to(&self, data: &[u8], address: &str, port: u64) -> Result[(), IoError]:
+        return host.send_to(self.fd, data, address, port)
+
+    pub fn receive(&self, limit: usize) -> Result[Vec[u8], IoError]:
+        return host.datagram(self.fd, limit)

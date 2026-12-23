@@ -1,0 +1,39 @@
+import alloc.collections.Deque
+import alloc.collections.BinaryHeap
+import alloc.collections.HashSet
+
+fn pair(a: i32, b: i32) -> HashSet[i32]:
+    var set: HashSet[i32] = HashSet.new()
+    assert(set.insert(a))
+    assert(set.insert(b))
+    return set
+
+fn main():
+    var q: Deque[String] = Deque.new()
+    assert(q.front().is_none() and q.back().is_none())
+    q.push_front(String.from("b"))
+    q.push_back(String.from("c"))
+    q.push_front(String.from("a"))
+    assert(q.pop_back().expect("c").as_str() == "c")
+    q.reserve(12)
+    *q.get_mut(1).expect("b") = String.from("β")
+    for s in q.iter():
+        print(s)
+    assert(q.pop_front().expect("a").as_str() == "a")
+    assert(q.back().expect("beta").as_str() == "β")
+    q.clear()
+    assert(q.is_empty() and q.pop_front().is_none())
+    var heap: BinaryHeap[i32] = BinaryHeap.from_vec([2, 4, 2, 1])
+    heap.push(8)
+    assert(*heap.peek().expect("max") == 8)
+    for n in heap.into_sorted_vec():
+        print(n)
+    var words: BinaryHeap[String] = BinaryHeap.new()
+    words.push(String.from("β"))
+    words.push(String.from("a"))
+    print(words.pop().expect("max"))
+    let right = pair(2, 3)
+    assert(pair(1, 2).intersection(&right).len() == 1)
+    assert(pair(1, 2).difference(&right).len() == 1)
+    assert(pair(1, 2).union(pair(2, 3)).len() == 3)
+    assert(pair(1, 2).symmetric_difference(right).iter().len() == 2)

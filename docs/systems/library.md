@@ -4,6 +4,24 @@
 
 The library is part of the language plan. This chapter sets the minimum intended contracts for common operations. Signatures in tables abbreviate receivers. `T` denotes an element, `E` an error and `n` a collection length. Costs exclude user callbacks, comparison, formatting and destruction unless stated.
 
+## Implemented modules in 0.3.0-dev.1
+
+All interfaces are experimental. The tables later in this chapter include
+design targets. The following guides describe the running code and examples.
+
+| Runtime | Current modules and operations |
+| --- | --- |
+| core | Scalar and outcome operations, borrowed [text](text.md), raw pointer and slice primitives. No required heap or OS. A freestanding link may supply panic and primitive helpers |
+| alloc | Box, String, Vec and [alloc.collections](collections.md) require buffer allocation and release. Import Eq, Hash and Ord explicitly from alloc.collections |
+| std with numeric or allocation helpers | [std.math and std.random](numerics.md), [std.json and std.csv](structured.md), decimal parsing. Native math uses libm where needed |
+| Native std on Linux | [std.io, std.fs, std.path, std.env and std.process](hosted.md), [std.time](numerics.md), [std.net and std.http](networking.md) |
+
+The driver embeds library sources and resolves selected modules with the
+same checker and native backend as application code. Public wrappers own
+resources. The C runtime handles platform calls. Higher layers are rejected
+when a lower runtime profile is requested. The checked interpreter cannot
+execute OS services. See [the implementation notes](../../IMPLEMENTATION.md).
+
 ## Three layers
 
 | Layer | Modules | Primary contracts |

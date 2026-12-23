@@ -83,6 +83,13 @@ impl Checker<'_> {
             }
             ExprKind::Name(name) if self.lookup(name).is_some() => {
                 let id = self.lookup(name).unwrap();
+                if self.adapters.contains_key(&id) {
+                    return Err(Diagnostic::new(
+                        "E0501",
+                        span,
+                        "consume this iterator in a loop or an iterator chain",
+                    ));
+                }
                 Ok(Storage {
                     place: Place::new(id),
                     ty: self.ty(id),

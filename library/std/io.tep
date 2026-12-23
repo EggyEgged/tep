@@ -1,0 +1,81 @@
+## Buffered file reader. An empty final read is distinct from a blank line.
+pub struct BufReader:
+    file: fs.File
+    chunk: Vec[u8]
+    cursor: usize
+    line: Vec[u8]
+
+impl BufReader:
+    pub fn new(file: fs.File) -> BufReader:
+        return BufReader(file=file, chunk=[], cursor=0, line=[])
+
+    pub fn read_byte(&mut self) -> Result[Option[u8], IoError]:
+        if self.cursor == self.chunk.len():
+            let next = self.file.read(8192)?
+            self.chunk = next
+            self.cursor = 0
+            if self.chunk.is_empty():
+                return Ok(None)
+        let b = self.chunk[self.cursor]
+        self.cursor += 1
+        return Ok(Some(b))
+
+    pub fn read_line(&mut self) -> Result[Option[String], IoError]:
+        self.line.clear()
+        while true:
+            match self.read_byte()?:
+                case None:
+                    if self.line.is_empty():
+                        return Ok(None)
+                    break
+                case Some(b):
+                    if b == 10:
+                        if not self.line.is_empty() and self.line[self.line.len() - 1] == 13:
+                            let _ = self.line.pop()
+                        break
+                    self.line.push(b)
+        return Ok(Some(host.decode(&self.line)?))
+
+    pub fn seek(&mut self, offset: u64) -> Result[(), IoError]:
+        self.file.seek(offset)?
+        self.chunk.clear()
+        self.cursor = 0
+        return Ok(())
+
+## Buffered file writer. Call flush explicitly to observe errors.
+pub struct BufWriter:
+    file: fs.File
+    chunk: Vec[u8]
+    sent: usize
+
+impl BufWriter:
+    pub fn new(file: fs.File) -> BufWriter:
+        return BufWriter(file=file, chunk=Vec.with_capacity(8192), sent=0)
+
+    pub fn write_all(&mut self, data: &[u8]) -> Result[(), IoError]:
+        for b in data:
+            if self.chunk.len() == 8192:
+                self.flush()?
+            self.chunk.push(*b)
+        return Ok(())
+
+    pub fn flush(&mut self) -> Result[(), IoError]:
+        while self.sent < self.chunk.len():
+            let remaining = self.chunk.get_range(self.sent..self.chunk.len()).expect("pending output")
+            let n = self.file.write(remaining)?
+            self.sent += n
+        self.chunk.clear()
+        self.sent = 0
+        return Ok(())
+
+    pub fn seek(&mut self, offset: u64) -> Result[(), IoError]:
+        self.flush()?
+        return self.file.seek(offset)
+
+impl Drop for BufWriter:
+    fn drop(&mut self):
+        match self.flush():
+            case Err(error):
+                eprint(error)
+            case Ok(_):
+                pass

@@ -1,0 +1,36 @@
+## A deliberately small HTTP/1.1 interface for one request per connection.
+pub struct Request:
+    pub method: String
+    pub target: String
+    pub headers: String
+
+pub fn parse_request(headers: String) -> Option[Request]:
+    if not headers.ends_with("\r\n\r\n"):
+        return None
+    let (line, rest) = headers.split_once("\r\n")?
+    let parts = line.split(" ")
+    if parts.len() != 3 or not parts[1].starts_with("/") or parts[2] != "HTTP/1.1":
+        return None
+    if parts[0].is_empty() or rest.contains("\0"):
+        return None
+    let method = String.from(parts[0])
+    let target = String.from(parts[1])
+    return Some(Request(method=method, target=target, headers=headers))
+
+pub fn respond(stream: &mut net.TcpStream, status: u32, json: bool, body: &str) -> Result[(), IoError]:
+    var reason = "OK"
+    if status == 404:
+        reason = "Not Found"
+    elif status == 400:
+        reason = "Bad Request"
+    elif status == 405:
+        reason = "Method Not Allowed"
+    else:
+        core.mem.assert(status == 200)
+    var mime = "text/plain; charset=utf-8"
+    if json:
+        mime = "application/json"
+    let size = body.len()
+    let head = f"HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+    stream.write_all(head.bytes())?
+    return stream.write_all(body.bytes())

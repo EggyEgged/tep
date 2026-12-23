@@ -1,0 +1,60 @@
+import std.csv
+import std.env
+import std.fs
+
+fn report(rows: &Vec[Vec[String]]):
+    if rows.is_empty():
+        print("0 rows, 0 columns")
+        return
+    let n = rows.len()
+    let width = rows[0].len()
+    print(f"{n} rows, {width} columns")
+    for i in 0..width:
+        var count: usize = 0
+        var sum = 0.0
+        var lo = 0.0
+        var hi = 0.0
+        for row in rows:
+            match row[i].trim().parse_f64():
+                case Some(x):
+                    if count == 0 or x < lo:
+                        lo = x
+                    if count == 0 or x > hi:
+                        hi = x
+                    count += 1
+                    sum += x
+                case None:
+                    pass
+        if count > 0:
+            let mean = sum / count.to_f64()
+            let column = i + 1
+            print(f"column {column}: count={count} sum={sum} min={lo} max={hi} mean={mean}")
+
+fn main() -> i32:
+    let args = env.args().expect("invalid arguments")
+    if args.len() != 2:
+        eprint("usage: csvstats FILE")
+        return 2
+    match fs.read_text(&args[1]):
+        case Err(e):
+            eprint(e)
+            return 1
+        case Ok(text):
+            match csv.parse(&text):
+                case Err(e):
+                    eprint(e)
+                    return 1
+                case Ok(rows):
+                    report(&rows)
+                    return 0
+
+test "quoted separators, multiline fields and doubled quotes":
+    let rows = csv.parse("\"a,b\",2\r\n\"a\"\"b\nc\",-1.5").expect("valid CSV")
+    let saved = csv.write(&rows)
+    let again = csv.parse(&saved).expect("round trip")
+    assert(again.len() == 2)
+    assert(again[1][0].as_str() == "a\"b\nc")
+    assert(again[1][1].parse_f64().unwrap_or(0.0) == -1.5)
+    assert(csv.parse("\"unclosed").is_err())
+    assert(csv.parse("a,b\nx").is_err())
+    assert(csv.parse("\"a\"b").is_err())

@@ -42,35 +42,6 @@ uint32_t tep_rt_char_next(const unsigned char *data, size_t n, size_t *cursor) {
     return scalar;
 }
 
-int tep_rt_read_text(const unsigned char *path, size_t len, TepBuffer *out) {
-    tep_rt_buffer(out, 0, 1);
-    if (len == SIZE_MAX || memchr(path, 0, len)) return EINVAL;
-    char *name = malloc(len + 1);
-    if (!name) return ENOMEM;
-    memcpy(name, path, len);
-    name[len] = '\0';
-    FILE *stream = fopen(name, "rb");
-    int error = stream ? 0 : (errno ? errno : EIO);
-    free(name);
-    if (!stream) return error;
-    unsigned char chunk[8192];
-    size_t n;
-    while ((n = fread(chunk, 1, sizeof chunk, stream)) != 0) {
-        if (!tep_rt_append(out, chunk, n, 1)) { error = ENOMEM; break; }
-    }
-    if (ferror(stream) && !error) error = errno ? errno : EIO;
-    if (fclose(stream) && !error) error = errno ? errno : EIO;
-    size_t cursor = 0;
-    while (!error && cursor < out->len) {
-        if (decode(out->data, out->len, &cursor) == UINT32_MAX) error = EILSEQ;
-    }
-    if (error) {
-        tep_rt_free(out->data);
-        tep_rt_buffer(out, 0, 1);
-    }
-    return error;
-}
-
 void tep_rt_io_error(unsigned err, int code) {
     const char *s = strerror(code);
     write_line(err, s, strlen(s));

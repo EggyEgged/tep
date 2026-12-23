@@ -128,3 +128,38 @@ fn callback_and_object_diagnostics_are_structured() {
         );
     }
 }
+
+#[test]
+fn configurable_width_and_public_documentation_lint() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lib.tep");
+    fs::write(
+        &file,
+        "pub fn combine(first:i32,second:i32,third:i32)->i32:\n    return first+second+third\n",
+    )
+    .unwrap();
+    let fmt = || {
+        tep()
+            .args(["fmt", "--width", "36"])
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    assert!(fmt().status.success());
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("combine(\n    first: i32,"));
+    assert!(fmt().status.success());
+    assert_eq!(text, fs::read_to_string(&file).unwrap());
+    let lint = || {
+        tep()
+            .args(["lint", "--lib", "--missing-docs", "--deny-warnings"])
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    let missing = lint();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("W0902"));
+    fs::write(&file, format!("## Add three integers.\n{text}")).unwrap();
+    assert!(lint().status.success());
+}

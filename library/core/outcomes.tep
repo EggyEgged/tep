@@ -22,7 +22,7 @@ impl[T] Option[T]:
             case None:
                 return None
 
-    pub fn unwrap_or_else(self, fallback: fn() -> T) -> T:
+    pub fn unwrap_or_else[F: FnOnce[T]](self, fallback: F) -> T:
         match self:
             case Some(value):
                 return value
@@ -44,10 +44,10 @@ impl[T] Option[T]:
                 return None
 
     pub fn take(&mut self) -> Option[T]:
-        return replace(self, None)
+        return core.mem.replace(self, None)
 
     pub fn replace(&mut self, value: T) -> Option[T]:
-        return replace(self, Some(value))
+        return core.mem.replace(self, Some(value))
 
 impl[T, E] Result[T, E]:
     pub fn map[U, F: FnOnce[T, U]](self, f: F) -> Result[U, E]:

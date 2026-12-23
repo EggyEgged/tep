@@ -107,3 +107,39 @@ Use matched algorithms, data representations, output contracts and error behavio
 Recruit participants with scripting, systems and first-language backgrounds. Ask each to run one file, repair a type mismatch, handle a missing case, keep a borrowed view valid and split code into modules. Record completion, elapsed time, incorrect repairs and whether a diagnostic alone supplied the missing concept. Avoid leading hints. Compare successive drafts with the same tasks and report sample sizes.
 
 A candidate stable release needs an evidence bundle for each supported target, including conformance results, outstanding defects, ABI probes, portability limits, toolchain versions, performance data and a migration report. Link every published claim to a reproducible artifact.
+
+## 0.3 development checks
+
+From the repository root, use the [build sequence](../../IMPLEMENTATION.md#reproducing-this-checkpoint).
+Then run the following checks on Linux.
+
+```sh
+cargo build --locked
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
+python3 scripts/differential.py
+(cd examples/apps && tep check --frozen && tep test --frozen && tep build --release --frozen)
+python3 scripts/apps.py --release
+python3 scripts/apps.py --sanitize
+python3 benchmarks/owned/run.py
+python3 benchmarks/library/run.py
+```
+
+The differential script compares exit status and both output streams for
+every standalone example on the VM and both native profiles. Separate
+expected-output tests cover compiler fixtures and bundled-library programs.
+Hosted operations use native tests, including subprocesses in isolated working
+directories. The application runner verifies files and CLI output, round trips
+JSON with Python and requests loopback HTTP routes. It runs package tests
+normally and instruments the application executables when given --sanitize.
+
+The driver tests compare a deterministic sequence of 2,000 operations on
+a hash table, ordered tree and deque against Rust collections. They also
+check invalid key constraints, conflicting access through a live lookup,
+unsaved cross-file edits and restoration after closing a buffer.
+`scripts/sanitize.sh` verifies LLVM modules and instruments emitted code
+and hosted C helpers. Linker wrappers force failures at vector growth and
+at four stages of a hash table resize. The host fixture covers byte/text
+distinctions, invalid UTF-8, EOF, multi-chunk Unicode lines, seek, directory
+cleanup, argument passing and clocks. Sanitizers cover executed paths only.
+Results and remaining gaps are tracked in [PROGRESS.md](../../PROGRESS.md).

@@ -133,3 +133,19 @@ non-generic nominal implementations. Each method needs a borrowed receiver,
 owned arguments and an owned result. Associated types and other uses of
 `Self` disqualify the interface. E0504 points to the incompatible member.
 The compiler rejects owned `Box[dyn Trait]` objects.
+
+The experimental bundled collections module supplies `Eq`, `Hash` and `Ord`
+implementations for selected scalar and string keys. Bounds use the existing
+`K: Eq + Hash` syntax. Integer implementations use a canonical scalar owner
+name for method selection and the same static specialization as records.
+The compiler reserves these built-in receiver implementations for library
+sources. User-defined records can implement the imported traits.
+
+
+In 0.3.0-dev.1 a uniform implementation can permute distinct receiver
+parameters. The checker maps bounds to receiver slots before specialization.
+An implementation of an imported trait requires a local receiver or a local
+trait in the package graph. Callable bounds put the result type last.
+For example, `FnOnce[T]` has zero inputs and returns T, and
+`Fn[&T, &T, bool]` is a binary predicate. Capturing closures can supply a
+lazy Option fallback as shown in [stored.tep](../../examples/stored.tep).

@@ -18,6 +18,91 @@ fn collect(t: &Type, lives: &mut Vec<Option<String>>) {
     }
 }
 impl World {
+    /// Resolve each explicit lifetime in the *declaring* type's scope.
+    /// Payloads use [variant, field], exactly as MIR aggregation does.
+    fn named_regions(
+        &self,
+        t: &Type,
+        ty: &Ty,
+        env: &BTreeMap<String, String>,
+        path: Vec<usize>,
+        out: &mut Regions,
+        budget: &mut usize,
+    ) -> DResult<()> {
+        if !self.has_ref(ty) {
+            return Ok(());
+        }
+        if *budget == 0 || path.len() > 64 {
+            return Err(Diagnostic::unsupported(t.span, "large named region map"));
+        }
+        *budget -= 1;
+        let lookup = |l: &String| {
+            if l == "'static" {
+                Ok(l.clone())
+            } else {
+                env.get(l).cloned().ok_or_else(|| {
+                    Diagnostic::new("E0411", t.span, format!("undeclared field lifetime {l}"))
+                })
+            }
+        };
+        let child = |i| {
+            let mut next = path.clone();
+            next.push(i);
+            next
+        };
+        let unsupported = || {
+            Diagnostic::unsupported(
+                t.span,
+                "mixed lifetimes require explicit, independently stored references",
+            )
+        };
+        match (&t.kind, ty) {
+            (TypeKind::Ref(Some(l), mutable, _), Ty::Ref(_, inner))
+                if !self.has_ref(inner) && (!mutable || path.len() == 1) =>
+            {
+                out.insert(path, lookup(l)?);
+            }
+            (TypeKind::Tuple(ts), Ty::Tuple(types)) => {
+                for (i, (field, ft)) in ts.iter().zip(types).enumerate() {
+                    self.named_regions(field, ft, env, child(i), out, budget)?;
+                }
+            }
+            (TypeKind::Path(_, actual), Ty::Adt(name, _)) => {
+                let def = self.items.get(name).ok_or_else(unsupported)?;
+                if actual.len() != def.params.len() {
+                    return Err(unsupported());
+                }
+                let mut local = BTreeMap::new();
+                for (param, arg) in def.params.iter().zip(actual) {
+                    let TypeKind::Lifetime(l) = &arg.kind else {
+                        return Err(unsupported());
+                    };
+                    local.insert(param.name.kind.clone(), lookup(l)?);
+                }
+                match &def.kind {
+                    ItemKind::Struct(fields) => {
+                        for (i, (field, ft)) in fields.iter().zip(self.fields(ty)).enumerate() {
+                            self.named_regions(&field.ty, &ft, &local, child(i), out, budget)?;
+                        }
+                    }
+                    ItemKind::Enum(variants) => {
+                        for (v, variant) in variants.iter().enumerate() {
+                            for (i, (field, ft)) in
+                                variant.fields.iter().zip(self.payload(ty, v)).enumerate()
+                            {
+                                let mut p = child(v);
+                                p.push(i);
+                                self.named_regions(field, &ft, &local, p, out, budget)?;
+                            }
+                        }
+                    }
+                    _ => return Err(unsupported()),
+                }
+            }
+            _ => return Err(unsupported()),
+        }
+        Ok(())
+    }
     // A key names a stored reference. An empty key covers an entire value
     // when all its references share one lifetime.
     pub(crate) fn regions(
@@ -52,50 +137,21 @@ impl World {
                 {
                     lives.truncate(1);
                 }
+                if lives.len() > 1
+                    && lives[0].is_some()
+                    && lives.iter().all(|l| l == &lives[0])
+                    && !matches!(t.kind, TypeKind::Ref(..))
+                {
+                    lives.truncate(1);
+                }
                 if lives.len() > 1 {
-                    if let (TypeKind::Path(_, actual), Ty::Adt(name, _)) = (&t.kind, ty)
-                        && let Some(def) = self.items.get(name)
-                        && let ItemKind::Struct(fields) = &def.kind
-                        && actual.len() == def.params.len()
-                        && actual
-                            .iter()
-                            .all(|a| matches!(a.kind, TypeKind::Lifetime(_)))
-                    {
-                        let mut paths = Regions::new();
-                        for (i, field) in fields.iter().enumerate() {
-                            if !self.has_ref(&self.fields(ty)[i]) {
-                                continue;
-                            }
-                            let TypeKind::Ref(Some(l), _, _) = &field.ty.kind else {
-                                return Err(Diagnostic::unsupported(
-                                    t.span,
-                                    "nested mixed lifetime fields",
-                                ));
-                            };
-                            let life = if l == "'static" {
-                                l.clone()
-                            } else {
-                                let index = def
-                                    .params
-                                    .iter()
-                                    .position(|p| p.name.kind == *l)
-                                    .ok_or_else(|| {
-                                        Diagnostic::new(
-                                            "E0411",
-                                            field.ty.span,
-                                            "undeclared field lifetime",
-                                        )
-                                    })?;
-                                lives[index].clone().unwrap()
-                            };
-                            paths.insert(vec![i], life);
-                        }
-                        return Ok(paths);
-                    }
-                    return Err(Diagnostic::unsupported(
-                        t.span,
-                        "multiple lifetimes outside direct record fields",
-                    ));
+                    let names = declared
+                        .iter()
+                        .map(|l| (l.to_string(), l.to_string()))
+                        .collect();
+                    let mut paths = Regions::new();
+                    self.named_regions(t, ty, &names, vec![], &mut paths, &mut 8192)?;
+                    return Ok(paths);
                 }
                 let life = lives.pop().flatten().or(elision).ok_or_else(|| {
                     Diagnostic::new(

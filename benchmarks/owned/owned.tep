@@ -1,0 +1,14 @@
+struct Item:
+    value: usize
+
+@export("bench_owned")
+pub extern "C" fn owned(n: usize, limit: usize) -> usize:
+    var values: Vec[Item] = Vec.with_capacity(n)
+    for i in 0..n:
+        values.push(Item(value=i))
+    var total: usize = 0
+    for item in values:
+        total += item.value
+        if item.value + 1 == limit:
+            break
+    return total

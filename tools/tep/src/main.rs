@@ -24,7 +24,7 @@ struct Cli {
     #[command(subcommand)]
     command: Action,
 }
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Action {
     /// Create a package in a new directory.
     New {
@@ -85,12 +85,18 @@ enum Action {
         common: Common,
         #[arg(long)]
         deny_warnings: bool,
+        /// Warn on undocumented public declarations in the target file.
+        #[arg(long)]
+        missing_docs: bool,
     },
     /// Canonicalize spacing and indentation after parsing.
     Fmt {
         file: Option<PathBuf>,
         #[arg(long)]
         check: bool,
+        /// Preferred width for breaking argument lists.
+        #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u16).range(32..=512))]
+        width: u16,
     },
     /// Evaluate checked MIR with the bounded debugging interpreter.
     Interpret(Common),
@@ -124,8 +130,13 @@ enum Action {
     /// Print the parsed syntax tree.
     Ast(Common),
 }
-#[derive(Args)]
+#[derive(Clone, Args)]
 struct Project {
+    /// Select a single member of a virtual workspace.
+    #[arg(short = 'p', long)]
+    package: Option<String>,
+    #[arg(skip)]
+    workspace_output: Option<PathBuf>,
     #[arg(long)]
     manifest_path: Option<PathBuf>,
     #[arg(long)]
@@ -136,11 +147,16 @@ struct Project {
     frozen: bool,
 }
 impl Project {
+    fn build_root(&self, g: &Graph) -> PathBuf {
+        self.workspace_output
+            .clone()
+            .unwrap_or_else(|| g.root.join("build"))
+    }
     fn graph(&self) -> Result<Graph> {
         Graph::resolve(self.manifest_path.as_deref(), self.locked || self.frozen)
     }
 }
-#[derive(Args)]
+#[derive(Clone, Args)]
 struct Common {
     /// A single UTF-8 .tep source.
     file: Option<PathBuf>,
@@ -206,11 +222,69 @@ fn main() {
     };
     std::process::exit(code)
 }
-fn execute(action: Action) -> Result<i32> {
+impl Action {
+    fn project_mut(&mut self) -> Option<&mut Project> {
+        match self {
+            Self::Test { common, .. }
+            | Self::Build { common, .. }
+            | Self::Run { common, .. }
+            | Self::Lint { common, .. }
+            | Self::Doc { common, .. }
+            | Self::Interpret(common)
+            | Self::Check(common)
+                if common.file.is_none() =>
+            {
+                Some(&mut common.project)
+            }
+            Self::Clean(p) | Self::Tree(p) | Self::Fetch(p) | Self::Update(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+fn execute(mut action: Action) -> Result<i32> {
+    if let Some(project) = action.project_mut()
+        && let Some(members) = package::workspace(project)?
+    {
+        if members.len() > 1
+            && matches!(
+                action,
+                Action::Run { .. }
+                    | Action::Interpret(_)
+                    | Action::Build {
+                        output: Some(_),
+                        ..
+                    }
+                    | Action::Doc {
+                        out_dir: Some(_),
+                        ..
+                    }
+            )
+        {
+            bail!("select one workspace member with --package NAME");
+        }
+        let mut status = 0;
+        for member in members {
+            *action.project_mut().unwrap() = member;
+            status = status.max(execute_one(action.clone())?);
+        }
+        return Ok(status);
+    }
+    execute_one(action)
+}
+
+fn execute_one(action: Action) -> Result<i32> {
     let deny = matches!(
         action,
         Action::Lint {
             deny_warnings: true,
+            ..
+        }
+    );
+    let missing_docs = matches!(
+        action,
+        Action::Lint {
+            missing_docs: true,
             ..
         }
     );
@@ -251,7 +325,7 @@ fn execute(action: Action) -> Result<i32> {
         }
         Action::Clean(project) => {
             let g = project.graph()?;
-            artifact::clean(&g.root.join("build"))?;
+            artifact::clean(&project.build_root(&g))?;
             return Ok(0);
         }
         Action::Test {
@@ -263,13 +337,18 @@ fn execute(action: Action) -> Result<i32> {
         Action::Fmt {
             file: Some(file),
             check,
-        } => return format_file(&file, check),
-        Action::Fmt { file: None, check } => {
+            width,
+        } => return format_file(&file, check, width),
+        Action::Fmt {
+            file: None,
+            check,
+            width,
+        } => {
             let g = Graph::resolve(None, false)?;
             let mut status = 0;
             for sub in ["src", "tests"] {
                 for f in harness::files(&g.root.join(sub))? {
-                    status = status.max(format_file(&f, check)?)
+                    status = status.max(format_file(&f, check, width)?)
                 }
             }
             return Ok(status);
@@ -311,6 +390,7 @@ fn execute(action: Action) -> Result<i32> {
     };
     if graph.is_none()
         && (common.project.manifest_path.is_some()
+            || common.project.package.is_some()
             || common.project.locked
             || common.project.frozen)
     {
@@ -347,6 +427,7 @@ fn execute(action: Action) -> Result<i32> {
             check_only,
             interpret,
             deny,
+            missing_docs,
         };
         let code = plan.process(&file)?;
         if code != 0 {
@@ -365,6 +446,7 @@ struct BuildPlan<'a> {
     check_only: bool,
     interpret: bool,
     deny: bool,
+    missing_docs: bool,
 }
 impl BuildPlan<'_> {
     fn process(self, file: &Path) -> Result<i32> {
@@ -378,6 +460,7 @@ impl BuildPlan<'_> {
             check_only,
             interpret,
             deny,
+            missing_docs,
         } = self;
         if matches!(emit, Some(Emit::Tokens | Emit::Ast)) {
             let mut db = Sources::default();
@@ -443,7 +526,7 @@ impl BuildPlan<'_> {
             }
         });
         let module = unit.module;
-        let program = match check(module, config) {
+        let mut program = match check(module, config) {
             Ok(program) => program,
             Err(errors) => {
                 for e in &errors {
@@ -452,6 +535,9 @@ impl BuildPlan<'_> {
                 return Ok(1);
             }
         };
+        if missing_docs {
+            program.warnings.extend(doc::missing(&db[0]));
+        }
         for d in &program.warnings {
             common.diagnostic(&db, d)
         }
@@ -525,9 +611,9 @@ impl BuildPlan<'_> {
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
         }
         let mut path = if let Some(g) = graph {
-            let dir = g
-                .root
-                .join("build")
+            let dir = common
+                .project
+                .build_root(g)
                 .join(HOST)
                 .join(common.profile())
                 .join(if is_lib { "lib" } else { "bin" });
@@ -553,7 +639,12 @@ impl BuildPlan<'_> {
         if path == file {
             bail!("refusing to overwrite source {}", file.display())
         }
-        let key = artifact::key(&format!("{ir} {libs:?} {hosted}"), common.profile(), emit)?;
+        let graph_inputs = graph.map(|g| format!("{:?}", g.nodes)).unwrap_or_default();
+        let key = artifact::key(
+            &format!("{ir} {libs:?} {hosted} {graph_inputs}"),
+            common.profile(),
+            emit,
+        )?;
         // The system linker chooses the actual file behind each -l input. Until
         // we can fingerprint that resolution, always relink external libraries.
         let reuse = libs.is_empty() || !matches!(kind, Artifact::Executable | Artifact::Shared);
@@ -583,7 +674,7 @@ impl BuildPlan<'_> {
         Ok(0)
     }
 }
-fn format_file(file: &Path, check: bool) -> Result<i32> {
+fn format_file(file: &Path, check: bool, width: u16) -> Result<i32> {
     let mut db = Sources::default();
     let id = match db.add_bytes(file, fs::read(file)?) {
         Ok(id) => id,
@@ -592,7 +683,7 @@ fn format_file(file: &Path, check: bool) -> Result<i32> {
             return Ok(1);
         }
     };
-    let out = match tep_frontend::format::format_source(&db[id]) {
+    let out = match tep_frontend::format::format_with_width(&db[id], usize::from(width)) {
         Ok(text) => text,
         Err(errors) => {
             for d in errors {

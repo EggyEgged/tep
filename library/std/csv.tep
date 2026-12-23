@@ -1,0 +1,79 @@
+## A strict comma-separated table with LF or CRLF records.
+pub fn parse(text: &str) -> Result[Vec[Vec[String]], String]:
+    var rows: Vec[Vec[String]] = []
+    var row: Vec[String] = []
+    var field = String.new()
+    var quoted = false
+    var after_quote = false
+    var cr = false
+    var pending = false
+    var width: usize = 0
+    var line: usize = 1
+    for c in text.chars():
+        if cr:
+            cr = false
+            if c == '\n':
+                continue
+            return Err(f"expected LF after CR at line {line}")
+        if quoted:
+            if c == '"':
+                quoted = false
+                after_quote = true
+            else:
+                if c == '\n':
+                    line += 1
+                field.push(c)
+            continue
+        if c == '"':
+            if after_quote:
+                field.push('"')
+            elif not field.is_empty():
+                return Err(f"unexpected quote at line {line}")
+            quoted = true
+            after_quote = false
+            pending = true
+        elif c == ',' or c == '\n' or c == '\r':
+            row.push(core.mem.take(&mut field))
+            after_quote = false
+            pending = true
+            if c != ',':
+                if width == 0:
+                    width = row.len()
+                if width != row.len():
+                    return Err(f"inconsistent column count at line {line}")
+                rows.push(core.mem.take(&mut row))
+                pending = false
+                cr = c == '\r'
+                line += 1
+        elif after_quote:
+            return Err(f"unexpected text after quote at line {line}")
+        else:
+            field.push(c)
+            pending = true
+    if quoted:
+        return Err(f"unclosed quote at line {line}")
+    if cr:
+        return Err(String.from("expected LF after final CR"))
+    if pending:
+        row.push(field)
+        if width != 0 and width != row.len():
+            return Err(f"inconsistent column count at line {line}")
+        rows.push(row)
+    return Ok(rows)
+
+pub fn write(rows: &Vec[Vec[String]]) -> String:
+    var result = String.new()
+    for row in rows:
+        var first = true
+        for field in row:
+            if not first:
+                result.push(',')
+            result.push('"')
+            for c in field.chars():
+                if c == '"':
+                    result.push('"')
+                result.push(c)
+            result.push('"')
+            first = false
+        result.push_str("\r\n")
+    return result

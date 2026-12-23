@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
 // Hosted primitives. All arguments at this boundary are scalars or explicit byte spans.
 // The caller supplies valid UTF-8 except where an API explicitly requests raw bytes.
 #include <stdint.h>
@@ -75,3 +77,6 @@ void tep_rt_float(unsigned err, double x, unsigned single) {
 }
 #include "alloc.inc"
 #include "text.inc"
+#include "io.inc"
+#include "net.inc"
+#include "process.inc"

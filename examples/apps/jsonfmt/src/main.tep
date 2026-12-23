@@ -1,0 +1,58 @@
+import std.json
+import std.io
+import std.fs
+import std.env
+
+fn input(args: &Vec[String], first: usize) -> Result[String, io.Error]:
+    if args.len() == first:
+        return io.read_to_string()
+    return fs.read_text(&args[first])
+
+fn main() -> i32:
+    let args = env.args().expect("UTF-8 arguments")
+    let compact = args.len() > 1 and args[1].as_str() == "--compact"
+    var first: usize = 1
+    if compact:
+        first += 1
+    if args.len() > first + 1:
+        eprint("usage: jsonfmt [--compact] [FILE]")
+        return 2
+    match input(&args, first):
+        case Err(e):
+            eprint(e)
+            return 1
+        case Ok(text):
+            match json.parse(&text):
+                case Err(e):
+                    eprint(f"{e.line}:{e.column}: {e.message}")
+                    return 1
+                case Ok(data):
+                    print(data.format(not compact))
+                    return 0
+
+test "strict grammar and surrogate pairs":
+    let data = json.parse("{\"name\": \"tep\", \"name\": \"\\ud83d\\udc0d\", \"arr\": [true, null, -2.5e3]}").expect("valid")
+    assert(data.get_str("name").expect("key") == "🐍")
+    let arr = json.parse(data.get("arr").expect("array")).expect("valid")
+    assert(arr.at(2).expect("item") == "-2.5e3")
+    let pretty = data.format(true)
+    assert(json.parse(&pretty).is_ok())
+    for bad in ["01", "NaN", "1.", "1e+", "[1,]", "{\"x\":}", "true false", "\"\\uD800\"", "1e999"]:
+        assert(json.parse(bad).is_err())
+
+test "construct and read back escaped values":
+    let text = "a\0b\nλ🐍\\\""
+    let s = json.string(text).expect("string")
+    assert(s.as_str().expect("decoded") == text)
+    let entries = [(String.from("k\""), s)]
+    let obj = json.object(&entries).expect("object")
+    assert(obj.get_str("k\"").expect("field") == text)
+    let number = json.parse("-1.25").expect("number")
+    assert(number.as_f64().expect("float") == -1.25)
+    assert(number.as_bool().is_none())
+    assert(json.parse("true").expect("bool").as_bool().expect("true"))
+    assert(json.parse("null").expect("null").is_null())
+    let data = [obj, number]
+    let list = json.array(&data).expect("array")
+    assert(list.at(1).expect("number") == "-1.25")
+    assert(json.parse(&list.format(true)).is_ok())

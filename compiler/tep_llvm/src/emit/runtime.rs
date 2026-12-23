@@ -25,6 +25,43 @@ impl Emitter<'_> {
         self.line("  unreachable");
         self.line(format!("ok{id}:"));
     }
+    fn host_call(&mut self, body: &Body, out: &Ty, symbol: &str, args: &[Local]) -> String {
+        let mut types = vec![];
+        let mut params = vec![];
+        for &arg in args {
+            let value = self.load(body, arg);
+            if matches!(body.ty(arg), Ty::Ref(..)) {
+                let (ptr, n) = self.view(&value);
+                types.extend(["ptr", "i64"]);
+                params.extend([format!("ptr {ptr}"), format!("i64 {n}")]);
+            } else {
+                types.push("i64");
+                params.push(format!("i64 {value}"));
+            }
+        }
+        let item = &self.program.world.payload(out, 0)[0];
+        let slot = if *item == Ty::Unit {
+            None
+        } else {
+            let ty = self.ty(item);
+            let ptr = self.scratch(&ty);
+            self.line(format!("  store {ty} zeroinitializer, ptr {ptr}"));
+            types.push("ptr");
+            params.push(format!("ptr {ptr}"));
+            Some((ty, ptr))
+        };
+        self.declare(format!("i32 @tep_rt_{symbol}({})", types.join(", ")));
+        let code = self.reg(format!("call i32 @tep_rt_{symbol}({})", params.join(", ")));
+        let bad = self.reg(format!("icmp ne i32 {code}, 0"));
+        let tag = self.reg(format!("zext i1 {bad} to i8"));
+        let ty = self.ty(out);
+        let mut result = self.reg(format!("insertvalue {ty} zeroinitializer, i8 {tag}, 0"));
+        if let Some((inner, slot)) = slot {
+            let data = self.reg(format!("load {inner}, ptr {slot}"));
+            result = self.reg(format!("insertvalue {ty} {result}, {inner} {data}, 1, 0"));
+        }
+        self.reg(format!("insertvalue {ty} {result}, i32 {code}, 2, 0"))
+    }
     pub(super) fn builtin(
         &mut self,
         body: &Body,
@@ -36,8 +73,32 @@ impl Emitter<'_> {
         if *op == Builtin::Drop {
             return Ok("zeroinitializer".into());
         }
+        if let Builtin::Host(symbol) = op {
+            return Ok(self.host_call(body, out, symbol, args));
+        }
         let value = self.load(body, args[0]);
         match op {
+            Builtin::ParseFloat => {
+                let (ptr, len) = self.view(&value);
+                let slot = self.scratch("double");
+                self.declare("i32 @tep_rt_parse_f64(ptr, i64, ptr)");
+                let code = self.reg(format!(
+                    "call i32 @tep_rt_parse_f64(ptr {ptr}, i64 {len}, ptr {slot})"
+                ));
+                let valid = self.reg(format!("icmp ne i32 {code}, 0"));
+                let n = self.reg(format!("load double, ptr {slot}"));
+                return Ok(self.optional(&Ty::Float(64), &valid, &n));
+            }
+            Builtin::Math(symbol) => {
+                let mut params = format!("double {value}");
+                let mut types = "double".to_string();
+                if args.len() == 2 {
+                    types.push_str(", double");
+                    params.push_str(&format!(", double {}", self.load(body, args[1])));
+                }
+                self.declare(format!("double @{symbol}({types})"));
+                return Ok(self.reg(format!("call double @{symbol}({params})")));
+            }
             Builtin::Print(stderr) => self.print(body.ty(args[0]), &value, *stderr, None)?,
             Builtin::FormatAppend => {
                 let arg = self.load(body, args[1]);
@@ -70,22 +131,6 @@ impl Emitter<'_> {
                     "  store {} {item}, ptr {value}",
                     self.ty(body.ty(args[1]))
                 ))
-            }
-            Builtin::ReadText => {
-                let (ptr, len) = self.view(&value);
-                let buffer = self.ty(&Ty::string());
-                let slot = self.scratch(&buffer);
-                self.declare("i32 @tep_rt_read_text(ptr, i64, ptr)");
-                let code = self.reg(format!(
-                    "call i32 @tep_rt_read_text(ptr {ptr}, i64 {len}, ptr {slot})"
-                ));
-                let bad = self.reg(format!("icmp ne i32 {code}, 0"));
-                let tag = self.reg(format!("zext i1 {bad} to i8"));
-                let data = self.reg(format!("load {buffer}, ptr {slot}"));
-                let ty = self.ty(out);
-                let v = self.reg(format!("insertvalue {ty} zeroinitializer, i8 {tag}, 0"));
-                let v = self.reg(format!("insertvalue {ty} {v}, {buffer} {data}, 1, 0"));
-                return Ok(self.reg(format!("insertvalue {ty} {v}, i32 {code}, 2, 0")));
             }
             Builtin::NextChar | Builtin::NextLine | Builtin::Trim => {
                 let (ptr, len) = self.view(&value);

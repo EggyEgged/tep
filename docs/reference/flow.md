@@ -122,17 +122,17 @@ runs each stage in written order on demand. `filter` and `find` borrow the item
 for a predicate. `map`, `any` and `all` pass the item by value. `fold` takes
 an initial accumulator and a binary callback. `enumerate` pairs a zero-based
 `usize` index with each item. `take` and `skip` take a `usize`. Only a terminal
-operation or a loop drives a chain. Storing an adapter for later is deferred.
+operation or a loop drives a chain. An owned vector chain can also be stored locally as described below.
 
 A custom source can also drive a chain through `into_iter()`. The
 [counter example](../../examples/iterator.tep) takes just two values before
 summing. The [sequence example](../../examples/chains.tep) uses both
 borrowed traversal modes. [Zip and chain](../../examples/paired.tep) accept
-two owned sequences of copyable items as the first adapter. Zip stops at
-the shorter length. Chain traverses the left sequence first. Owned traversal
-of a vector of noncopyable items currently removes the front item each
-time and can take quadratic time. It preserves ordinary destruction of
-unconsumed items on early exit.
+two owned sequences of copyable items or two shared sequences as the first adapter. Zip stops at
+the shorter length. Chain traverses the left sequence first. [Reductions](../../examples/reductions.tep) also demonstrates
+filter_map, take_while, inspect, for_each, product, min, max, position and
+reduce. Empty min, max, position and reduce results are None. Product
+starts at one. A position counts items reaching that stage.
 
 ### Callable implementation limits
 
@@ -145,3 +145,24 @@ A [mutable capture](../../examples/capture.tep) requires a mutable binding
 for repeated calls. Move captures that are only read permit repeated calls.
 Closure results containing references are rejected even where the borrow
 could be proven valid. Multi-level reborrows can also be rejected.
+
+### Local lazy adapters (0.3 development)
+
+An inferred immutable local may own a vector pipeline. Binding the pipeline
+moves the input and evaluates each callback expression and count once,
+left to right. Callback bodies run only when a loop or terminal consumes the
+pipeline. Extending a stored pipeline moves it. Internally the binding owns
+a private aggregate of its source and stage arguments, checked and dropped
+like ordinary locals. The type is not nameable or usable across a function
+boundary. The compiler lowers consumption to the same loop as an immediate
+chain. For noncopyable vector elements a hidden cursor advances before each
+callback. Early exit drops the unconsumed suffix in ascending order.
+
+A zero-argument callable bound uses the result type alone, as in
+`F: FnOnce[T]`. Calling it consumes a by-value capture when required.
+
+The hosted entry point also accepts `fn main() -> Result[(), io.Error]`
+with `import std.io`. This ordinary Result propagates through `?` and runs
+normal local cleanup. The native entry wrapper exits with zero on success
+and prints the OS error to standard error and returns one on failure. The
+hosted operations themselves are outside the interpreter.

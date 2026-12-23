@@ -22,7 +22,7 @@ fn main():
 
 This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
 
-**Status · Experimental compiler, design draft 0.1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+**Status · Experimental compiler 0.3.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
 
 ## Build and run
 
@@ -48,7 +48,29 @@ For an optimized compiler, run `cargo build --release --locked` and use
 working directory. The [compiler notes](IMPLEMENTATION.md) cover verification,
 the [byte benchmark](benchmarks/count/README.md), and the core-only link example.
 
-## Try the experimental abstraction checkpoint
+## Try the 0.3 development build
+
+Build the driver and set PATH as above. Try a standalone program or run
+one of the [eight application packages](examples/apps/README.md).
+
+```sh
+tep run examples/collections.tep
+tep run examples/ordered.tep
+tep interpret examples/stored.tep
+(cd examples/apps && tep test --frozen)
+printf '3.5*(2+4)\nquit\n' | tep run --manifest-path examples/apps/tep.toml -p calc --frozen
+printf '{"answer":42}\n' | tep run --manifest-path examples/apps/tep.toml -p jsonfmt --frozen
+```
+
+Explore [collections](docs/systems/collections.md), [text](docs/systems/text.md),
+[math, random values and clocks](docs/systems/numerics.md),
+[files, streams and child processes](docs/systems/hosted.md),
+[JSON and CSV](docs/systems/structured.md) and
+[loopback networking](docs/systems/networking.md). The hosted OS interfaces
+require native execution. See [owned traversal](benchmarks/owned/README.md)
+and [library workloads](benchmarks/library/README.md) for local measurements.
+
+## Explore the language
 
 Run `tep run examples/chains.tep` for a lazy filter and map whose first
 result is 60. Use `tep interpret` on the same file to check the lowered

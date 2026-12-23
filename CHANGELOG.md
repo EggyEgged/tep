@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### 0.3.0-dev.1 · native application development
+
+- Track projected liveness, nested named regions and projected interpreter
+  generations. Consume noncopyable vectors with a constant-time cursor.
+- Support local owned lazy chains, more reductions and borrowed sequence
+  pairs, captured lazy fallbacks and reordered uniform implementation heads.
+- Add hash and AVL maps and sets, a circular deque, a max heap, vector
+  operations, UTF-8 text helpers, numeric parsing, math and seeded randomness.
+- Add hosted files, paths, buffered streams, environment access, synchronous
+  child processes, clocks, sockets, a minimal HTTP server API, JSON and CSV.
+- Add virtual workspaces, package visibility checks, in-memory editor overlays,
+  preferred formatting width, optional public documentation lint and HTML search.
+- Exercise [eight application packages](examples/apps/README.md), add
+  differential and allocation-failure checks and record [traversal](benchmarks/owned/README.md)
+  and [library](benchmarks/library/README.md) benchmarks. Release gates remain open.
+
 ### Experimental abstraction checkpoint
 
 - Added projected loan origins, direct mixed-lifetime records, shared reference

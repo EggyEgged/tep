@@ -37,6 +37,12 @@ impl Machine<'_> {
         args: &[Local],
         span: Span,
     ) -> DResult<V> {
+        if let Builtin::Host(symbol) = op {
+            return Err(Diagnostic::unsupported(
+                span,
+                format!("interpreting hosted operation {symbol}"),
+            ));
+        }
         let arg = |i: usize| f.at(args[i]);
         let ty = f.body.ty(args[0]);
         let value = |i| self.scalar(arg(i), span);
@@ -44,6 +50,44 @@ impl Machine<'_> {
         let unsupported = || Diagnostic::unsupported(span, format!("interpreting {op:?}"));
         let unit = V::Scalar(C::Unit);
         Ok(match op {
+            Builtin::ParseFloat => match self.text(arg(0), span)?.parse::<f64>() {
+                Ok(n) if n.is_finite() => V::variant(1, vec![V::Scalar(C::Float(n))]),
+                _ => V::variant(0, vec![]),
+            },
+            Builtin::Math(op) => {
+                let C::Float(x) = *value(0)? else {
+                    return Err(unsupported());
+                };
+                let y = || match value(1)? {
+                    C::Float(y) => Ok(*y),
+                    _ => Err(unsupported()),
+                };
+                V::Scalar(C::Float(match op.as_str() {
+                    "fabs" => x.abs(),
+                    "fmin" => x.min(y()?),
+                    "fmax" => x.max(y()?),
+                    "pow" => x.powf(y()?),
+                    "atan2" => x.atan2(y()?),
+                    "hypot" => x.hypot(y()?),
+                    "log" => x.ln(),
+                    "floor" => x.floor(),
+                    "ceil" => x.ceil(),
+                    "round" => x.round(),
+                    "trunc" => x.trunc(),
+                    "sqrt" => x.sqrt(),
+                    "cbrt" => x.cbrt(),
+                    "exp" => x.exp(),
+                    "log2" => x.log2(),
+                    "log10" => x.log10(),
+                    "sin" => x.sin(),
+                    "cos" => x.cos(),
+                    "tan" => x.tan(),
+                    "asin" => x.asin(),
+                    "acos" => x.acos(),
+                    "atan" => x.atan(),
+                    _ => return Err(unsupported()),
+                }))
+            }
             Builtin::Drop => unit, // drop elaboration emitted the Destroy first
             Builtin::Assert => {
                 if value(0)? != &C::Bool(true) {
@@ -206,6 +250,25 @@ impl Machine<'_> {
                 };
                 values.push(v);
                 unit
+            }
+            Builtin::IntoCursor => {
+                let V::Owner(id) = self.read(&arg(0), ty, span)? else {
+                    return Err(failure(span, "expected vector owner"));
+                };
+                if self.cursors.insert(id, 0).is_some() {
+                    return Err(failure(span, "duplicate cursor"));
+                }
+                V::Owner(id)
+            }
+            Builtin::CursorNext => {
+                let at = self.follow(arg(0), span)?;
+                let index = *self
+                    .cursors
+                    .get(&at.root)
+                    .ok_or_else(|| failure(span, "expected vector cursor"))?;
+                let item = self.read(&at.clone().field(index), out, span)?;
+                self.cursors.insert(at.root, index + 1);
+                item
             }
             Builtin::Remove(_) | Builtin::Pop => {
                 let at = self.follow(arg(0), span)?;

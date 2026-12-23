@@ -1,0 +1,78 @@
+## POSIX path spelling. Lexical operations preserve dot and parent components.
+pub struct PathBuf:
+    text: String
+
+impl PathBuf:
+    pub fn from(text: &str) -> PathBuf:
+        return PathBuf(text=String.from(text))
+
+    pub fn as_str(&self) -> &str:
+        return self.text.as_str()
+
+    pub fn is_absolute(&self) -> bool:
+        return self.text.starts_with("/")
+
+    pub fn is_relative(&self) -> bool:
+        return not self.is_absolute()
+
+    pub fn join(&self, child: &str) -> PathBuf:
+        if child.starts_with("/") or self.text.is_empty():
+            return PathBuf.from(child)
+        var result = String.from(&self.text)
+        if not result.ends_with("/") and not child.is_empty():
+            result.push('/')
+        result.push_str(child)
+        return PathBuf(text=result)
+
+    fn trimmed(&self) -> &str:
+        var end = self.text.len()
+        let bytes = self.text.bytes()
+        while end > 1 and bytes[end - 1] == 47:
+            end -= 1
+        return self.text.get_range(0..end).expect("separator boundary")
+
+    pub fn parent(&self) -> Option[&str]:
+        let name = self.trimmed()
+        if name == "/" or name.is_empty():
+            return None
+        var end = name.rfind("/").unwrap_or(0)
+        if end == 0 and self.is_absolute():
+            end = 1
+        while end > 1 and name.bytes()[end - 1] == 47:
+            end -= 1
+        return name.get_range(0..end)
+
+    pub fn file_name(&self) -> Option[&str]:
+        let name = self.trimmed()
+        if name == "/" or name.is_empty():
+            return None
+        match name.rfind("/"):
+            case Some(i):
+                return name.get_range(i + 1..name.len())
+            case None:
+                return Some(name)
+
+    pub fn extension(&self) -> Option[&str]:
+        let name = self.file_name()?
+        let dot = name.rfind(".")?
+        if dot == 0 or name == "..":
+            return None
+        return name.get_range(dot + 1..name.len())
+
+    pub fn file_stem(&self) -> Option[&str]:
+        let name = self.file_name()?
+        match self.extension():
+            case Some(ext):
+                return name.get_range(0..name.len() - ext.len() - 1)
+            case None:
+                return Some(name)
+
+    pub fn components(&self) -> Vec[&str]:
+        var parts: Vec[&str] = []
+        for part in self.text.split("/"):
+            if not part.is_empty():
+                parts.push(part)
+        return parts
+
+    pub fn canonicalize(&self) -> Result[PathBuf, IoError]:
+        return Ok(PathBuf(text=host.canonicalize(&self.text)?))

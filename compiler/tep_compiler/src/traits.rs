@@ -96,8 +96,14 @@ impl World {
                 "parameterized trait implementations",
             ));
         }
-        let Ty::Adt(owner, _) = ty else {
-            unreachable!()
+        let scalar;
+        let owner = match ty {
+            Ty::Adt(owner, _) => owner,
+            Ty::Int(_) => {
+                scalar = ty.to_string();
+                &scalar
+            }
+            _ => unreachable!(),
         };
         let requirements = self.requirements(&name, interface.span)?;
         let key = (name.clone(), owner.clone());
@@ -247,14 +253,17 @@ impl World {
                         let name = self.canonical(&dotted(&path), bound.span);
                         let id = format!("{key}::{}", param.name.kind);
                         if matches!(name.as_str(), "Fn" | "FnMut" | "FnOnce") {
-                            let [input, output] = args.as_slice() else {
+                            let Some((output, inputs)) = args.split_last() else {
                                 return Err(Diagnostic::new(
                                     "E0501",
                                     bound.span,
-                                    "callable bounds require one input and one result type",
+                                    "callable bounds require a result type",
                                 ));
                             };
-                            let input = self.value_with(input, &params)?;
+                            let inputs = inputs
+                                .iter()
+                                .map(|t| self.value_with(t, &params))
+                                .collect::<DResult<Vec<_>>>()?;
                             let output = self.value_with(output, &params)?;
                             if self.has_ref(&output) {
                                 return Err(Diagnostic::unsupported(
@@ -265,7 +274,7 @@ impl World {
                             if self
                                 .traits
                                 .callables
-                                .insert(id, (name, Ty::Fn(vec![input], Box::new(output))))
+                                .insert(id, (name, Ty::Fn(inputs, Box::new(output))))
                                 .is_some()
                             {
                                 return Err(Diagnostic::new(
@@ -404,16 +413,36 @@ impl World {
             }
             return t.displayable();
         }
+        if matches!(t, Ty::Int(_)) {
+            return self
+                .traits
+                .implementations
+                .contains_key(&(name.into(), t.to_string()));
+        }
         if let Ty::Adt(n, args) = t
             && let Some(params) = self.traits.requirements.get(&(name.into(), n.clone()))
         {
+            let substitutions: Substitution = params
+                .iter()
+                .zip(args)
+                .map(|(g, t)| (g.name.kind.clone(), t.clone()))
+                .collect();
             return params.iter().zip(args).all(|(g, t)| {
                 g.bounds.iter().all(|bound| {
                     let TypeKind::Path(path, bindings) = &bound.kind else {
                         return false;
                     };
                     let trait_name = self.canonical(&dotted(path), bound.span);
-                    bindings.is_empty() && self.satisfies(t, &trait_name)
+                    self.satisfies(t, &trait_name)
+                        && bindings.iter().all(|binding| {
+                            let TypeKind::Binding(field, required) = &binding.kind else {
+                                return false;
+                            };
+                            let Ok(expected) = self.value_with(required, &substitutions) else {
+                                return false;
+                            };
+                            self.projection(t, &trait_name, &field.kind).as_ref() == Some(&expected)
+                        })
                 })
             });
         }

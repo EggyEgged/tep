@@ -1,0 +1,39 @@
+import alloc.collections.HashMap
+import alloc.collections.HashSet
+
+fn main():
+    var ages: HashMap[String, i32] = HashMap.new()
+    let _ = ages.insert(String.from("Ada"), 25)
+    let _ = ages.insert(String.from("Alex"), 30)
+    let key = String.from("Ada")
+    match ages.get(&key):
+        case Some(age):
+            print(*age)
+        case None:
+            panic("missing person")
+    var set: HashSet[i32] = HashSet.new()
+    for i in 0..50:
+        assert(set.insert(i * 8))
+    for j in 0..50:
+        let n = j * 8
+        assert(set.contains(&n))
+        assert(not set.insert(n))
+        assert(set.remove(&n))
+    print(set.len())
+    assert(ages.try_reserve(usize.MAX).is_err())
+    match ages.get_mut(&key):
+        case Some(n):
+            *n += 1
+        case None:
+            panic("missing age")
+    print(ages.insert(String.from("Ada"), 27).unwrap_or(0))
+    print(ages.keys().len())
+    print(ages.remove(&key).unwrap_or(0))
+    ages.clear()
+    assert(ages.is_empty())
+    var table: HashMap[i32, String] = HashMap.with_capacity(8)
+    for i in 0..40:
+        let _ = table.insert(i * 64, String.from("owned"))
+    let k = 64
+    print(table.get(&k).expect("rehash"))
+    print(table.into_entries().len())

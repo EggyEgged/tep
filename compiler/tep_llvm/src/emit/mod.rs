@@ -37,7 +37,23 @@ pub fn emit_entry(program: &Program, sources: &Sources, entry: Option<&str>) -> 
     emitter.bridges();
     if let Some(entry) = entry {
         emitter.line("define i32 @main(i32 %argc, ptr %argv) {");
-        if program.world.functions[entry].output == Ty::Unit {
+        if emitter.decls.contains("declare i32 @tep_rt_args(ptr)") {
+            emitter.declare("void @tep_rt_set_args(i32, ptr)");
+            emitter.line("  call void @tep_rt_set_args(i32 %argc, ptr %argv)");
+        }
+        let output = &program.world.functions[entry].output;
+        if output.is_adt("Result") {
+            let ty = emitter.ty(output);
+            emitter.declare("void @tep_rt_io_error(i32, i32)");
+            emitter.line(format!("  %result = call {ty} @tep.{entry}()"));
+            emitter.line(format!("  %tag = extractvalue {ty} %result, 0"));
+            emitter.line("  %ok = icmp eq i8 %tag, 0");
+            emitter.line("  br i1 %ok, label %success, label %failure");
+            emitter.line("success:\n  ret i32 0\nfailure:");
+            emitter.line(format!("  %err = extractvalue {ty} %result, 2, 0"));
+            emitter.line("  call void @tep_rt_io_error(i32 1, i32 %err)");
+            emitter.line("  ret i32 1");
+        } else if *output == Ty::Unit {
             emitter.line(format!("  call {{}} @tep.{entry}()"));
             emitter.line("  ret i32 0");
         } else {

@@ -226,6 +226,14 @@ fn failed_expect_reports_its_invariant() {
 fn next_milestone_differential() {
     for (src, want) in [
         (
+            include_str!("../../../examples/nested_regions.tep"),
+            "20\n10\n10\n22\n",
+        ),
+        (
+            include_str!("../../../examples/cursor.tep"),
+            "1\n2\n3\n4\none\n5\n6\n7\n1\nlast\n",
+        ),
+        (
             include_str!("../../../examples/borrowed_generics.tep"),
             "34\n13\n",
         ),

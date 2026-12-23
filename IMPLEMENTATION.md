@@ -216,3 +216,58 @@ Immediate adapter chains use per-stage locals and a single loop with cleanup
 edges on skips, short circuit and exhaustion. Only collect allocates an output
 vector. The core library now includes `outcomes.tep` and, when allocation is
 enabled, `strings.tep`. Unused internal helper bodies are pruned after checking.
+
+## 0.3.0-dev.1 development changes
+
+### Borrowing and owned traversal
+
+`borrowck/live.rs` retains direct field and variant prefixes with a witness
+span for each live path. The fixed point uses may-liveness at joins. Index,
+dereference and destructor boundaries stay conservative. `resolve/regions.rs`
+recurses through supported aggregates and substitutes names at each level.
+The interpreter walks active permissions through reference targets with
+cycle detection. Projected move generations can invalidate an enclosing view
+while preserving unrelated siblings. The checker and interpreter still share
+MIR and liveness. Neither provides an independent soundness proof.
+
+`IntoCursor` transfers the original vector allocation to a private local
+marked as a cursor. Only the backend uses its former capacity word as a
+consumed count. The allocation base and original length remain unchanged.
+`CursorNext` loads one item and advances the cursor before user code runs.
+The cursor never escapes into a general Vec operation. Cleanup walks the
+remaining suffix and frees the original base. The interpreter represents
+consumption with empty slots and a separate cursor map. See
+`check/iterate.rs`, `check/flow.rs`, `interpreter/memory.rs` and
+`tep_llvm/src/emit/{alloc,cleanup}.rs`. Stored chains lower to an inferred
+private aggregate of the source and evaluated stage arguments. The terminal
+moves those fields back into fused lowering.
+
+### Library and host boundary
+
+The driver in `tools/tep/src/modules.rs` resolves module imports into source
+snapshots with distinct IDs. Only bundled files receive privileged receiver
+implementations and internal host aliases. Resolution keeps generic parameters
+lexically scoped and records package identities for implementation ownership.
+Collections use ordinary checked tep. Their allocation strategy and invariants
+are in [collections](docs/systems/collections.md).
+
+`check/host.rs` selects fixed signatures for hosted operations.
+`tep_llvm/src/emit/runtime.rs` lowers slices as a pointer and count.
+A C function borrows these spans for one call. It returns an errno and writes
+an owned success value through a zero-initialized output slot. Partial results
+are released in C before returning an error. Process capture uses a private
+tuple of u64 and two TepBuffers, tied to the current x86-64 layout.
+`runtime/io.inc`, `process.inc` and `net.inc` contain OS-specific code.
+The generated main registers argv for the lifetime of a hosted executable
+when needed. It maps a failed Result entry to stderr and status 1.
+File and socket descriptors are private fields of noncopyable tep owners
+with Drop. A writer must explicitly flush to observe a pending error.
+These are private runtime contracts and can change.
+
+### Packages and validation
+
+A virtual workspace fans commands out to sorted members. Each has its own
+graph and lock. A shared build directory separates outputs by member name.
+Artifact keys include graph metadata. The LSP uses a read-only graph traversal
+and overlays open source snapshots by canonical path. It never calls native
+builds or updates dependency locks. See [validation](docs/project/validation.md).

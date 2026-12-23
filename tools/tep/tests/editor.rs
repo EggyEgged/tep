@@ -112,3 +112,65 @@ fn open_edit_navigate_rename_and_close() {
     assert_eq!(output[12]["error"]["code"], -32601);
     assert_eq!(output[13]["result"], Value::Null);
 }
+
+#[test]
+fn unsaved_package_changes_recheck_open_importers_without_writing_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("test project");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("tep.toml"),
+        "[package]\nname='sample'\nversion='1.0.0'\nedition='1'\n",
+    )
+    .unwrap();
+    let file = |name: &str, text: &str| {
+        let path = root.join(format!("src/{name}.tep"));
+        std::fs::write(&path, text).unwrap();
+        let uri = format!("file://{}", path.display()).replace(' ', "%20");
+        json!({"uri":uri,"version":1,"text":text})
+    };
+    let main = file(
+        "main",
+        "import sample\nfn main() -> i32:\n    return sample.value()\n",
+    );
+    let lib = file("lib", "pub fn value() -> i32:\n    return 3\n");
+    let replies = rpc(&[
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":main}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":lib}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":lib["uri"],"version":2},"contentChanges":[{"text":"pub fn value() -> bool:\n    return true\n"}]}}),
+        json!({"method":"textDocument/didClose","params":{"textDocument":lib}}),
+        json!({"id":2,"method":"shutdown"}),
+        json!({"method":"exit"}),
+    ]);
+    let diagnostics: Vec<_> = replies
+        .iter()
+        .filter(|r| r["params"]["uri"] == main["uri"])
+        .map(|r| &r["params"]["diagnostics"])
+        .collect();
+    assert_eq!(diagnostics.len(), 4, "{replies:?}");
+    assert_eq!(diagnostics[0], &json!([]));
+    assert!(
+        diagnostics[2][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("bool")
+    );
+    assert_eq!(diagnostics[3], &json!([]));
+    assert!(!root.join("tep.lock").exists());
+}
+
+#[test]
+fn loose_buffer_uses_bundled_library_types() {
+    let uri = "untitled:reader";
+    let text = "import std.fs\nimport std.io\nfn main() -> Result[(), io.Error]:\n    let f = fs.open(\"notes\")?\n    var reader = io.BufReader.new(f)\n    let _ = reader.read_line()?\n    return Ok(())\n";
+    let replies = rpc(&[
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":text}}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":text.replace("read_line()", "read_line(3)")} ]}}),
+        json!({"id":2,"method":"shutdown"}),
+        json!({"method":"exit"}),
+    ]);
+    assert_eq!(replies[1]["params"]["diagnostics"], json!([]));
+    assert_eq!(replies[2]["params"]["diagnostics"][0]["code"], "E0301");
+}

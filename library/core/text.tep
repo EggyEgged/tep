@@ -41,3 +41,123 @@ fn contains(text: &str, needle: &str) -> bool:
             case None:
                 pass
     return false
+
+fn char_count(text: &str) -> usize:
+    var n: usize = 0
+    for scalar in text.chars():
+        n += 1
+    return n
+
+fn find(text: &str, needle: &str) -> Option[usize]:
+    if needle.len() > text.len():
+        return None
+    let end = text.len() - needle.len() + 1
+    for i in 0..end:
+        match text.get_range(i..i + needle.len()):
+            case Some(part):
+                if part == needle:
+                    return Some(i)
+            case None:
+                pass
+    return None
+
+fn rfind(text: &str, needle: &str) -> Option[usize]:
+    if needle.len() > text.len():
+        return None
+    var i = text.len() - needle.len() + 1
+    while i > 0:
+        i -= 1
+        match text.get_range(i..i + needle.len()):
+            case Some(part):
+                if part == needle:
+                    return Some(i)
+            case None:
+                pass
+    return None
+
+fn strip_prefix['a](text: &'a str, prefix: &str) -> Option[&'a str]:
+    if text.starts_with(prefix):
+        return text.get_range(prefix.len()..text.len())
+    return None
+
+fn strip_suffix['a](text: &'a str, suffix: &str) -> Option[&'a str]:
+    if text.ends_with(suffix):
+        return text.get_range(0..text.len() - suffix.len())
+    return None
+
+fn split_once['a](text: &'a str, delim: &str) -> Option[(&'a str, &'a str)]:
+    match text.find(delim):
+        case Some(i):
+            let left = text.get_range(0..i).expect("match start")
+            let right = text.get_range(i + delim.len()..text.len()).expect("match end")
+            return Some((left, right))
+        case None:
+            return None
+
+fn trim_start(text: &str) -> &str:
+    let bytes = text.bytes()
+    var i: usize = 0
+    while i < bytes.len() and (bytes[i] == 32 or (bytes[i] >= 9 and bytes[i] <= 13)):
+        i += 1
+    return text.get_range(i..text.len()).expect("ASCII boundary")
+
+fn trim_end(text: &str) -> &str:
+    let bytes = text.bytes()
+    var i = bytes.len()
+    while i > 0:
+        let b = bytes[i - 1]
+        if b != 32 and (b < 9 or b > 13):
+            break
+        i -= 1
+    return text.get_range(0..i).expect("ASCII boundary")
+
+fn parse_bool(text: &str) -> Option[bool]:
+    if text == "true":
+        return Some(true)
+    if text == "false":
+        return Some(false)
+    return None
+
+fn parse_radix(text: &str, base: u64) -> Result[u64, ParseIntError]:
+    if base < 2 or base > 36:
+        return Err(ParseIntError.InvalidDigit)
+    if text.is_empty():
+        return Err(ParseIntError.Empty)
+    var value: u64 = 0
+    for byte in text.bytes():
+        let c = u64.from(*byte)
+        var digit: u64 = 0
+        if c >= 48 and c <= 57:
+            digit = c - 48
+        elif c >= 65 and c <= 90:
+            digit = c - 55
+        elif c >= 97 and c <= 122:
+            digit = c - 87
+        else:
+            return Err(ParseIntError.InvalidDigit)
+        if digit >= base:
+            return Err(ParseIntError.InvalidDigit)
+        if value > (u64.MAX - digit) / base:
+            return Err(ParseIntError.Overflow)
+        value = value * base + digit
+    return Ok(value)
+
+fn parse_u64(text: &str) -> Result[u64, ParseIntError]:
+    return text.parse_radix(10)
+
+fn parse_i64(text: &str) -> Result[i64, ParseIntError]:
+    let negative = text.starts_with("-")
+    var start: usize = 0
+    if negative or text.starts_with("+"):
+        start = 1
+    let digits = text.get_range(start..text.len()).expect("ASCII sign")
+    let magnitude = digits.parse_u64()?
+    if negative and magnitude == 9223372036854775808:
+        return Ok(i64.MIN)
+    match i64.try_from(magnitude):
+        case Ok(n):
+            if negative:
+                return Ok(-n)
+            return Ok(n)
+        case Err(_):
+            return Err(ParseIntError.Overflow)

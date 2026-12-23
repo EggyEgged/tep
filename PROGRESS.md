@@ -1,142 +1,162 @@
 # tep implementation status
 
-**2026-12-23 UTC · Experimental 0.1.0-dev · x86-64 Linux**
+**2026-12-23 UTC · 0.3.0-dev.1 · edition 1 · x86-64 Linux**
 
-The experimental abstraction checkpoint advances M3 ownership and M4
-abstractions. Later developer and systems previews remain partial.
-No milestone beyond the scalar path has completed its full review. The language
-and private ABI may change. Read [IMPLEMENTATION.md](IMPLEMENTATION.md),
-[CHANGELOG.md](CHANGELOG.md), [the roadmap](docs/project/roadmap.md) and
-[validation](docs/project/validation.md) before continuing.
+This is a development checkpoint through milestone 0.3-G (application
+validation and measurements). Parts of A–F and the full release review
+remain open. The language, bundled interfaces and private ABI can change.
+There is no stable release or independent memory safety certification.
+
+Read [the implementation notes](IMPLEMENTATION.md), [the changelog](CHANGELOG.md)
+and [validation guide](docs/project/validation.md). The handbook also includes
+longer-term designs. Use the module guides below for the running subset.
+The previous checkpoint is commit 63ea455. Its conformance logs and historical
+measurements describe the earlier implementation.
 
 ## Last verified build
 
-Before changes the recorded baseline reproduced with 62 passing tests in
-each profile, 16 standalone examples and 19 sanitizer inputs. The new check
-results below apply to the expanded tree.
-
 Rust 1.100.1, Clang/LLVM 23.1.7, GCC 16.2.1 and GNU binutils 2.47 on x86-64
-Linux. Both `cargo build --locked` and `cargo build --release --locked` succeeded.
-The release CLI is `target/release/tep`. Commands to reproduce the checks are
-in [the build notes](IMPLEMENTATION.md#reproducing-this-checkpoint).
+Linux. Build with `cargo build --release --locked`. The resulting compiler
+is `target/release/tep`. The [build sequence](IMPLEMENTATION.md#reproducing-this-checkpoint)
+and [application guide](examples/apps/README.md) contain commands.
 
-- The debug and release workspace test runs each passed 80 tests with no failures.
-  Formatting and Clippy with warnings denied passed.
-- The three initial programs built native ELF executables. Launching them with
-  an empty environment produced `Hello, world!`, `42`, and the even numbers
-  0 through 8 on separate lines. The hosted programs require the system loader,
-  libc and libm. The compiler toolchain is unnecessary at run time.
-- The frontend suite parses and checks formatting idempotence on 69 handbook
-  fragments and exercises generated malformed source. The native tests run the
-  six complete first-program guide snippets and a growing fixture set in dev
-  and release. The original opening vector example prints 18. At the previous
-  checkpoint 480 edited programs returned only normal results or diagnostics.
-- All 31 standalone examples agree across the interpreter and both native
-  profiles. Additional fixtures check drop order, guards and failure paths.
-  The oracle tests inject missing and duplicated destruction, an uninitialized
-  read, an infinite loop, conflicting loans, a stale slice and an invalid
-  indirect signature. Rewritten writes conflict with live references inside
-  a box, a vector and a boxed vector. The interpreter also rejects projected
-  accesses and subslices outside a parent loan even when no sibling is live.
-- The [score package](examples/scores) passed all four tep tests in frozen mode.
-  Its report prints `2 of 3 passed`. The package suite also checks invalid data,
-  stale locks, path edits, failed transactions and generic body invalidation.
-- All 36 instrumentation checks passed. These cover the 31 examples, four
-  runtime fixtures and an additional forced realloc failure using the same
-  fallible-push fixture. LLVM verification, AddressSanitizer, leak detection
-  and UBSan on the C helpers ran. On failure the vector stayed empty and
-  the returned owner was destroyed exactly once. These checks
-  sample specific paths. A general soundness proof and independent audit remain open.
-- GCC called the generated static and shared byte-count libraries. Separate probes
-  verified tep calling C, native relinking, nested record layout and pointer writes.
-  A [core-only switch](examples/freestanding) linked without CRT, libc, unresolved
-  symbols or a dynamic loader and returned the expected trace in both profiles.
-- The [byte-count experiment](benchmarks/count/README.md) recorded 20 runs per
-  language and input size. Results include raw data, checks and limitations.
-- The [abstraction experiment](benchmarks/abstractions/README.md) recorded
-  20 samples per kernel. Direct, generic, noncapturing and capturing loops
-  had medians of 0.418, 0.443, 0.485 and 0.433 ns/item. A table-selected
-  callback took 3.142 ns/item and borrowed dynamic dispatch took 3.228.
-  The reserved handwritten loop and fused chain each made one allocator
-  call, including input construction. See the raw data for variance and
-  controls. These measurements are specific to this host and workload.
+| Check | 0.1.0-dev baseline | 0.3.0-dev.1 |
+| --- | ---: | ---: |
+| Cargo workspace tests, debug | 80 | 93 |
+| Cargo workspace tests, release | 80 | 93 |
+| Standalone examples agreeing in VM and both native profiles | 31 | 41 |
+| scripts/sanitize.sh checks | 36 | 52 |
+| Frozen scores package tests | 4 | 4 |
+| Freestanding dev and release | pass | pass |
+| C calls, static and shared linking | pass | pass |
+
+The baseline was rerun before changes. Formatting, locked Clippy with
+warnings denied, debug and release builds passed. The new application
+workspace has eight members and 11 inline tests. They build and test with
+frozen locks. The separate application script ran all eight in native release
+and as instrumented binaries. It checks CLI results, persistent files,
+malformed data, loopback HTTP routes and the terminal simulation.
+Package tests include TCP EOF and UDP loopback. The scores program still
+prints `2 of 3 passed`. Both freestanding traces passed without CRT, libc,
+unresolved symbols or a dynamic loader.
+
+The 52 sanitizer checks cover 41 examples, five regular runtime fixtures,
+one forced vector failure, four forced rehash failures and an isolated hosted
+fixture. The suite verifies IR, instruments native code with AddressSanitizer,
+enables leak checks and uses UBSan on C code. Application sanitizer runs
+are separate from that count. Passing these tests covers only executed paths.
 
 ## Scope by subsystem
 
-| Subsystem | Working now | Open work |
-| --- | --- | --- |
-| Frontend | Original UTF-8 spans, layout lexer, comments, AST, recovery, token and tree inspection, conservative formatting | Full recovery and formatter conformance, broader fuzzing and incremental syntax |
-| Semantics | Module imports and exports, signatures, local inference, checked integer operations through 128 bits, floats, characters, text, aliases, constants, tuples, arrays and slices | Richer constant evaluation and separate reusable HIR |
-| Control flow | Calls, loops, integer ranges, sequence iteration, nominal records, methods, enums, coverage witnesses, guards, destructuring, Option, Result, `?`, function pointers, lifted expression closures and custom iterator loops | First-class lazy adapter values, broader closure inference and all pattern forms |
-| Safety | Move paths, partial initialization, direct field separation, borrowed results, exclusive reborrows, backward loan liveness, user Drop, conditional cleanup, checked split halves, projected origins and dynamic interpreter permissions | Complete nested region analysis, independent alias validation and unsafe review |
-| Generics | Parameterized records and enums, checked function templates, uniform generic receiver impls, defaults, associated projections and equalities, callable bounds, monomorphization and borrowed dispatch | General impl matching, borrowed associated types, owned trait objects and full coherence |
-| Library | Core prelude and parse_u32 in tep, String, Vec, Box, UTF-8 views, range checks, fallible access and conversions, print, eprint and file reads, generic outcome methods, fallible vector growth, UTF-8 split and replacement | More fallible operations, maps, reference counting, process and thread APIs, networking and comprehensive I/O |
-| Native | Direct LLVM IR, objects, assembly, executables, static and shared libraries, C headers, raw pointer operations, named layout queries and C record pointers | By-value C records, debug metadata, link maps, portable target descriptions, cross compilation and supported embedded targets |
-| Tools | File and project modes, local semver paths, deterministic lockfiles, frozen builds, tests, lint, docs, guarded outputs, full-sync LSP and TextMate grammar | Workspaces, features, registry, fine-grained incremental queries, package-wide editor analysis and refactoring |
+| Milestone | Working implementation and entry points |
+| --- | --- |
+| A · Ownership | Field-prefix liveness, nested lifetime-only records and enum payloads, shared nested dereferences, interpreter permission traversal and move generations. See [ownership](docs/reference/ownership.md), compiler/tep_compiler/src/borrowck, resolve/regions.rs and interpreter/loans.rs |
+| B · Collections | HashMap and HashSet with chained buckets, AVL TreeMap and TreeSet with reusable slots, ring Deque, BinaryHeap and vector operations. See [collections](docs/systems/collections.md) and library/alloc |
+| B · Abstractions | Private owned vector cursor, stored local lazy chains, paired shared sources, additional reductions and callbacks, reordered uniform impl heads, bound checks, package ownership rules. See [flow](docs/reference/flow.md), [traits](docs/reference/traits.md), check/iterate.rs, traits.rs and resolve.rs |
+| C · Values | [UTF-8 views, ASCII transforms and parsing](docs/systems/text.md), [math, seeded SplitMix64, clocks and durations](docs/systems/numerics.md). See library/core, library/std and runtime/io.inc |
+| D · Hosted | [Files, directories, paths, buffered readers and writers, seek, stdin, stdout, arguments, environment and child commands](docs/systems/hosted.md). Result-returning main propagates IoError. See check/host.rs, tep_llvm/src/emit/runtime.rs and runtime/{io,process}.inc |
+| E · Data and networking | [Bounded JSON, construction and CSV](docs/systems/structured.md), [TCP, UDP and minimal HTTP](docs/systems/networking.md). See library/std/{json,csv,net,http}.tep and runtime/net.inc |
+| F · Tools | [Virtual workspaces](docs/tools/packages.md#workspaces), graph-sensitive native receipts, package checks on unsaved editor buffers, configurable formatting width, optional documentation lint and searchable HTML. See tools/tep/src/{main,modules,package,doc}.rs and lsp |
+| G · Programs | [calc, tasks, wordfreq, search, jsonfmt, csvstats, life and server](examples/apps/README.md). Reproduce with scripts/apps.py and scripts/differential.py |
+
+### Architecture and correctness
+
+The existing Rust frontend, typed MIR, checked interpreter and LLVM AOT path
+remain in place. A consuming cursor retains the allocation base and marks
+the next element consumed before the user's callback runs. Cleanup destroys
+only the remaining suffix. Stored chains own the evaluated source and
+callbacks in an inferred local aggregate. They reuse fused loop lowering.
+Library source modules are embedded by the driver and registered as separate
+diagnostic snapshots. The C host borrows spans and transfers owned output
+only on success. Native std calls return errno through explicit Result
+construction. A workspace has independent member locks and a shared output
+directory. The LSP checks open files as overlays without changing locks.
+
+Regression coverage includes intentionally damaged MIR, live sibling loans,
+incorrect generic bounds, a trait shadowing a type parameter, consumer
+early exit, failed rehash preflight, and 2,000 mixed operations checked against
+Rust collections. Driver and package checks are in tools/tep/tests. Native
+and ownership tests are in compiler/tep_llvm/tests and compiler/tep_compiler/tests.
+
+## Measurements
+
+On this machine a full build, consume, sum and destroy of 32,768 noncopyable
+records measured **66.714 ms before and 0.346 ms after** the cursor change.
+The median for stopping after the first item was 0.358 and 0.323 ms
+respectively, including construction. Both paths made one wrapped allocator
+call. See the [20-sample traversal experiment](benchmarks/owned/README.md)
+for smaller sizes, MAD, assembly observations and measurement limitations.
+
+The [library experiment](benchmarks/library/README.md) records ten workloads
+and three CLI timings. Median insert-plus-lookup for 4,096 hash map entries
+was 0.526 ms with 8,213 allocator calls. Reusing a reader buffer reduced
+8,192-line allocation calls from 49,173 to 8,218 and median elapsed time
+from 5.200 to 2.705 ms across separate runs. A new release object took
+379.2 ms and a repeated artifact build took 72.3 ms. These are local
+measurements. There is substantial timing dispersion and no parity claim.
+Keep the earlier [count](benchmarks/count/README.md) and
+[abstraction](benchmarks/abstractions/README.md) measurements intact.
 
 ## Known limitations and blockers
 
-- The interpreter uses dynamic permissions and generations over the same
-  typed graph and backward liveness as the static checker. It materializes
-  some text views. It cannot certify aliases hidden behind arbitrary heap
-  graphs, model host allocator behavior, validate every malformed instruction,
-  or execute raw pointers, foreign calls and filesystem I/O.
-- Loan origins are projected, but liveness still uses whole locals and unions
-  at joins. Indices overlap. Mixed named regions work on direct reference
-  fields. Nested regions, repeated indirections, exclusive generic arguments,
-  storing references through foreign owners and recursive owners remain
-  restricted. No independent soundness review has been completed.
-- Uniform impl heads cover their entire nominal type. Reordered or specialized
-  heads, generic Drop and Copy, parameterized traits, method-level generics
-  in traits and full package coherence are unsupported. Dispatch requires a
-  non-generic concrete owner and a borrowed object-compatible interface.
-- Closure results with borrows, generic function items as pointers, and
-  function pointers with borrowed results are rejected. Captures use whole
-  bindings. Some nested closures and operations on initially unknown receiver
-  types require more context than current inference supplies.
-- Pipeline fusion requires an immediate consumer. Zip and chain currently
-  start with two owned sequences of copyable items. Noncopyable vector
-  traversal shifts the remaining elements and can be quadratic. Eager split
-  and replace can allocate temporary storage. Option.unwrap_or_else takes a
-  noncapturing fallback. There is no general Default-based take.
-- The target layout, some intrinsics, host entry and C ABI have 64-bit Linux
-  assumptions. Core archives may require a platform panic handler. The example
-  supplies one. There is no tested second ABI or portable freestanding runtime.
-- The package graph is local. All frontend checks repeat. The artifact cache
-  recognizes unchanged outputs. Native library links are rebuilt conservatively.
-  A crash between manifest and lockfile replacement can require `tep update`.
-- Editor analysis is single-file. Imported package files receive syntax diagnostics
-  only. Hover and navigation cover top-level declarations. Rename has a narrow
-  checked private-function scope. Generated API pages cover one module root.
-- Release blockers include safety review, completeness of the generic and
-  concurrency models, target validation, diagnostics and performance evidence.
-  No toolchain installation or access issue currently blocks local work.
+- The interpreter shares MIR and backward liveness with the checker. It
+  materializes some views and cannot execute OS calls, foreign calls or raw
+  pointers. It does not validate every malformed graph. Indexed projections,
+  destructors and indirect access can extend loans conservatively. Nested
+  exclusive loans, reference-bearing writes through indirection and recursive
+  owners remain restricted. Panic aborts without unwinding.
+- General specialization, arbitrary overlap proofs, generic trait declarations,
+  owned trait objects, generic Drop, borrowed closure results and escaping
+  adapter types are pending. Stored chains currently need inferred immutable
+  locals and owned sources. Paired sequences have restricted element modes.
+  Several requested lazy adapters and general borrowed iterator storage remain open.
+- Collection iteration often allocates a vector of references. HashMap lacks
+  entry and mutable iteration. Per-bucket allocations are expensive. Vec
+  sorting is quadratic on reverse input. Some internal identifiers still
+  appear in trait errors. Text case conversion and whitespace use ASCII rules.
+- The host ABI targets Linux/glibc. Dates and time zones, OS randomness,
+  general stream traits, recursive filesystem operations, child environment
+  overrides and asynchronous process handles remain open. Whole-file reads
+  and command captures can exhaust memory or disk. SIGPIPE behavior is
+  inherited. Atomic task replacement has no locking or durability guarantee.
+- JSON construction reparses encoded text. CSV is whole-table. HTTP only
+  handles a minimal request line and fixed responses. There is no general
+  body parser, HTTP client, TLS or UDP source address result. Keep the demo
+  server on loopback. Some CLI usage errors still return success.
+- Workspace locks are per member. Native caching still repeats the frontend.
+  No package registry or feature resolver exists. Editor diagnostics cover
+  open reachable files, with limited cross-file labels and navigation.
+  Formatting width is a preference. The documentation generator lacks
+  source links, cross-package references and marked example execution.
 
 ## Next implementation tasks
 
-1. In `borrowck/live.rs` add projected last uses and provenance through
-   multiple dereferences. In `interpreter/loans.rs` follow permissions behind
-   nested borrowed indirections and test stale views after partial
-   reinitialization and repeated loop iterations.
-2. In `resolve/regions.rs` generalize region substitution to nested records,
-   enums and exclusive arguments. Validate invariance and destructor uses
-   before allowing new stores through references.
-3. In `traits.rs` add structural head unification, package ownership checks
-   and associated equalities on generic impl requirements. Preserve selected
-   trait identities during concrete rechecking. Design owned object drop glue
-   and test mixed concrete owners before accepting Box of dyn.
-4. In `check/iterate.rs` replace front removal with a cursor and an initialized
-   suffix drop plan. Model stored adapters, multi-source borrowed chains and
-   captured zero-argument fallbacks. Benchmark noncopyable early termination.
-5. Expand the diagnostic corpus, compare reduction loops with C and Rust,
-   and repeat the allocator experiment on controlled hardware. A second ABI
-   and an independent safety audit are still required before stabilization.
+1. Extend compiler/tep_compiler/tests/oracle.rs with independent corrupted
+   MIR fixtures for overlapping ancestor loans, partial initialization and
+   repeated cursor steps. Separate dynamic permission expiry from the shared
+   liveness pass before relaxing any exclusive reborrow rules.
+2. In check/iterate.rs separate adapter identity from tuple representation,
+   track borrowed source regions across stored stages and test skip_while,
+   reverse and nested flattening with early drops. Establish object layout
+   and destruction rules before adding Box[dyn Trait].
+3. In library/alloc/collections.tep compare an arena or inline first bucket
+   against the measured allocator counts. Add entry and lending iteration
+   only with explicit invalidation tests. Add scalable comparison sorting,
+   binary search, deduplication and draining to library/alloc/vec.tep.
+4. Add bounded input and process capture, explicit close/flush error tests
+   and stream traits in library/std and runtime. Improve CLI error statuses.
+   Extend HTTP parsing with strict framing and limits before adding a client.
+5. Extend the read-only graph in tools/tep/src/lsp to retain cross-file
+   source locations and resolve references. Add workspace-wide formatting
+   and marked documentation tests. Preserve the CLI lock and receipt tests.
+6. Repeat both validation sequences on another host, add equivalent C and
+   Rust controls for the new benchmarks and undertake a separate safety
+   review before considering a stable release.
 
 ## Session history
 
-The original tree contained the README and design handbook. They were read
-before implementation. Development progressed through source handling, parsing,
-native scalar execution, aggregates and cleanup, allocation and hosted I/O,
-packages, interop, generic specialization, checked operations, tools and validation.
-The [changelog](CHANGELOG.md) records the changes. Retain the design documents
-as the target specification when resolving remaining gaps.
+The language started from a design handbook. The previous compiler milestone
+implemented the scalar path, ownership, allocation, generic specialization,
+borrowed dispatch, local packages, C interoperability and freestanding links.
+See [CHANGELOG.md](CHANGELOG.md) for that history. This checkpoint builds
+on those components and retains the earlier suites.

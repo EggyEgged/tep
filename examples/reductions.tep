@@ -1,0 +1,17 @@
+fn even(x: i32) -> Option[i32]:
+    if x % 2 == 0:
+        return Some(x)
+    return None
+
+fn main():
+    let v = [1, 2, 3, 4]
+    let w = [8, 9]
+    for (a, b) in v.iter().zip(w.iter()):
+        print(*a + *b)
+    print(v.iter().chain(w.iter()).map(|n| *n).max().unwrap_or(0))
+    print(w.into_iter().reduce(|a, b| a + b).unwrap_or(0))
+    let evens = v.into_iter().filter_map(even)
+    print(evens.product())
+    print([7, 4, 2].into_iter().min().unwrap_or(0))
+    print([5, 6, 7].into_iter().skip(1).position(|x| x == 7).unwrap_or(99))
+    [1, 2, 3].into_iter().take_while(|x| *x < 2).inspect(|x| print(*x)).for_each(|x| print(x + 1))

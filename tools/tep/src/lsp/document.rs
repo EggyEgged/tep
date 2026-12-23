@@ -9,7 +9,7 @@ use tep_frontend::{
 
 pub(super) struct Document {
     pub version: i64,
-    src: Source,
+    pub(super) src: Source,
     tokens: Vec<Token>,
     module: Module,
     problems: Vec<Diagnostic>,
@@ -21,27 +21,30 @@ impl Document {
         let (tokens, mut problems) = lex(&src);
         let (module, errors) = parse(&src, &tokens);
         problems.extend(errors);
-        // Until package overlays are available, syntax-only diagnostics avoid
-        // misreporting names from other open files as unresolved.
+        // Standalone buffers can use the same bundled modules as the CLI.
+        // Leave package names to the overlay pass, which has a path graph.
         let local = module.items.iter().all(|i| match &i.kind {
-            ItemKind::Import(path) => matches!(
-                tep_frontend::ast::dotted(path).as_str(),
-                "std.fs" | "core.ptr" | "core.slice"
-            ),
+            ItemKind::Import(path) => matches!(path[0].kind.as_str(), "std" | "alloc" | "core"),
             _ => true,
         });
         if problems.is_empty() && local {
-            let config = Config {
-                executable: module
-                    .items
-                    .iter()
-                    .any(|i| i.name.kind == "main" && matches!(i.kind, ItemKind::Function(_))),
-                ..Config::default()
-            };
-            problems = match check(module.clone(), config) {
-                Ok(p) => p.warnings,
-                Err(errors) => errors,
-            };
+            let executable = module
+                .items
+                .iter()
+                .any(|i| i.name.kind == "main" && matches!(i.kind, ItemKind::Function(_)));
+            let overlays = BTreeMap::from([(src.path.clone(), src.text.clone())]);
+            if let Ok((mut unit, errors)) = modules::snapshot(&src.path, None, false, &overlays) {
+                unit.config.executable = executable;
+                problems = if errors.is_empty() {
+                    match check(unit.module, unit.config) {
+                        Ok(p) => p.warnings,
+                        Err(errors) => errors,
+                    }
+                } else {
+                    errors
+                };
+                problems.retain(|d| d.span.file == 0);
+            }
         }
         Self {
             src,
@@ -59,10 +62,13 @@ impl Document {
         json!({"start":pos(s.start),"end":pos(s.end)})
     }
     pub fn diagnostics(&self) -> Value {
-        Value::Array(self.problems.iter().map(|d|{
+        self.render(&self.problems)
+    }
+    pub fn render(&self, problems: &[Diagnostic]) -> Value {
+        Value::Array(problems.iter().map(|d|{
             let mut text=d.message.clone();
             if let Some(hint)=&d.help {text.push('\n');text.push_str(hint)}
-            let related:Vec<_>=d.labels.iter().map(|(s,label)|json!({"location":{"uri":self.src.path,"range":self.range(*s)},"message":label})).collect();
+            let related:Vec<_>=d.labels.iter().filter(|(s,_)| s.file == d.span.file).map(|(s,label)|json!({"location":{"uri":self.src.path,"range":self.range(*s)},"message":label})).collect();
             json!({"range":self.range(d.span),"code":d.code,"source":"tep","severity":if d.warning(){2}else{1},"message":text,"relatedInformation":related})
         }).collect())
     }

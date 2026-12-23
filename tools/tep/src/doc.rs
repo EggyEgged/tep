@@ -136,7 +136,13 @@ pub fn generate(opts: &Common, dir: Option<PathBuf>) -> Result<i32> {
     let html = render(&unit.db[0], &title)?;
     let key = blake3::hash(html.as_bytes()).to_hex();
     let path = dir
-        .unwrap_or_else(|| root.join("build/doc"))
+        .unwrap_or_else(|| {
+            opts.project
+                .workspace_output
+                .as_ref()
+                .map(|p| p.join("doc"))
+                .unwrap_or_else(|| root.join("build/doc"))
+        })
         .join("index.html");
     artifact::build(&path, &key, |file| Ok(fs::write(file, html)?))?;
     if opts.message_format == "json" {
@@ -145,4 +151,35 @@ pub fn generate(opts: &Common, dir: Option<PathBuf>) -> Result<i32> {
         println!("{}", path.display());
     }
     Ok(0)
+}
+
+pub fn missing(src: &Source) -> Vec<Diagnostic> {
+    let (tokens, _) = lex(src);
+    let (module, _) = parse(src, &tokens);
+    let mut warnings = vec![];
+    let mut inspect = |item: &Item| {
+        if item.public && item.doc.trim().is_empty() && !matches!(item.kind, ItemKind::Import(_)) {
+            warnings.push(
+                Diagnostic::new(
+                    "W0902",
+                    item.name.span,
+                    format!(
+                        "missing documentation for public declaration '{}'",
+                        item.name.kind
+                    ),
+                )
+                .help("add a ## comment above the declaration"),
+            );
+        }
+    };
+    for item in &module.items {
+        if let ItemKind::Impl { members, .. } = &item.kind {
+            for member in members {
+                inspect(member);
+            }
+        } else {
+            inspect(item);
+        }
+    }
+    warnings
 }

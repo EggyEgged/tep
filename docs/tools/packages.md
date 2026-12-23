@@ -2,7 +2,7 @@
 
 [Handbook](../../README.md) · [Modules](../reference/modules.md) · [Command line](cli.md)
 
-A package has one `tep.toml` manifest, an optional library and zero or more executables and tests. A workspace has a shared resolution and build directory. The proposed design begins with local packages. Registry examples describe future behavior and use illustrative names.
+A package has one `tep.toml` manifest, an optional library and zero or more executables and tests. Virtual workspaces share a build directory and keep one lockfile per member. The proposed design begins with local packages. Registry examples describe future behavior and use illustrative names.
 
 ## Manifest
 
@@ -98,10 +98,27 @@ This separate local-only example shows canonical identities. Registry entries ad
 ```toml
 [workspace]
 members = ["app", "records", "fixtures"]
-default-members = ["app"]
 ```
 
-Member paths are relative to the workspace root. A package belongs to at most one workspace. The workspace root may be virtual, containing no package. Root profile choices determine a coordinated build. A member command selects that member by default. An invocation at a virtual root selects default members or all members if omitted.
+The experimental virtual root contains only a workspace table with explicit
+relative paths to member directories. Canonical paths must stay under the root.
+Each member has a unique package name, its own path dependency graph and its
+own tep.lock. Run these commands from [examples/apps](../../examples/apps).
+
+```sh
+tep check --frozen
+tep test --frozen
+tep build --release --frozen
+tep tree --package calc
+tep run -p calc --frozen
+```
+
+Commands at a virtual root visit members in package-name order. Run and
+interpret need a single selection. Output paths are under build/NAME at
+the workspace root. Inside a member, normal standalone package rules apply.
+A top-level build still checks the sources. Native reuse requires a matching
+artifact receipt including graph identity, IR, profile and toolchain.
+There is no unified workspace lock, feature resolution or default-member list.
 
 Features can add API and dependencies. They must not remove existing API, change the representation of a shared type or silently choose incompatible C libraries. Separate mutually exclusive platform backends into distinct packages or target configurations. The first design has no package-supplied prebuild scripts.
 

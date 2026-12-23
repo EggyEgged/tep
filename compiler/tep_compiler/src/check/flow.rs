@@ -75,6 +75,15 @@ impl Checker<'_> {
                 ty,
                 value,
             } => {
+                if !mutable
+                    && ty.is_none()
+                    && let PatKind::Bind(name) = &pat.kind
+                    && let Some(chain) = self.chain(value)
+                    && chain.lazy()
+                {
+                    self.pipeline(chain, Some(&Name::new(name.clone(), pat.span)), None, span)?;
+                    return Ok(());
+                }
                 let ty = ty
                     .as_ref()
                     .map(|t| self.world.value_with(t, &self.sig.params))
@@ -237,8 +246,8 @@ impl Checker<'_> {
         body: &ast::Block,
         span: Span,
     ) -> DResult<()> {
-        if let Some(chain) = super::iterate::chain(source) {
-            self.pipeline(chain, Some((pat, body)), span)?;
+        if let Some(chain) = self.chain(source) {
+            self.pipeline(chain, None, Some((pat, body)), span)?;
             return Ok(());
         }
         let mut text_iter = None;
@@ -272,7 +281,8 @@ impl Checker<'_> {
             let limit = self.expr(b, Some(&numeric))?;
             (index, limit, None)
         } else {
-            let id = self.expr(source, None)?;
+            let source_id = self.expr(source, None)?;
+            let id = self.sequence_owner(source_id, source.span);
             let it = self.ty(id);
             if self.world.satisfies(&it, "Iterator") || self.world.satisfies(&it, "IntoIterator") {
                 return self.custom_loop(id, pat, body, span);
@@ -338,7 +348,7 @@ impl Checker<'_> {
             if let Some(m) = mode {
                 self.value(t.reference(m), Rvalue::Borrow(m, p), pat.span)
             } else if !self.world.copy(&t) {
-                self.remove_first(seq.base, t, pat.span)?
+                self.cursor_next(seq.base, t, pat.span)?
             } else {
                 self.value(t, Rvalue::Read(p), pat.span)
             }

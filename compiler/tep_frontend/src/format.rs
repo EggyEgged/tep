@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
 pub fn format_source(src: &Source) -> Result<String, Vec<Diagnostic>> {
+    format_with_width(src, 96)
+}
+
+pub fn format_with_width(src: &Source, width: usize) -> Result<String, Vec<Diagnostic>> {
     let (tokens, errors) = lex(src);
     if !errors.is_empty() {
         return Err(errors);
@@ -137,7 +141,7 @@ pub fn format_source(src: &Source) -> Result<String, Vec<Diagnostic>> {
             }
             prefix = unary || start_bar;
         }
-        if result.width() > 96
+        if result.width() > width
             && depth == 0
             && breaks.len() > 2
             && ts

@@ -198,3 +198,33 @@ fn rewritten_write_conflicts_with_a_loan_in_owned_heap_storage() {
         assert!(error.message.contains("active loan"), "{src}: {error:?}");
     }
 }
+
+#[test]
+fn live_nested_loan_blocks_rewritten_store() {
+    let mut p = compile(
+        "fn main():\n    var x=10\n    var y=20\n    let inner=&x\n    let outer=&inner\n    y=30\n    print(**outer)",
+    );
+    let body = p.functions.get_mut("main").unwrap();
+    let named = |name| {
+        body.locals
+            .iter()
+            .position(|l| l.name.as_deref() == Some(name))
+            .unwrap()
+    };
+    let (x, y) = (named("x"), named("y"));
+    let last = body.blocks[0]
+        .stmts
+        .iter_mut()
+        .rev()
+        .find(|s| matches!(&s.kind,Op::Set(p,_) if p.base==y))
+        .unwrap();
+    if let Op::Set(p, _) = &mut last.kind {
+        p.base = x;
+    }
+    assert!(
+        interpret(&p, 10000)
+            .unwrap_err()
+            .message
+            .contains("active loan")
+    );
+}

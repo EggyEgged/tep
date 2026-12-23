@@ -1,0 +1,12 @@
+fn main():
+    let numbers = [1, 2, 3, 4, 5, 6]
+    let factor = 2
+    let evens = numbers.into_iter().filter(|x| *x % 2 == 0)
+    let doubled = evens.map(|x| x * factor)
+    for value in doubled:
+        print(value)
+    let strings = [String.from("a"), String.from("b")].into_iter().skip(1)
+    for word in strings.take(1):
+        print(word)
+    let n: Option[i32] = None
+    print(n.unwrap_or_else(|| factor + 1))

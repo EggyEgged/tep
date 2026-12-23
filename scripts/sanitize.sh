@@ -5,25 +5,36 @@ cd "$(dirname "$0")/.."
 cargo build --locked -q
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-for src in examples/*.tep tests/runtime/{drop,guard,watch,failure}.tep; do
-    target/debug/tep build "$src" --emit ir > "$work/test.ll"
-    opt -passes=verify -disable-output "$work/test.ll"
-    clang -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+clang -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
         -Xclang -disable-O0-optnone -c runtime/host.c -o "$work/runtime.o"
+instrument() {
+    target/debug/tep build "$1" --emit ir > "$work/test.ll"
+    opt -passes=verify -disable-output "$work/test.ll"
     sed -E 's/^(define .*) \{$/\1 sanitize_address {/' "$work/test.ll" > "$work/instrumented.ll"
+    shift
     clang -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-        "$work/instrumented.ll" "$work/runtime.o" -o "$work/test"
-    ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 "$work/test" >/dev/null
+        "$work/instrumented.ll" "$work/runtime.o" "$@" -lm -o "$work/test"
+}
+export ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1
+for src in examples/*.tep tests/runtime/{drop,guard,watch,failure,process}.tep; do
+    instrument "$src"
+    "$work/test" >/dev/null
     echo "checked $src"
 done
 
 # Exercise ownership transfer on both paths of the same fallible allocation.
-target/debug/tep build tests/runtime/failure.tep --emit ir > "$work/failure.ll"
-opt -passes=verify -disable-output "$work/failure.ll"
-sed -E 's/^(define .*) \{$/\1 sanitize_address {/' "$work/failure.ll" > "$work/instrumented.ll"
-clang -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-    "$work/instrumented.ll" "$work/runtime.o" tests/runtime/fail_growth.c \
-    -Wl,--wrap=realloc -o "$work/fail"
-ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 "$work/fail" > "$work/output"
+instrument tests/runtime/failure.tep tests/runtime/fail_growth.c -Wl,--wrap=realloc
+"$work/test" > "$work/output"
 printf 'retained\n37\n' | diff -u - "$work/output"
 echo "checked forced allocation failure"
+
+instrument tests/runtime/rehash.tep tests/runtime/fail_rehash.c -Wl,--wrap=realloc
+for n in 4 5 6 7; do
+    FAIL_AT=$n "$work/test"
+    echo "checked rehash allocation failure $n"
+done
+
+instrument tests/runtime/host.tep
+(cd "$work" && printf 'λ\r\n' | TEP_FIXTURE=test ./test sample > output)
+printf 'sample\nname? λ!\n1\n' | diff -u - "$work/output"
+echo "checked hosted files, streams, paths, arguments and clocks"

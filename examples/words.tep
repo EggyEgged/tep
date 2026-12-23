@@ -1,0 +1,17 @@
+fn main():
+    let text = "  HÉllo, tep!  "
+    print(text.trim_start().trim_end().to_ascii_uppercase())
+    print("a🐍é".char_count())
+    print("éÉé".rfind("é").unwrap_or(99))
+    print("abab".replace_once("ab", "λ"))
+    for word in "  hi\t世界  ".split_whitespace():
+        print(word.repeat(2))
+    print("-9223372036854775808".parse_i64().expect("minimum"))
+    print("ff".parse_radix(16).expect("hex"))
+    assert("18446744073709551616".parse_u64().is_err())
+    assert("9223372036854775808".parse_i64().is_err())
+    assert("+".parse_i64().is_err())
+    assert("true".parse_bool().unwrap_or(false))
+    assert("-1.25e2".parse_f64().expect("decimal") == -125.0)
+    for bad in ["NaN", "inf", "1e999", "0xff", "1..0", "", " 2", "1e-"]:
+        assert(bad.parse_f64().is_none())

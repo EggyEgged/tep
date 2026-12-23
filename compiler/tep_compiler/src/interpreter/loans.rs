@@ -8,6 +8,7 @@ use std::{collections::BTreeSet, ops::Range};
 pub(super) struct Loan {
     at: Address,
     generation: usize,
+    field_generation: usize,
     exclusive: bool,
     range: Option<Range<usize>>,
     span: Span,
@@ -81,22 +82,48 @@ fn visit<'a>(
 }
 impl Machine<'_> {
     pub(super) fn collect_live(&mut self, frame: Frame<'_>, pc: usize, index: usize) {
-        let active = &mut self.active;
         let mut seen = BTreeSet::new();
-        for id in self.liveness[&frame.body.name][pc][index].keys() {
-            if let Some(v) = self.memory.get(&(frame.base + id)) {
-                if matches!(v, Value::Owner(_)) && !self.program.world.has_ref(frame.body.ty(*id)) {
-                    continue;
-                }
-                visit(v, &self.memory, &mut seen, &mut |addr| {
-                    if let Some(source) = self.snapshots.get(&addr.root)
-                        && let Some(p) = &source.permission
-                    {
-                        active.push(p.clone())
-                    }
-                    if let Some(p) = &addr.permission {
-                        active.push(p.clone())
-                    }
+        let mut visited = BTreeSet::new();
+        let mut pending = Vec::new();
+        for (id, path) in self.liveness[&frame.body.name][pc][index].keys() {
+            let Some(mut v) = self.memory.get(&(frame.base + id)) else {
+                continue;
+            };
+            let ty = frame.body.ty(*id);
+            if matches!(v, Value::Owner(_)) && !self.program.world.has_ref(ty) {
+                continue;
+            }
+            // Skip inactive variants and uninitialized siblings. If the
+            // representation is indirect, conservatively visit its owner.
+            for &i in path {
+                v = match v {
+                    Value::Fields(xs) if i < xs.len() => &xs[i],
+                    Value::Enum(tag, payload) if *tag == i => payload,
+                    _ => break,
+                };
+            }
+            let follow = !matches!(ty, Ty::Ref(_, inner) if !self.program.world.has_ref(inner));
+            visit(v, &self.memory, &mut seen, &mut |a| {
+                pending.push((a.clone(), follow))
+            });
+        }
+        // A live &&T keeps the inner permission alive even when its slot
+        // has no direct uses. Traverse addresses rather than static origins.
+        while let Some((addr, follow)) = pending.pop() {
+            if let Some(source) = self.snapshots.get(&addr.root)
+                && let Some(p) = &source.permission
+            {
+                self.active.push(p.clone())
+            }
+            if let Some(p) = &addr.permission {
+                self.active.push(p.clone())
+            }
+            if follow
+                && visited.insert((addr.root, addr.path.clone()))
+                && let Ok(v) = self.get(&addr, Span::default())
+            {
+                visit(v, &self.memory, &mut seen, &mut |a| {
+                    pending.push((a.clone(), true))
                 });
             }
         }
@@ -117,19 +144,46 @@ impl Machine<'_> {
         self.remember(id, source);
         Ok(Value::Ref(Address::new(id)))
     }
+    // A field move ends this storage incarnation even if exactly the
+    // same slot is reinitialized. A sibling's incarnation is independent.
+    pub(super) fn retire(&mut self, at: &Address) {
+        if at.path.is_empty() {
+            self.invalidate(at.root);
+        } else if !self.cursors.contains_key(&at.root) {
+            *self
+                .moved_fields
+                .entry(at.root)
+                .or_default()
+                .entry(at.path.clone())
+                .or_default() += 1;
+        }
+    }
+    fn field_generation(&self, at: &Address) -> usize {
+        let Some(fields) = self.moved_fields.get(&at.root) else {
+            return 0;
+        };
+        fields
+            .iter()
+            .filter(|(path, _)| path.starts_with(&at.path) || at.path.starts_with(path))
+            .map(|(_, n)| n)
+            .sum()
+    }
     pub(super) fn invalidate(&mut self, id: usize) {
+        self.moved_fields.remove(&id);
         *self.generations.entry(id).or_default() += 1;
     }
     pub(super) fn validate(&self, at: &Address, span: Span) -> DResult<()> {
         if let Some(source) = self.snapshots.get(&at.root)
             && let Some(p) = &source.permission
             && (!self.memory.contains_key(&source.root)
+                || p.field_generation != self.field_generation(&p.at)
                 || p.generation != *self.generations.get(&source.root).unwrap_or(&0))
         {
             return Err(failure(span, "stale text view").label(p.span, "borrowed here"));
         }
         if let Some(p) = &at.permission
             && (!self.memory.contains_key(&at.root)
+                || p.field_generation != self.field_generation(&p.at)
                 || p.generation != *self.generations.get(&at.root).unwrap_or(&0))
         {
             return Err(
@@ -194,6 +248,7 @@ impl Machine<'_> {
         }
         at.permission = Some(Rc::new(Loan {
             at: at.clone(),
+            field_generation: self.field_generation(&at),
             generation: *self.generations.get(&at.root).unwrap_or(&0),
             exclusive,
             range,
@@ -270,6 +325,28 @@ mod tests {
         assert!(vm.access(&forged, false, None, span).is_err());
         assert!(vm.access(&child, true, None, span).is_err());
     }
+    #[test]
+    fn moving_and_restoring_one_field_retires_only_overlapping_views() {
+        let program = test_program();
+        let mut vm = Machine::new(&program, 1000, usize::MAX);
+        let span = Span::default();
+        let a = vm.owned(Value::Scalar(Constant::Text("a".into())));
+        let b = vm.owned(Value::Scalar(Constant::Text("b".into())));
+        let root = Address::new(vm.allocate(Value::Fields(vec![a, b])));
+        let first = root.clone().field(0);
+        let view = vm.loan(first.clone(), false, None, span).unwrap();
+        let sibling = vm.loan(root.clone().field(1), false, None, span).unwrap();
+        let whole = vm.loan(root.clone(), false, None, span).unwrap();
+        let saved = vm.read(&first, &Ty::string(), span).unwrap();
+        *vm.slot(&first, span).unwrap() = saved;
+        assert!(vm.validate(&view, span).is_err());
+        assert!(vm.validate(&whole, span).is_err());
+        vm.validate(&sibling, span).unwrap();
+        let fresh = vm.loan(first, false, None, span).unwrap();
+        vm.invalidate(root.root);
+        assert!(vm.validate(&fresh, span).is_err());
+    }
+
     #[test]
     fn stale_permission_even_if_logical_address_is_reused() {
         let program = test_program();

@@ -361,3 +361,95 @@ fn growing_instantiation_reports_user_chain() {
     assert!(error.labels.iter().any(|(_, s)| s.contains("nest")));
     assert!(error.labels.iter().all(|(_, s)| !s.contains("__instance")));
 }
+
+#[test]
+fn nested_region_projection_and_rejection() {
+    let src = include_str!("../../../examples/nested_regions.tep");
+    checked(src).unwrap();
+    reject(
+        "E0411",
+        &src.replace("return o.pair.first", "return o.pair.second"),
+    );
+    reject(
+        "E0410",
+        &src.replace("y += 1\n    print(p.first)", "x += 1\n    print(p.first)"),
+    );
+    reject(
+        "E0410",
+        &src.replace("print(**outer)", "x += 1\n    print(**outer)"),
+    );
+    reject(
+        "E0410",
+        &function("var x=1\nlet inner=&x\nlet outer=&inner\nx=2\nprint(**outer)"),
+    );
+}
+
+#[test]
+fn stored_iterators_move_their_sources_and_captures() {
+    for src in [
+        "let xs=[1,2]\nlet e=xs.into_iter().take(1)\nprint(xs.len())",
+        "let e=[1,2].into_iter().skip(1)\nlet d=e.map(|x| x+1)\nprint(e.count())",
+        "let e=[1,2].into_iter().skip(1)\nprint(e.count())\nprint(e.count())",
+    ] {
+        reject("E0401", &function(src));
+    }
+    reject(
+        "E0410",
+        &function("var y=1\nlet e=[1].into_iter().map(|x| x+y)\ny=3\nprint(e.sum())"),
+    );
+    reject(
+        "E0410",
+        &function("var a=[1]\nvar b=[2]\nfor (x,y) in a.iter().zip(b.iter()):\n    b.push(3)"),
+    );
+    reject(
+        "E0410",
+        &function("var a=[1]\nlet r=&a[0]\na.reverse()\nprint(r)"),
+    );
+    reject(
+        "E0301",
+        &function("let e=[1].into_iter().filter_map(|x| x)"),
+    );
+}
+
+#[test]
+fn reordered_heads_preserve_associated_requirements() {
+    let src = r#"trait Source:
+    type Item
+    fn read(&self) -> Self.Item
+
+struct Byte:
+    n: u8
+
+impl Source for Byte:
+    type Item = u8
+    fn read(&self) -> u8:
+        return self.n
+
+struct Pair[A, B]:
+    a: A
+    b: B
+
+trait HasByte:
+    fn byte(&self) -> u8
+
+impl[T: Source[Item=u8], U] HasByte for Pair[U, T]:
+    fn byte(&self) -> u8:
+        return self.b.read()
+
+fn load[X: HasByte](x: X) -> u8:
+    return x.byte()
+
+fn run() -> u8:
+    return load(Pair(a=10, b=Byte(n=1)))"#;
+    checked(src).unwrap();
+    reject(
+        "E0501",
+        &src.replace("a=10, b=Byte(n=1)", "a=Byte(n=1), b=10"),
+    );
+    reject(
+        "E0501",
+        &src.replace("n: u8", "n: i32")
+            .replace("Item = u8", "Item = i32")
+            .replace("read(&self) -> u8", "read(&self) -> i32"),
+    );
+}

@@ -1,0 +1,667 @@
+pub trait Eq:
+    fn equals(&self, other: &Self) -> bool
+
+pub trait Hash:
+    fn hash(&self) -> usize
+
+impl Eq for String:
+    fn equals(&self, other: &String) -> bool:
+        return self.as_str() == other.as_str()
+
+impl Hash for String:
+    fn hash(&self) -> usize:
+        var h: usize = 14695981039346656037
+        for b in self.bytes():
+            h = (h ^ usize.from(*b)).wrapping_mul(1099511628211)
+        return h
+
+impl Eq for i32:
+    fn equals(&self, other: &i32) -> bool:
+        return *self == *other
+
+impl Hash for i32:
+    fn hash(&self) -> usize:
+        return usize.from((*self).truncate_u32())
+
+impl Eq for usize:
+    fn equals(&self, other: &usize) -> bool:
+        return *self == *other
+
+impl Hash for usize:
+    fn hash(&self) -> usize:
+        return *self
+
+struct Entry[K, V]:
+    key: K
+    value: V
+
+pub struct HashMap[K, V]:
+    buckets: Vec[Vec[Entry[K, V]]]
+    size: usize
+
+impl[K: Eq + Hash, V] HashMap[K, V]:
+    pub fn new() -> HashMap[K, V]:
+        return HashMap(buckets=[], size=0)
+
+    pub fn with_capacity(n: usize) -> HashMap[K, V]:
+        var map: HashMap[K, V] = HashMap.new()
+        map.reserve(n)
+        return map
+
+    pub fn capacity(&self) -> usize:
+        return self.buckets.len()
+
+    pub fn len(&self) -> usize:
+        return self.size
+
+    pub fn is_empty(&self) -> bool:
+        return self.size == 0
+
+    pub fn reserve(&mut self, extra: usize):
+        self.try_reserve(extra).expect("hash table allocation failed")
+
+    pub fn try_reserve(&mut self, extra: usize) -> Result[(), AllocError]:
+        if extra > usize.MAX - self.size:
+            return Err(AllocError.AllocationFailed)
+        let target = self.size + extra
+        var count = self.buckets.len()
+        if target <= count:
+            return Ok(())
+        if count == 0:
+            count = 8
+        while count < target:
+            if count > usize.MAX / 2:
+                return Err(AllocError.AllocationFailed)
+            count *= 2
+        # Prepare all fallible storage while the original table is intact.
+        var fresh: Vec[Vec[Entry[K, V]]] = []
+        fresh.try_reserve(count)?
+        var sizes: Vec[usize] = []
+        sizes.try_reserve(count)?
+        var destinations: Vec[usize] = []
+        destinations.try_reserve(self.size)?
+        for i in 0..count:
+            fresh.push([])
+            sizes.push(0)
+        for chain in &self.buckets:
+            for entry in chain:
+                let i = entry.key.hash() % count
+                destinations.push(i)
+                sizes[i] += 1
+        for i in 0..count:
+            fresh[i].try_reserve(sizes[i])?
+        let old = core.mem.replace(&mut self.buckets, fresh)
+        var cursor: usize = 0
+        for chain in old:
+            for entry in chain:
+                self.buckets[destinations[cursor]].push(entry)
+                cursor += 1
+        return Ok(())
+
+    pub fn keys(&self) -> Vec[&K]:
+        var out: Vec[&K] = Vec.with_capacity(self.size)
+        for i in 0..self.buckets.len():
+            for j in 0..self.buckets[i].len():
+                out.push(&self.buckets[i][j].key)
+        return out
+
+    pub fn values(&self) -> Vec[&V]:
+        var out: Vec[&V] = Vec.with_capacity(self.size)
+        for i in 0..self.buckets.len():
+            for j in 0..self.buckets[i].len():
+                out.push(&self.buckets[i][j].value)
+        return out
+
+    pub fn into_entries(self) -> Vec[(K, V)]:
+        var out: Vec[(K, V)] = Vec.with_capacity(self.size)
+        for chain in self.buckets:
+            for entry in chain:
+                out.push((entry.key, entry.value))
+        return out
+
+    fn locate(&self, key: &K) -> Option[usize]:
+        if self.size == 0:
+            return None
+        let i = key.hash() % self.buckets.len()
+        for j in 0..self.buckets[i].len():
+            if self.buckets[i][j].key.equals(key):
+                return Some(j)
+        return None
+
+    pub fn insert(&mut self, key: K, value: V) -> Option[V]:
+        match self.locate(&key):
+            case Some(j):
+                let i = key.hash() % self.buckets.len()
+                return Some(core.mem.replace(&mut self.buckets[i][j].value, value))
+            case None:
+                self.reserve(1)
+                let i = key.hash() % self.buckets.len()
+                self.buckets[i].push(Entry(key=key, value=value))
+                self.size += 1
+                return None
+
+    pub fn contains_key(&self, key: &K) -> bool:
+        return self.locate(key).is_some()
+
+    pub fn get(&self, key: &K) -> Option[&V]:
+        match self.locate(key):
+            case Some(j):
+                let i = key.hash() % self.buckets.len()
+                return Some(&self.buckets[i][j].value)
+            case None:
+                return None
+
+    pub fn get_mut(&mut self, key: &K) -> Option[&mut V]:
+        match self.locate(key):
+            case Some(j):
+                let i = key.hash() % self.buckets.len()
+                return Some(&mut self.buckets[i][j].value)
+            case None:
+                return None
+
+    pub fn remove(&mut self, key: &K) -> Option[V]:
+        match self.locate(key):
+            case Some(j):
+                let i = key.hash() % self.buckets.len()
+                self.size -= 1
+                let removed = self.buckets[i].swap_remove(j)
+                return Some(removed.value)
+            case None:
+                return None
+
+    pub fn clear(&mut self):
+        for i in 0..self.buckets.len():
+            self.buckets[i].clear()
+        self.size = 0
+
+pub struct HashSet[T]:
+    table: HashMap[T, ()]
+
+impl[T: Eq + Hash] HashSet[T]:
+    pub fn new() -> HashSet[T]:
+        return HashSet(table=HashMap.new())
+
+    pub fn insert(&mut self, item: T) -> bool:
+        return self.table.insert(item, ()).is_none()
+
+    pub fn contains(&self, item: &T) -> bool:
+        return self.table.contains_key(item)
+
+    pub fn remove(&mut self, item: &T) -> bool:
+        return self.table.remove(item).is_some()
+
+    pub fn len(&self) -> usize:
+        return self.table.len()
+
+    pub fn is_empty(&self) -> bool:
+        return self.table.is_empty()
+
+    pub fn clear(&mut self):
+        self.table.clear()
+
+    pub fn is_subset(&self, other: &HashSet[T]) -> bool:
+        for chain in &self.table.buckets:
+            for entry in chain:
+                if not other.contains(&entry.key):
+                    return false
+        return true
+
+    pub fn is_superset(&self, other: &HashSet[T]) -> bool:
+        return other.is_subset(self)
+
+    pub fn iter(&self) -> Vec[&T]:
+        return self.table.keys()
+
+    pub fn union(self, other: HashSet[T]) -> HashSet[T]:
+        var result = self
+        for (key, _) in other.table.into_entries():
+            let _ = result.insert(key)
+        return result
+
+    pub fn intersection(self, other: &HashSet[T]) -> HashSet[T]:
+        var result: HashSet[T] = HashSet.new()
+        for (key, _) in self.table.into_entries():
+            if other.contains(&key):
+                let _ = result.insert(key)
+        return result
+
+    pub fn difference(self, other: &HashSet[T]) -> HashSet[T]:
+        var result: HashSet[T] = HashSet.new()
+        for (key, _) in self.table.into_entries():
+            if not other.contains(&key):
+                let _ = result.insert(key)
+        return result
+
+    pub fn symmetric_difference(self, other: HashSet[T]) -> HashSet[T]:
+        var result = self
+        for (key, _) in other.table.into_entries():
+            if not result.remove(&key):
+                let _ = result.insert(key)
+        return result
+
+## Circular buffer. Occupied slots form a single run starting at head.
+pub struct Deque[T]:
+    slots: Vec[Option[T]]
+    head: usize
+    size: usize
+
+impl[T] Deque[T]:
+    pub fn new() -> Deque[T]:
+        return Deque(slots=[], head=0, size=0)
+
+    pub fn len(&self) -> usize:
+        return self.size
+
+    pub fn is_empty(&self) -> bool:
+        return self.size == 0
+
+    fn slot(&self, i: usize) -> usize:
+        return (self.head + i) % self.slots.len()
+
+    pub fn reserve(&mut self, extra: usize):
+        let target = self.size + extra
+        if target <= self.slots.len():
+            return
+        var n: usize = 4
+        while n < target:
+            n *= 2
+        var slots: Vec[Option[T]] = Vec.with_capacity(n)
+        for i in 0..self.size:
+            let index = self.slot(i)
+            slots.push(self.slots[index].take())
+        while slots.len() < n:
+            slots.push(None)
+        self.slots = slots
+        self.head = 0
+
+    pub fn push_front(&mut self, item: T):
+        self.reserve(1)
+        self.head = self.slot(self.slots.len() - 1)
+        self.slots[self.head] = Some(item)
+        self.size += 1
+
+    pub fn push_back(&mut self, item: T):
+        self.reserve(1)
+        let index = self.slot(self.size)
+        self.slots[index] = Some(item)
+        self.size += 1
+
+    pub fn pop_front(&mut self) -> Option[T]:
+        if self.size == 0:
+            return None
+        let old = self.head
+        self.head = self.slot(1)
+        self.size -= 1
+        return self.slots[old].take()
+
+    pub fn pop_back(&mut self) -> Option[T]:
+        if self.size == 0:
+            return None
+        self.size -= 1
+        let index = self.slot(self.size)
+        return self.slots[index].take()
+
+    pub fn get(&self, i: usize) -> Option[&T]:
+        if i >= self.size:
+            return None
+        let index = self.slot(i)
+        return self.slots[index].as_ref()
+
+    pub fn get_mut(&mut self, i: usize) -> Option[&mut T]:
+        if i >= self.size:
+            return None
+        let index = self.slot(i)
+        return self.slots[index].as_mut()
+
+    pub fn front(&self) -> Option[&T]:
+        return self.get(0)
+
+    pub fn back(&self) -> Option[&T]:
+        if self.size == 0:
+            return None
+        return self.get(self.size - 1)
+
+    pub fn iter(&self) -> Vec[&T]:
+        var out: Vec[&T] = Vec.with_capacity(self.size)
+        for i in 0..self.size:
+            out.push(self.get(i).expect("occupied slot"))
+        return out
+
+    pub fn clear(&mut self):
+        while self.size > 0:
+            core.mem.drop(self.pop_front())
+
+pub trait Ord:
+    fn less(&self, other: &Self) -> bool
+
+impl Ord for i32:
+    fn less(&self, other: &i32) -> bool:
+        return *self < *other
+
+impl Ord for usize:
+    fn less(&self, other: &usize) -> bool:
+        return *self < *other
+
+impl Ord for String:
+    fn less(&self, other: &String) -> bool:
+        let a = self.bytes()
+        let b = other.bytes()
+        for i in 0..a.len():
+            if i == b.len():
+                return false
+            if a[i] != b[i]:
+                return a[i] < b[i]
+        return a.len() < b.len()
+
+## Max heap in breadth-first order.
+pub struct BinaryHeap[T]:
+    data: Vec[T]
+
+impl[T: Ord] BinaryHeap[T]:
+    pub fn new() -> BinaryHeap[T]:
+        return BinaryHeap(data=[])
+
+    pub fn from_vec(items: Vec[T]) -> BinaryHeap[T]:
+        var heap: BinaryHeap[T] = BinaryHeap(data=items)
+        var i = heap.len() / 2
+        while i > 0:
+            i -= 1
+            heap.sift_down(i)
+        return heap
+
+    pub fn len(&self) -> usize:
+        return self.data.len()
+
+    pub fn is_empty(&self) -> bool:
+        return self.data.is_empty()
+
+    pub fn clear(&mut self):
+        self.data.clear()
+
+    pub fn peek(&self) -> Option[&T]:
+        return self.data.get(0)
+
+    pub fn push(&mut self, item: T):
+        var i = self.len()
+        self.data.push(item)
+        while i > 0:
+            let parent = (i - 1) / 2
+            if not self.data[parent].less(&self.data[i]):
+                break
+            self.data.swap_at(i, parent)
+            i = parent
+
+    fn sift_down(&mut self, start: usize):
+        var i = start
+        let n = self.len()
+        while i < n / 2:
+            var child = 2 * i + 1
+            if child + 1 < n and self.data[child].less(&self.data[child + 1]):
+                child += 1
+            if not self.data[i].less(&self.data[child]):
+                break
+            self.data.swap_at(i, child)
+            i = child
+
+    pub fn pop(&mut self) -> Option[T]:
+        if self.is_empty():
+            return None
+        let item = self.data.swap_remove(0)
+        self.sift_down(0)
+        return Some(item)
+
+    pub fn into_sorted_vec(self) -> Vec[T]:
+        var heap = self
+        var out: Vec[T] = Vec.with_capacity(heap.len())
+        while not heap.is_empty():
+            out.push(heap.pop().expect("nonempty heap"))
+        out.reverse()
+        return out
+
+# AVL tree in a slot arena. Vacant nodes link through left, so rotations
+# change links alone and deletion never shifts the rest of the arena.
+struct Node[K, V]:
+    item: Option[Entry[K, V]]
+    left: usize
+    right: usize
+    height: usize
+
+pub struct TreeMap[K, V]:
+    nodes: Vec[Node[K, V]]
+    root: usize
+    free: usize
+    size: usize
+
+impl[K: Ord, V] TreeMap[K, V]:
+    pub fn new() -> TreeMap[K, V]:
+        return TreeMap(nodes=[], root=usize.MAX, free=usize.MAX, size=0)
+
+    pub fn len(&self) -> usize:
+        return self.size
+
+    pub fn is_empty(&self) -> bool:
+        return self.size == 0
+
+    fn item(&self, i: usize) -> &Entry[K, V]:
+        return self.nodes[i].item.as_ref().expect("live tree node")
+
+    fn height(&self, i: usize) -> usize:
+        if i == usize.MAX:
+            return 0
+        return self.nodes[i].height
+
+    fn update(&mut self, i: usize):
+        let left = self.height(self.nodes[i].left)
+        let right = self.height(self.nodes[i].right)
+        if left > right:
+            self.nodes[i].height = left + 1
+        else:
+            self.nodes[i].height = right + 1
+
+    fn rotate_left(&mut self, i: usize) -> usize:
+        let j = self.nodes[i].right
+        let mid = self.nodes[j].left
+        self.nodes[i].right = mid
+        self.nodes[j].left = i
+        self.update(i)
+        self.update(j)
+        return j
+
+    fn rotate_right(&mut self, i: usize) -> usize:
+        let j = self.nodes[i].left
+        let mid = self.nodes[j].right
+        self.nodes[i].left = mid
+        self.nodes[j].right = i
+        self.update(i)
+        self.update(j)
+        return j
+
+    fn balance(&mut self, i: usize) -> usize:
+        self.update(i)
+        let l = self.nodes[i].left
+        let r = self.nodes[i].right
+        if self.height(l) > self.height(r) + 1:
+            if self.height(self.nodes[l].left) < self.height(self.nodes[l].right):
+                let next = self.rotate_left(l)
+                self.nodes[i].left = next
+            return self.rotate_right(i)
+        if self.height(r) > self.height(l) + 1:
+            if self.height(self.nodes[r].right) < self.height(self.nodes[r].left):
+                let next = self.rotate_right(r)
+                self.nodes[i].right = next
+            return self.rotate_left(i)
+        return i
+
+    fn locate(&self, key: &K) -> usize:
+        var i = self.root
+        while i != usize.MAX:
+            let item = self.item(i)
+            if key.less(&item.key):
+                i = self.nodes[i].left
+            elif item.key.less(key):
+                i = self.nodes[i].right
+            else:
+                return i
+        return usize.MAX
+
+    pub fn get(&self, key: &K) -> Option[&V]:
+        let i = self.locate(key)
+        if i == usize.MAX:
+            return None
+        return Some(&self.item(i).value)
+
+    fn add(&mut self, i: usize, entry: Entry[K, V]) -> usize:
+        if i == usize.MAX:
+            let node = Node(item=Some(entry), left=usize.MAX, right=usize.MAX, height=1)
+            self.size += 1
+            if self.free == usize.MAX:
+                self.nodes.push(node)
+                return self.nodes.len() - 1
+            let slot = self.free
+            self.free = self.nodes[slot].left
+            self.nodes[slot] = node
+            return slot
+        if entry.key.less(&self.item(i).key):
+            let left = self.nodes[i].left
+            let child = self.add(left, entry)
+            self.nodes[i].left = child
+        else:
+            let right = self.nodes[i].right
+            let child = self.add(right, entry)
+            self.nodes[i].right = child
+        return self.balance(i)
+
+    pub fn insert(&mut self, key: K, value: V) -> Option[V]:
+        let i = self.locate(&key)
+        if i != usize.MAX:
+            let entry = self.nodes[i].item.as_mut().expect("live tree node")
+            return Some(core.mem.replace(&mut entry.value, value))
+        let root = self.root
+        let next = self.add(root, Entry(key=key, value=value))
+        self.root = next
+        return None
+
+    fn detach(&mut self, i: usize):
+        self.nodes[i].left = self.free
+        self.free = i
+        self.size -= 1
+
+    fn lift_min(&mut self, i: usize, target: usize) -> usize:
+        let left = self.nodes[i].left
+        if left == usize.MAX:
+            let successor = self.nodes[i].item.take()
+            self.nodes[target].item = successor
+            self.detach(i)
+            return self.nodes[i].right
+        let child = self.lift_min(left, target)
+        self.nodes[i].left = child
+        return self.balance(i)
+
+    fn erase(&mut self, i: usize, key: &K) -> (usize, Option[V]):
+        if i == usize.MAX:
+            return (i, None)
+        let l = self.nodes[i].left
+        let r = self.nodes[i].right
+        if key.less(&self.item(i).key):
+            let (child, old) = self.erase(l, key)
+            self.nodes[i].left = child
+            return (self.balance(i), old)
+        if self.item(i).key.less(key):
+            let (child, old) = self.erase(r, key)
+            self.nodes[i].right = child
+            return (self.balance(i), old)
+        let old = self.nodes[i].item.take().expect("live tree node")
+        if l == usize.MAX or r == usize.MAX:
+            self.detach(i)
+            if l == usize.MAX:
+                return (r, Some(old.value))
+            return (l, Some(old.value))
+        let right = self.lift_min(r, i)
+        self.nodes[i].right = right
+        return (self.balance(i), Some(old.value))
+
+    pub fn remove(&mut self, key: &K) -> Option[V]:
+        let root = self.root
+        let (next, old) = self.erase(root, key)
+        self.root = next
+        return old
+
+    pub fn first_key(&self) -> Option[&K]:
+        var i = self.root
+        if i == usize.MAX:
+            return None
+        while self.nodes[i].left != usize.MAX:
+            i = self.nodes[i].left
+        return Some(&self.item(i).key)
+
+    pub fn last_key(&self) -> Option[&K]:
+        var i = self.root
+        if i == usize.MAX:
+            return None
+        while self.nodes[i].right != usize.MAX:
+            i = self.nodes[i].right
+        return Some(&self.item(i).key)
+
+    fn walk(&self, low: Option[&K], high: Option[&K]) -> Vec[(&K, &V)]:
+        var stack: Vec[usize] = []
+        var result: Vec[(&K, &V)] = []
+        var i = self.root
+        while i != usize.MAX or not stack.is_empty():
+            while i != usize.MAX:
+                if low.is_some() and self.item(i).key.less(*low.as_ref().expect("lower")):
+                    i = self.nodes[i].right
+                else:
+                    stack.push(i)
+                    i = self.nodes[i].left
+            if stack.is_empty():
+                break
+            i = stack.pop().expect("pending node")
+            let item = self.item(i)
+            if high.is_some() and not item.key.less(*high.as_ref().expect("upper")):
+                break
+            result.push((&item.key, &item.value))
+            i = self.nodes[i].right
+        return result
+
+    pub fn iter(&self) -> Vec[(&K, &V)]:
+        return self.walk(None, None)
+
+    pub fn range(&self, low: &K, high: &K) -> Vec[(&K, &V)]:
+        return self.walk(Some(low), Some(high))
+
+pub struct TreeSet[K]:
+    tree: TreeMap[K, ()]
+
+impl[K: Ord] TreeSet[K]:
+    pub fn new() -> TreeSet[K]:
+        return TreeSet(tree=TreeMap.new())
+
+    pub fn len(&self) -> usize:
+        return self.tree.len()
+
+    pub fn insert(&mut self, key: K) -> bool:
+        return self.tree.insert(key, ()).is_none()
+
+    pub fn remove(&mut self, key: &K) -> bool:
+        return self.tree.remove(key).is_some()
+
+    pub fn contains(&self, key: &K) -> bool:
+        return self.tree.get(key).is_some()
+
+    pub fn first(&self) -> Option[&K]:
+        return self.tree.first_key()
+
+    pub fn last(&self) -> Option[&K]:
+        return self.tree.last_key()
+
+    pub fn iter(&self) -> Vec[&K]:
+        var keys: Vec[&K] = []
+        for (key, _) in self.tree.iter():
+            keys.push(key)
+        return keys
+
+    pub fn range(&self, low: &K, high: &K) -> Vec[&K]:
+        var keys: Vec[&K] = []
+        for (key, _) in self.tree.range(low, high):
+            keys.push(key)
+        return keys

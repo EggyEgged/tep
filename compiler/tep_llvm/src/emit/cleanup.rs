@@ -23,7 +23,27 @@ impl Emitter<'_> {
         }
         let ptr = self.address(body, place);
         let t = self.program.world.place_ty(body, place);
-        self.call_drop(&t, &ptr);
+        if body.locals[place.base].cursor {
+            debug_assert!(place.path.is_empty());
+            let elem = t.sequence_item().unwrap();
+            let data = self.reg(format!("load ptr, ptr {ptr}"));
+            if self.program.world.needs_drop(elem) {
+                let ty = self.ty(&t);
+                let buffer = self.reg(format!("load {ty}, ptr {ptr}"));
+                let len = self.reg(format!("extractvalue {ty} {buffer}, 1"));
+                let start = self.reg(format!("extractvalue {ty} {buffer}, 2"));
+                let rest = self.reg(format!("sub i64 {len}, {start}"));
+                let suffix = self.reg(format!(
+                    "getelementptr {}, ptr {data}, i64 {start}",
+                    self.ty(elem)
+                ));
+                self.drop_sequence(elem, &suffix, &rest);
+            }
+            self.declare("void @tep_rt_free(ptr)");
+            self.line(format!("  call void @tep_rt_free(ptr {data})"));
+        } else {
+            self.call_drop(&t, &ptr);
+        }
         if flag.is_some() {
             self.line(format!("  br label %resume{id}"));
             self.line(format!("resume{id}:"));

@@ -119,8 +119,8 @@ impl Checker<'_> {
                 self.value(out, Rvalue::Binary(op.clone(), left, right), span)
             }
             ExprKind::Call(callee, args) => {
-                if let Some(chain) = super::iterate::chain(e) {
-                    self.pipeline(chain, None, span)?
+                if let Some(chain) = self.chain(e) {
+                    self.pipeline(chain, None, None, span)?
                 } else {
                     self.call(callee, args, expected, span)?
                 }

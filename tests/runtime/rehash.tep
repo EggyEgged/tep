@@ -1,0 +1,10 @@
+import alloc.collections.HashMap
+
+fn main():
+    var map: HashMap[i32, i32] = HashMap.new()
+    let key = 7
+    assert(map.insert(key, 42).is_none())
+    assert(map.try_reserve(17).is_err())
+    assert(map.capacity() == 8)
+    assert(*map.get(&key).expect("still present") == 42)
+    assert(map.remove(&key).expect("owned") == 42)

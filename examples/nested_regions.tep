@@ -1,0 +1,30 @@
+struct Views['a, 'b]:
+    first: &'a i32
+    second: &'b i32
+
+struct Outer['a, 'b]:
+    pair: Views['b, 'a]
+
+enum Choice['a, 'b]:
+    Both(Outer['a, 'b])
+    Single(&'b i32)
+
+fn select['x, 'y](c: Choice['x, 'y]) -> &'y i32:
+    match c:
+        case Choice.Both(o):
+            return o.pair.first
+        case Choice.Single(n):
+            return n
+
+fn main():
+    var x = 10
+    var y = 20
+    let p = Views(first=&x, second=&y)
+    print(p.second)
+    y += 1
+    print(p.first)
+    let n = select(Choice.Both(Outer(pair=Views(first=&x, second=&y))))
+    y += 1
+    let outer = &n
+    print(**outer)
+    print(y)

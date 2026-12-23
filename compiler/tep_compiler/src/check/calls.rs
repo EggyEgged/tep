@@ -53,9 +53,38 @@ impl Checker<'_> {
         span: Span,
     ) -> DResult<Local> {
         let path = callee.path().map(|n| self.world.canonical(&n, span));
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__stream.")) {
+            return self.host_call("stream", method, args, span);
+        }
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__process.")) {
+            return self.host_call("std.process", method, args, span);
+        }
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__net.")) {
+            return self.host_call("std.net", method, args, span);
+        }
+        if let Some(symbol) = path.as_deref().and_then(|p| p.strip_prefix("__libm."))
+            && let Some((_, _, count)) = MATH.iter().find(|(_, sym, _)| *sym == symbol)
+        {
+            arity(args.len(), *count, span)?;
+            let ids = args
+                .iter()
+                .map(|(_, e)| self.expr(e, Some(&Ty::Float(64))))
+                .collect::<DResult<_>>()?;
+            return Ok(self.value(
+                Ty::Float(64),
+                Rvalue::Builtin(Builtin::Math(symbol.into()), ids),
+                span,
+            ));
+        }
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__time.")) {
+            return self.host_call("std.time", method, args, span);
+        }
         if let Some((alias, method)) = path.as_deref().and_then(|n| n.split_once('.'))
             && let Some(module) = self.world.intrinsics.get(&(span.file, alias.into()))
         {
+            if module.starts_with("std.") && self.lookup(alias).is_none() {
+                return self.host_call(module, method, args, span);
+            }
             if self.unsafe_depth == 0 {
                 return Err(Diagnostic::new(
                     "E0601",
@@ -94,25 +123,6 @@ impl Checker<'_> {
                 ));
             }
             return Err(Diagnostic::unsupported(span, "this raw operation"));
-        }
-        if let Some(alias) = self.world.std_fs.get(&span.file)
-            && path.as_ref() == Some(&format!("{alias}.read_text"))
-            && self.lookup(alias).is_none()
-        {
-            arity(args.len(), 1, span)?;
-            if args[0].0.is_some() {
-                return Err(Diagnostic::new(
-                    "E0301",
-                    span,
-                    "expected a positional path argument",
-                ));
-            }
-            let value = self.expr(&args[0].1, Some(&Ty::text()))?;
-            return Ok(self.value(
-                Ty::result(Ty::string(), Ty::adt("IoError", vec![])),
-                Rvalue::Builtin(Builtin::ReadText, vec![value]),
-                span,
-            ));
         }
         if let Some(name) = &path
             && self.lookup(name).is_none()
@@ -216,6 +226,23 @@ impl Checker<'_> {
             }
             return self.invoke(&key, Some(obj), &args[1..], span);
         }
+        // Qualified prelude operations cannot be shadowed by a caller's
+        // free function of the same name.
+        let qualified = matches!(
+            path.as_deref(),
+            Some(
+                "core.mem.take"
+                    | "core.mem.swap"
+                    | "core.mem.replace"
+                    | "core.mem.drop"
+                    | "core.mem.assert"
+            )
+        );
+        let path = if qualified {
+            path.map(|s| s["core.mem.".len()..].to_owned())
+        } else {
+            path
+        };
         if path.as_deref() == Some("take") {
             arity(args.len(), 1, span)?;
             let a = self.expr(&args[0].1, None)?;
@@ -276,7 +303,7 @@ impl Checker<'_> {
         if let Some(op @ ("size_of" | "align_of" | "offset_of")) = path.as_deref() {
             return self.query_layout(op, args, span);
         }
-        if let ExprKind::Field(base, field) = &callee.kind {
+        if !qualified && let ExprKind::Field(base, field) = &callee.kind {
             if let Some(name) = base.path()
                 && let Some(target) = Ty::primitive(&name)
             {
@@ -537,7 +564,12 @@ impl Checker<'_> {
                 span,
             ));
         }
-        if let Ty::Adt(n, _) | Ty::Param(n) = &ty {
+        let owner = match &ty {
+            Ty::Adt(n, _) | Ty::Param(n) => Some(n.clone()),
+            Ty::Int(_) => Some(ty.to_string()),
+            _ => None,
+        };
+        if let Some(n) = owner.as_ref() {
             let key = self.resolve_method(n, name, None, field.span)?;
             if let Some(item) = self.world.items.get(&key)
                 && item.span.file != span.file
@@ -576,54 +608,53 @@ impl Checker<'_> {
             arity(args.len(), 0, span)?;
             return self.read_storage(obj, span, None);
         }
-        if (ty == Ty::Str || ty.is_adt("String")) && matches!(name, "split" | "replace") {
-            self.world.require(Layer::Alloc, span, name)?;
-            let split = name == "split";
-            arity(args.len(), if split { 1 } else { 2 }, span)?;
-            let mut values = vec![self.value(Ty::text(), Rvalue::View(obj.place), span)];
-            for (_, e) in args {
-                values.push(self.expr(e, Some(&Ty::text()))?)
+        if ty == Ty::Str || ty.is_adt("String") {
+            if name == "parse_f64" {
+                self.world.require(Layer::Std, span, name)?;
+                arity(args.len(), 0, span)?;
+                let view = self.value(Ty::text(), Rvalue::View(obj.place), span);
+                return Ok(self.value(
+                    Ty::option(Ty::Float(64)),
+                    Rvalue::Builtin(Builtin::ParseFloat, vec![view]),
+                    span,
+                ));
             }
-            let key = if split {
-                "__core.split"
-            } else {
-                "__core.replace_text"
+            if matches!(name, "bytes" | "trim") {
+                arity(args.len(), 0, span)?;
+                let view = self.value(Ty::text(), Rvalue::View(obj.place), span);
+                return Ok(if name == "bytes" {
+                    self.value(
+                        Ty::Slice(Box::new(Ty::U8)).reference(false),
+                        Rvalue::Read(Place::new(view)),
+                        span,
+                    )
+                } else {
+                    self.value(Ty::text(), Rvalue::Builtin(Builtin::Trim, vec![view]), span)
+                });
+            }
+            let case = matches!(name, "to_ascii_lowercase" | "to_ascii_uppercase");
+            let method = match name {
+                "replace" => "replace_text",
+                _ if case => "ascii_case",
+                "ascii_case" | "replace_text" => "",
+                _ => name,
             };
-            return Ok(self.value(
-                self.world.functions[key].output.clone(),
-                Rvalue::Call(key.into(), values),
-                span,
-            ));
-        }
-        if (ty == Ty::Str || ty.is_adt("String"))
-            && matches!(name, "starts_with" | "ends_with" | "contains")
-        {
-            arity(args.len(), 1, span)?;
-            let input = self.value(Ty::text(), Rvalue::View(obj.place), span);
-            let needle = self.expr(&args[0].1, Some(&Ty::text()))?;
-            return Ok(self.value(
-                Ty::Bool,
-                Rvalue::Call(format!("__core.{name}"), vec![input, needle]),
-                span,
-            ));
-        }
-        if (ty == Ty::Str || ty.is_adt("String")) && matches!(name, "bytes" | "trim" | "parse_u32")
-        {
-            arity(args.len(), 0, span)?;
-            let view = self.value(Ty::text(), Rvalue::View(obj.place), span);
-            return Ok(match name {
-                "bytes" => self.value(
-                    Ty::Slice(Box::new(Ty::U8)).reference(false),
-                    Rvalue::Read(Place::new(view)),
-                    span,
-                ),
-                "trim" => self.value(Ty::text(), Rvalue::Builtin(Builtin::Trim, vec![view]), span),
-                _ => self.value(
-                    Ty::result(Ty::U32, Ty::adt("ParseIntError", vec![])),
-                    Rvalue::Call("__core.parse_u32".into(), vec![view]),
-                    span,
-                ),
-            });
+            let key = format!("__core.{method}");
+            if let Some(sig) = self.world.functions.get(&key) {
+                arity(args.len(), sig.args.len() - 1 - usize::from(case), span)?;
+                let mut values = vec![self.value(Ty::text(), Rvalue::View(obj.place), span)];
+                for ((_, e), ty) in args.iter().zip(&sig.args[1..]) {
+                    values.push(self.expr(e, Some(ty))?);
+                }
+                if case {
+                    values.push(self.constant(
+                        Ty::Bool,
+                        Constant::Bool(name == "to_ascii_uppercase"),
+                        span,
+                    ));
+                }
+                return Ok(self.value(sig.output.clone(), Rvalue::Call(key, values), span));
+            }
         }
         if ty.is_adt("Vec") && name == "contains" {
             arity(args.len(), 1, span)?;

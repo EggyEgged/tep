@@ -142,7 +142,7 @@ impl Point<'_> {
     /// Direct accesses have no authority. Projection through a reference carries the
     /// originating permission, including parents suspended by a shorter reborrow.
     fn targets(&self, p: &Place) -> DResult<Vec<(Target, Option<Origin>)>> {
-        let mut paths = vec![(Target::owner(p.base), None)];
+        let mut paths: Vec<(Target, Option<Origin>)> = vec![(Target::owner(p.base), None)];
         let mut ty = self.body.ty(p.base).clone();
         let mut derefs = 0;
         for proj in &p.path {
@@ -150,10 +150,22 @@ impl Point<'_> {
                 Projection::Deref if matches!(ty, Ty::Ref(..)) => {
                     derefs += 1;
                     if derefs > 1 {
-                        return Err(Diagnostic::unsupported(
-                            self.span,
-                            "a second reference dereference on one path",
-                        ));
+                        // Anchor a shared chain at the outer slot. Reachability
+                        // keeps all of its transitive referents live. Never
+                        // manufacture exclusive authority from the outer loan.
+                        if matches!(ty, Ty::Ref(true, _)) {
+                            return Err(Diagnostic::unsupported(
+                                self.span,
+                                "nested exclusive dereference",
+                            ));
+                        }
+                        for (_, origin) in &mut paths {
+                            if let Some(o) = origin {
+                                o.mutable = false;
+                            }
+                        }
+                        ty = self.world.projection_ty(&ty, proj);
+                        continue;
                     }
                     paths = project(&self.state.origins[p.base], &fields(p))
                         .iter()
@@ -293,8 +305,11 @@ impl Point<'_> {
                 )
                 .label(authority.span, "shared borrow here"));
             }
-            for (&slot, &future) in self.live {
-                for origin in &self.state.origins[slot] {
+            for ((slot, path), &future) in self.live {
+                for origin in &self.state.origins[*slot] {
+                    if !related(path, &origin.stored) {
+                        continue;
+                    }
                     if !target.overlap(&origin.target) || (!access.mutates() && !origin.mutable) {
                         continue;
                     }

@@ -1,0 +1,51 @@
+pub struct Duration:
+    nanos: u64
+
+impl Duration:
+    pub fn from_nanos(n: u64) -> Duration:
+        return Duration(nanos=n)
+
+    pub fn from_micros(n: u64) -> Duration:
+        return Duration(nanos=n * 1000)
+
+    pub fn from_millis(n: u64) -> Duration:
+        return Duration(nanos=n * 1000000)
+
+    pub fn as_nanos(&self) -> u64:
+        return self.nanos
+
+    pub fn as_micros(&self) -> u64:
+        return self.nanos / 1000
+
+    pub fn as_millis(&self) -> u64:
+        return self.nanos / 1000000
+
+    pub fn add(&self, other: &Duration) -> Duration:
+        return Duration(nanos=self.nanos + other.nanos)
+
+    pub fn sub(&self, other: &Duration) -> Duration:
+        return Duration(nanos=self.nanos - other.nanos)
+
+pub struct Instant:
+    nanos: u64
+
+impl Instant:
+    pub fn now() -> Result[Instant, IoError]:
+        return Ok(Instant(nanos=host.monotonic()?))
+
+    pub fn elapsed(&self) -> Result[Duration, IoError]:
+        let end = host.monotonic()?
+        return Ok(Duration(nanos=end - self.nanos))
+
+pub struct SystemTime:
+    nanos: u64
+
+impl SystemTime:
+    pub fn now() -> Result[SystemTime, IoError]:
+        return Ok(SystemTime(nanos=host.realtime()?))
+
+    pub fn unix_seconds(&self) -> u64:
+        return self.nanos / 1000000000
+
+pub fn sleep(delay: &Duration) -> Result[(), IoError]:
+    return host.sleep_ns(delay.nanos)

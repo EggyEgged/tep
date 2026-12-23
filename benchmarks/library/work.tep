@@ -1,0 +1,69 @@
+import alloc.collections.HashMap
+import alloc.collections.HashSet
+import alloc.collections.TreeMap
+import std.json
+import std.fs
+import std.io
+
+@export("work")
+pub extern "C" fn work(which: usize, n: usize) -> usize:
+    var total: usize = 0
+    if which == 0:
+        var map: HashMap[usize, usize] = HashMap.new()
+        for i in 0..n:
+            let _ = map.insert(i, i)
+        for i in 0..n:
+            total += *map.get(&i).expect("present")
+    elif which == 1:
+        var set: HashSet[usize] = HashSet.new()
+        for i in 0..n:
+            assert(set.insert(i))
+        for i in 0..n:
+            if set.contains(&i):
+                total += 1
+    elif which == 2:
+        var tree: TreeMap[usize, usize] = TreeMap.new()
+        for i in 0..n:
+            let _ = tree.insert(i, i)
+        for (key, value) in tree.iter():
+            assert(*key == *value)
+            total += *value
+    elif which == 3 or which == 4:
+        var values: Vec[usize] = []
+        for i in 0..n:
+            values.push(n - i)
+        if which == 4:
+            values.sort_by(|a, b| *a < *b)
+        for i in 0..n:
+            total += values[i] * (i + 1)
+    elif which == 5:
+        var text = String.new()
+        for i in 0..n:
+            text.push_str("λ🐍,")
+        for field in text.split(","):
+            total += field.char_count()
+    elif which == 6 or which == 7:
+        let flat = "[1,true,null,\"λ\"]"
+        let item = json.parse(flat).expect("valid")
+        for i in 0..n:
+            if which == 6:
+                let value = json.parse(flat).expect("valid")
+                total += value.at(3).expect("fourth").len()
+            else:
+                total += item.format(false).len()
+    elif which == 8:
+        let data = fs.read_bytes("input").expect("read")
+        for b in data:
+            total += usize.from(b)
+    else:
+        var reader = io.BufReader.new(fs.open("input").expect("open"))
+        var writer = io.BufWriter.new(fs.create("output").expect("create"))
+        while true:
+            match reader.read_line().expect("read"):
+                case None:
+                    break
+                case Some(line):
+                    writer.write_all(line.bytes()).expect("write")
+                    total += line.len()
+        writer.flush().expect("flush")
+    return total

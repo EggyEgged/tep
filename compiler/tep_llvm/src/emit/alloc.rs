@@ -157,6 +157,20 @@ impl Emitter<'_> {
                 ));
                 return Ok(self.reg(format!("load i64, ptr {p}")));
             }
+            Builtin::IntoCursor => {
+                return Ok(self.reg(format!("insertvalue {ty} {x}, i64 0, 2")));
+            }
+            Builtin::CursorNext => {
+                // Commit the transfer before executing callbacks or user code.
+                let buf = self.ty(&Ty::string());
+                let data = self.reg(format!("load ptr, ptr {x}"));
+                let cursor = self.reg(format!("getelementptr {buf}, ptr {x}, i32 0, i32 2"));
+                let index = self.reg(format!("load i64, ptr {cursor}"));
+                let offset = self.reg(format!("getelementptr {ty}, ptr {data}, i64 {index}"));
+                let next = self.reg(format!("add i64 {index}, 1"));
+                self.line(format!("  store i64 {next}, ptr {cursor}"));
+                return Ok(self.reg(format!("load {ty}, ptr {offset}")));
+            }
             Builtin::Remove(_) | Builtin::Pop => {
                 let Ty::Ref(_, buffer) = body.ty(args[0]) else {
                     bail!("invalid vector receiver")

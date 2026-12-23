@@ -11,18 +11,29 @@ Use `tep help` and `tep help COMMAND` to check implemented options.
 In a package, `tep add math --path ../math --requirement '^0.1'` adds a local
 library and `tep remove math` removes it. The path is relative to the invoking
 directory and is recorded relative to the manifest. Resolution precedes both edits.
-Registry requests and workspace selection remain future work.
+Use `-p NAME` or `--package NAME` at a [virtual workspace](packages.md#workspaces)
+root to select a member. Registry operations are pending.
+
+`tep fmt --width 72 FILE` changes the preferred breaking width for argument
+lists (32–512, default 96). The formatter preserves tokens and comments,
+and long literals can exceed this width. Add `--check` to avoid writes.
+`tep lint --missing-docs` adds W0902 for undocumented public declarations
+and methods in the target file. `--deny-warnings` makes warnings fail CI.
 
 `tep doc` checks the library root, or the executable root when no library exists,
 and writes `build/doc/index.html`. In file mode it uses the named source.
 Use `--out-dir` to choose another directory. The page includes public signatures,
 documentation comments, public fields, variants, trait members and public inherent
-methods. Re-exports are shown as imports. Cross-package links are pending.
+methods. The local search field filters declarations by all typed words. Re-exports are shown as imports. Cross-package links are pending.
 
 `tep lsp` uses framed JSON-RPC on standard input and output with UTF-16 positions.
 It accepts full document updates and provides diagnostics, formatting, declaration
 completion, document symbols, hover and definition lookup in the current file.
-Package imports currently limit diagnostics to syntax. Rename is restricted to
+For existing local files the server checks the package entry with unsaved
+buffers overlaid on disk sources, including path dependencies. It publishes
+versioned diagnostics for open files reachable from that entry. It never
+writes a lockfile, builds native code or runs a project. Unresolved projects
+and new files can fall back to syntax diagnostics. Rename is restricted to
 unambiguous private functions in checked standalone sources without imports or tests.
 The [TextMate grammar](../../editors/tep.tmLanguage.json) provides syntax highlighting.
 

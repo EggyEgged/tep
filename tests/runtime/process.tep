@@ -1,0 +1,25 @@
+import std.process
+import std.io
+
+fn main() -> Result[(), io.Error]:
+    var command = process.Command.new("printf")
+    command.arg("%s")
+    command.arg("literal * $(echo no) 🐍")
+    let output = command.output()?
+    assert(output.status == 0)
+    assert(output.stderr.is_empty())
+    print(output.stdout_text()?)
+    var invalid = process.Command.new("printf")
+    invalid.arg("\\377")
+    assert(invalid.output()?.stdout_text().is_err())
+    var child = process.Command.new("ls")
+    child.arg("/tep-missing-process-fixture-031")
+    let failure = child.output()?
+    assert(failure.status != 0)
+    assert(failure.stderr_text()?.len() > 0)
+    var cwd = process.Command.new("pwd")
+    cwd.current_dir("/")
+    assert(cwd.output()?.stdout_text()?.as_str() == "/\n")
+    assert(process.Command.new("false").status()? == 1)
+    assert(process.Command.new("/tep-missing-process-fixture-031").output().is_err())
+    return Ok(())

@@ -1,0 +1,27 @@
+import alloc.collections.TreeMap
+import alloc.collections.TreeSet
+
+fn main():
+    var m: TreeMap[i32, String] = TreeMap.new()
+    for i in 0..20:
+        assert(m.insert(i, String.from("value")).is_none())
+    let k = 8
+    assert(m.insert(k, String.from("new")).expect("old").as_str() == "value")
+    print(m.get(&k).expect("new"))
+    for i in 0..10:
+        let key = i * 2
+        assert(m.remove(&key).is_some())
+    let lo = 3
+    let hi = 9
+    for (key, value) in m.range(&lo, &hi):
+        print(key)
+        assert(value.len() == 5)
+    var s: TreeSet[i32] = TreeSet.new()
+    for i in [5, 3, 9, 2, 1, 6, 4, 8]:
+        assert(s.insert(i))
+    assert(s.remove(&lo) and not s.contains(&lo))
+    assert(s.insert(7))
+    print(s.first().expect("min"))
+    print(s.last().expect("max"))
+    assert(s.range(&lo, &hi).len() == 5)
+    assert(s.iter().len() == 8)

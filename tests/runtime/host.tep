@@ -1,0 +1,72 @@
+import std.fs
+import std.env
+import std.io
+import std.time
+import std.path
+
+fn main() -> Result[(), io.Error]:
+    let start = time.Instant.now()?
+    let delay = time.Duration.from_millis(1)
+    time.sleep(&delay)?
+    let now = time.SystemTime.now()?
+    assert(now.unix_seconds() > 0)
+    let elapsed = start.elapsed()?
+    assert(elapsed.as_millis() >= 1)
+    let args = env.args()?
+    print(args[1])
+    let msg = io.input("name? ")?
+    fs.create_dir("work")?
+    fs.write_text("work/name", &msg)?
+    fs.append_text("work/name", "!")?
+    print(fs.read_text("work/name")?)
+    print(fs.read_dir("work")?.len())
+    assert(io.read_line().is_err())
+    assert(env.get("TEP_FIXTURE")?.as_str() == "test")
+    let bytes: Vec[u8] = [255, 0, 127]
+    fs.write_bytes("work/raw", &bytes)?
+    fs.append_bytes("work/raw", &bytes)?
+    assert(fs.read_text("work/raw").is_err())
+    fs.rename("work/raw", "work/data")?
+    let data = fs.read_bytes("work/data")?
+    assert(data[3] == 255 and data[4] == 0 and data[5] == 127)
+    assert(fs.file_size("work/data")? == 6)
+    fs.remove_file("work/data")?
+    assert(fs.read_bytes("work/data").is_err())
+    fs.remove_file("work/name")?
+    assert(env.executable()?.starts_with("/"))
+    assert(not env.temp_dir()?.is_empty())
+    assert(not env.vars()?.is_empty())
+    let root = path.PathBuf.from("work")
+    let file = root.join("λ.txt")
+    assert(file.is_relative())
+    assert(file.parent().expect("parent") == "work")
+    assert(file.file_name().expect("name") == "λ.txt")
+    assert(file.file_stem().expect("stem") == "λ")
+    assert(file.extension().expect("suffix") == "txt")
+    assert(file.components().len() == 2)
+    assert(root.canonicalize()?.is_absolute())
+    assert(file.canonicalize().is_err())
+    assert(path.PathBuf.from(".profile").extension().is_none())
+    assert(path.PathBuf.from("/").parent().is_none())
+    buffered()?
+    fs.remove_file("work/log")?
+    fs.remove_dir("work")?
+    return Ok(())
+
+fn buffered() -> Result[(), io.Error]:
+    var writer = io.BufWriter.new(fs.create("work/log")?)
+    let long = "x".repeat(8191)
+    writer.write_all(long.bytes())?
+    writer.write_all("🐍\r\n\nend".bytes())?
+    writer.seek(0)?
+    writer.write_all("z".bytes())?
+    writer.flush()?
+    var reader = io.BufReader.new(fs.open("work/log")?)
+    let line = reader.read_line()?.expect("first")
+    assert(line.len() == 8195 and line.ends_with("🐍"))
+    assert(reader.read_line()?.expect("blank").is_empty())
+    assert(reader.read_line()?.expect("final").as_str() == "end")
+    assert(reader.read_line()?.is_none())
+    reader.seek(0)?
+    assert(reader.read_byte()?.expect("first byte") == 122)
+    return Ok(())

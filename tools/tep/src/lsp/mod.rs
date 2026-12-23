@@ -1,5 +1,5 @@
 //! Stdio JSON-RPC. Every edit publishes diagnostics for its own immutable,
-//! in-memory version. No disk changes, builds or dependency resolution.
+//! in-memory version. Package checks read local paths without writing lockfiles or building.
 mod document;
 use super::*;
 use document::Document;
@@ -101,10 +101,14 @@ pub fn serve() -> Result<i32> {
                 }
                 _ => continue,
             }
-            send(
-                &mut output,
-                json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":publication}),
-            )?;
+            let mut updates = package_diagnostics(&documents);
+            updates.entry(uri.into()).or_insert(publication);
+            for params in updates.into_values() {
+                send(
+                    &mut output,
+                    json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":params}),
+                )?;
+            }
             continue;
         };
         let result = match method {
@@ -143,4 +147,82 @@ pub fn serve() -> Result<i32> {
         send(&mut output, response)?;
     }
     Ok(i32::from(!stopped))
+}
+
+// Only local, existing file URIs participate in package overlays. Decode
+// percent escapes before canonicalizing so spaces in paths are preserved.
+fn local_path(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://")?;
+    if !raw.starts_with('/') {
+        return None;
+    }
+    let mut bytes = raw.bytes();
+    let mut path = Vec::new();
+    while let Some(b) = bytes.next() {
+        path.push(if b == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            (high * 16 + low) as u8
+        } else {
+            b
+        });
+    }
+    PathBuf::from(String::from_utf8(path).ok()?)
+        .canonicalize()
+        .ok()
+}
+
+fn package_diagnostics(documents: &BTreeMap<String, Document>) -> BTreeMap<String, Value> {
+    let mut overlays = BTreeMap::new();
+    let mut open = BTreeMap::new();
+    let mut roots = std::collections::BTreeSet::new();
+    for (uri, doc) in documents {
+        let Some(path) = local_path(uri) else {
+            continue;
+        };
+        if let Some(root) = path.ancestors().find(|dir| dir.join("tep.toml").is_file()) {
+            roots.insert(root.to_owned());
+        }
+        overlays.insert(path.clone(), doc.src.text.clone());
+        open.insert(path, (uri, doc));
+    }
+    let mut updates = BTreeMap::new();
+    for root in roots {
+        let Ok(graph) = package::Graph::inspect(&root) else {
+            continue;
+        };
+        let Ok(targets) = graph.targets() else {
+            continue;
+        };
+        for entry in targets {
+            let Ok((unit, mut errors)) = modules::snapshot(&entry, Some(&graph), false, &overlays)
+            else {
+                continue;
+            };
+            if errors.is_empty() {
+                errors = match check(unit.module, unit.config) {
+                    Ok(program) => program.warnings,
+                    Err(errors) => errors,
+                };
+            }
+            for (file, source) in unit.db.0.iter().enumerate() {
+                let Some(&(uri, doc)) = open.get(&source.path) else {
+                    continue;
+                };
+                let local: Vec<_> = errors
+                    .iter()
+                    .filter(|d| d.span.file == file)
+                    .cloned()
+                    .collect();
+                let diagnostics = doc.render(&local);
+                if !local.is_empty() || !updates.contains_key(uri) {
+                    updates.insert(
+                        uri.clone(),
+                        json!({"uri":uri,"version":doc.version,"diagnostics":diagnostics}),
+                    );
+                }
+            }
+        }
+    }
+    updates
 }

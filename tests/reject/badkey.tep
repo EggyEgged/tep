@@ -1,0 +1,4 @@
+import alloc.collections.HashMap
+fn main():
+    let map: HashMap[bool, i32] = HashMap.new()
+    print(map.len())

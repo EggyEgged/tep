@@ -14,9 +14,12 @@ pub struct Unit {
 }
 struct Loader<'a> {
     graph: Option<&'a Graph>,
+    overlays: &'a BTreeMap<PathBuf, String>,
     unit: Unit,
     active: BTreeSet<PathBuf>,
     loaded: BTreeMap<PathBuf, Exports>,
+    bundled: BTreeMap<String, Exports>,
+    packages: BTreeMap<PathBuf, usize>,
     tests: bool,
 }
 pub fn load(
@@ -25,7 +28,21 @@ pub fn load(
     tests: bool,
     options: &Common,
 ) -> Result<Option<Unit>> {
+    let (unit, errors) = snapshot(file, graph, tests, &BTreeMap::new())?;
+    for d in &errors {
+        options.diagnostic(&unit.db, d)
+    }
+    Ok(errors.is_empty().then_some(unit))
+}
+
+pub fn snapshot(
+    file: &Path,
+    graph: Option<&Graph>,
+    tests: bool,
+    overlays: &BTreeMap<PathBuf, String>,
+) -> Result<(Unit, Vec<Diagnostic>)> {
     let mut loader = Loader {
+        overlays,
         graph,
         unit: Unit {
             db: Sources::default(),
@@ -35,6 +52,8 @@ pub fn load(
         },
         active: BTreeSet::new(),
         loaded: BTreeMap::new(),
+        bundled: BTreeMap::new(),
+        packages: BTreeMap::new(),
         tests,
     };
     let root = graph.map(|g| g.root.clone()).unwrap_or_default();
@@ -42,35 +61,101 @@ pub fn load(
         loader.unit.config.layer = g.node().layer;
         loader.unit.config.executable = file == g.root.join("src/main.tep");
     }
-    let path = file.canonicalize()?;
-    match loader.visit(&root, &path, true) {
-        Ok(_) => Ok(Some(loader.unit)),
-        Err(errors) => {
-            for d in errors {
-                options.diagnostic(&loader.unit.db, &d)
-            }
-            Ok(None)
-        }
-    }
+    let path = if overlays.contains_key(file) {
+        file.to_path_buf()
+    } else {
+        file.canonicalize()?
+    };
+    let errors = loader.visit(&root, &path, true).err().unwrap_or_default();
+    Ok((loader.unit, errors))
 }
 impl Loader<'_> {
+    // Bundled sources use ordinary ASTs, module-local identities and
+    // visibility checks. Register real source snapshots for diagnostics.
+    fn library(&mut self, module: &str, source: &str) -> Result<Exports, Vec<Diagnostic>> {
+        if let Some(done) = self.bundled.get(module) {
+            return Ok(done.clone());
+        }
+        let id = self
+            .unit
+            .db
+            .add(format!("library/{}.tep", module.replace('.', "/")), source);
+        let (parsed, errors) = tep_frontend::parser::frontend(&self.unit.db[id]);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let mut names = Exports::new();
+        let mut exports = Exports::new();
+        for mut item in parsed.items {
+            if !matches!(item.kind, ItemKind::Impl { .. }) {
+                let n = item.name.kind.clone();
+                let key = format!("__lib{id}_{n}");
+                names.insert(n.clone(), key.clone());
+                if item.public {
+                    exports.insert(n, key.clone());
+                }
+                item.name.kind = key;
+            }
+            self.unit.module.items.push(item);
+        }
+        if matches!(module, "std.fs" | "std.io" | "std.path") {
+            names.insert("host".into(), "__stream".into());
+        }
+        if module == "std.io" {
+            let fs = self.library("std.fs", include_str!("../../../library/std/fs.tep"))?;
+            for (n, key) in fs {
+                names.insert(format!("fs.{n}"), key);
+            }
+        }
+        if module == "std.process" {
+            names.insert("host".into(), "__process".into());
+        }
+        if module == "std.net" {
+            names.insert("host".into(), "__net".into());
+        }
+        if module == "std.http" {
+            let net = self.library("std.net", include_str!("../../../library/std/net.tep"))?;
+            for (n, key) in net {
+                names.insert(format!("net.{n}"), key);
+            }
+        }
+        self.unit.config.names.insert(id, names);
+        self.unit.config.library_files.insert(id);
+        if module == "std.time" {
+            self.unit
+                .config
+                .names
+                .get_mut(&id)
+                .unwrap()
+                .insert("host".into(), "__time".into());
+        }
+        self.bundled.insert(module.into(), exports.clone());
+        Ok(exports)
+    }
     fn visit(&mut self, root: &Path, file: &Path, top: bool) -> Result<Exports, Vec<Diagnostic>> {
         if let Some(done) = self.loaded.get(file) {
             return Ok(done.clone());
         }
-        let bytes = fs::read(file).map_err(|err| {
-            let file_id = self.unit.db.add(file, "");
-            vec![Diagnostic::new(
-                "E0201",
-                tep_frontend::Span {
-                    file: file_id,
-                    ..Default::default()
-                },
-                format!("{}: {err}", file.display()),
-            )]
-        })?;
+        let bytes = self
+            .overlays
+            .get(file)
+            .map_or_else(|| fs::read(file), |s| Ok(s.as_bytes().to_vec()))
+            .map_err(|err| {
+                let file_id = self.unit.db.add(file, "");
+                vec![Diagnostic::new(
+                    "E0201",
+                    tep_frontend::Span {
+                        file: file_id,
+                        ..Default::default()
+                    },
+                    format!("{}: {err}", file.display()),
+                )]
+            })?;
         let db = &mut self.unit.db;
         let id = db.add_bytes(file, bytes).map_err(|e| vec![e])?;
+        let next = self.packages.len();
+        let package = *self.packages.entry(root.to_path_buf()).or_insert(next);
+        self.unit.config.packages.insert(id, package);
         let (module, errors) = tep_frontend::parser::frontend(&db[id]);
         if !errors.is_empty() {
             return Err(errors);
@@ -93,8 +178,86 @@ impl Loader<'_> {
             }
             match &item.kind {
                 ItemKind::Import(path)
-                    if matches!(dotted(path).as_str(), "std.fs" | "core.ptr" | "core.slice") => {}
+                    if matches!(
+                        dotted(path).as_str(),
+                        "std.fs" | "std.io" | "std.env" | "core.ptr" | "core.slice"
+                    ) =>
+                {
+                    let module = dotted(path);
+                    let source = match module.as_str() {
+                        "std.fs" => Some(include_str!("../../../library/std/fs.tep")),
+                        "std.io" => Some(include_str!("../../../library/std/io.tep")),
+                        _ => None,
+                    };
+                    if let Some(src) = source {
+                        for (member, key) in self.library(&module, src)? {
+                            names.insert(format!("{n}.{member}"), key);
+                        }
+                    }
+                }
                 ItemKind::Import(path) => {
+                    let import = dotted(path);
+                    let (module, member) = import.rsplit_once('.').unwrap_or(("", ""));
+                    let hosted = match import.as_str() {
+                        "std.path" => Some(include_str!("../../../library/std/path.tep")),
+                        "std.process" => Some(include_str!("../../../library/std/process.tep")),
+                        "std.net" => Some(include_str!("../../../library/std/net.tep")),
+                        "std.http" => Some(include_str!("../../../library/std/http.tep")),
+                        "std.json" => Some(include_str!("../../../library/std/json.tep")),
+                        "std.csv" => Some(include_str!("../../../library/std/csv.tep")),
+                        "std.time" => Some(include_str!("../../../library/std/time.tep")),
+                        "std.math" => Some(include_str!("../../../library/std/math.tep")),
+                        "std.random" => Some(include_str!("../../../library/std/random.tep")),
+                        _ => None,
+                    };
+                    if let Some(source) = hosted {
+                        if self.unit.config.layer < tep_compiler::Layer::Std {
+                            return Err(vec![Diagnostic::new(
+                                "E0701",
+                                span,
+                                format!("{import} requires std"),
+                            )]);
+                        }
+                        let mut public = self.library(&import, source)?;
+                        if import == "std.math" {
+                            for &(method, symbol, _) in tep_compiler::mir::MATH {
+                                public.insert(method.into(), format!("__libm.{symbol}"));
+                            }
+                        }
+                        for (member, key) in public {
+                            let alias = format!("{n}.{member}");
+                            if item.public {
+                                exports.insert(alias.clone(), key.clone());
+                            }
+                            names.insert(alias, key);
+                        }
+                        continue;
+                    }
+                    if module == "alloc.collections" {
+                        if self.unit.config.layer < tep_compiler::Layer::Alloc {
+                            return Err(vec![Diagnostic::new(
+                                "E0701",
+                                span,
+                                "collections require alloc",
+                            )]);
+                        }
+                        let public = self.library(
+                            module,
+                            include_str!("../../../library/alloc/collections.tep"),
+                        )?;
+                        let key = public.get(member).ok_or_else(|| {
+                            vec![Diagnostic::new(
+                                "E0210",
+                                span,
+                                format!("unknown collection '{member}'"),
+                            )]
+                        })?;
+                        names.insert(n.clone(), key.clone());
+                        if item.public {
+                            exports.insert(n, key.clone());
+                        }
+                        continue;
+                    }
                     let Some(graph) = self.graph else {
                         return Err(vec![Diagnostic::new(
                             "E0201",

@@ -159,6 +159,7 @@ fn checked_public_api_only() {
     let output = root.join("build/doc/index.html");
     let html = fs::read_to_string(&output).unwrap();
     assert!(html.contains("A &lt;script&gt; &amp; note") && html.contains("size: usize"));
+    assert!(html.contains("Search declarations") && html.contains("item.textContent"));
     assert!(html.contains("x: i32") && html.contains("-&gt; i32"));
     assert!(!html.contains("private") && !html.contains("hidden"));
     fs::write(lib, "pub fn invalid(x: Nope):\n    pass").unwrap();
@@ -195,4 +196,58 @@ fn change_to_a_dependency_generic_body_invalidates_native_output() {
         let repeat = run(&app, &["build", "--verbose", "--frozen"], 0);
         assert!(String::from_utf8_lossy(&repeat.stderr).contains("Fresh"));
     }
+}
+
+#[test]
+fn virtual_workspace_members_selection_and_coherence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("tep.toml"),
+        "[workspace]\nmembers=['shared','app']",
+    )
+    .unwrap();
+    for name in ["app", "shared"] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        let deps = if name == "app" {
+            "[dependencies]\ncommon={path='../shared',version='1'}"
+        } else {
+            ""
+        };
+        fs::write(
+            root.join(name).join("tep.toml"),
+            format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='1'\n{deps}"),
+        )
+        .unwrap();
+    }
+    fs::write(root.join("shared/src/lib.tep"),"pub struct S:\n    pub n: i32\npub trait T:\n    fn number(&self) -> i32\npub fn answer() -> i32:\n    return 42").unwrap();
+    let main = root.join("app/src/main.tep");
+    fs::write(
+        &main,
+        "import common\nfn main():\n    print(common.answer())",
+    )
+    .unwrap();
+    run(root, &["build"], 0);
+    run(root, &["check", "--frozen"], 0);
+    assert_eq!(
+        run(root, &["run", "-p", "app", "--frozen"], 0).stdout,
+        b"42\n"
+    );
+    let bin = root
+        .join("build/app")
+        .join(tep_llvm::HOST)
+        .join("dev/bin/app");
+    assert!(bin.is_file());
+    run(root, &["run"], 3);
+    run(root, &["check", "-p", "missing"], 3);
+    run(root, &["clean", "-p", "app"], 0);
+    assert!(!bin.exists());
+    fs::write(&main,"import common\nimpl common.T for common.S:\n    fn number(&self) -> i32:\n        return self.n\nfn main():\n    pass").unwrap();
+    let diagnostic = run(root, &["check", "-p", "app"], 1);
+    assert!(
+        String::from_utf8_lossy(&diagnostic.stderr).contains("E0502"),
+        "{diagnostic:?}"
+    );
+    fs::write(root.join("tep.toml"), "[workspace]\nmembers=['app','app']").unwrap();
+    run(root, &["build"], 3);
 }

@@ -53,7 +53,9 @@ struct Machine<'a> {
     memory: BTreeMap<usize, Value>,
     snapshots: BTreeMap<usize, Address>,
     generations: BTreeMap<usize, usize>,
+    moved_fields: BTreeMap<usize, BTreeMap<Vec<memory::Part>, usize>>,
     capacity: BTreeMap<usize, usize>,
+    cursors: BTreeMap<usize, usize>,
     buffer_limit: usize,
     active: Vec<Rc<Loan>>,
     liveness: BTreeMap<String, Vec<Vec<crate::borrowck::live::Live>>>,
@@ -163,6 +165,7 @@ impl Machine<'_> {
                     self.active.truncate(inherited);
                     let result = self.read(&frame.at(i), body.ty(i), span)?;
                     for local in 0..body.locals.len() {
+                        self.moved_fields.remove(&(frame.base + local));
                         self.memory.remove(&(frame.base + local));
                     }
                     return Ok(result);
@@ -341,7 +344,9 @@ impl<'a> Machine<'a> {
             memory: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             generations: BTreeMap::new(),
+            moved_fields: BTreeMap::new(),
             capacity: BTreeMap::new(),
+            cursors: BTreeMap::new(),
             active: Vec::new(),
             liveness: program
                 .functions

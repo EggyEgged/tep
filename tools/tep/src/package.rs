@@ -107,6 +107,15 @@ fn relative(base: &Path, path: &Path) -> String {
 }
 
 impl Graph {
+    pub fn inspect(root: &Path) -> Result<Self> {
+        let mut graph = Self {
+            root: root.into(),
+            nodes: BTreeMap::new(),
+        };
+        graph.visit(root, &mut BTreeSet::new(), None)?;
+        Ok(graph)
+    }
+
     pub fn resolve(manifest: Option<&Path>, locked: bool) -> Result<Self> {
         let root = discover(manifest)?;
         let (graph, pending) = Self::prepare(root, locked, None)?;
@@ -331,4 +340,76 @@ pub fn init(path: &Path, lib: bool, new: bool) -> Result<i32> {
         writeln!(fs::File::create_new(ignore)?, "/build/")?;
     }
     Ok(0)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceRoot {
+    workspace: Workspace,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Workspace {
+    members: Vec<PathBuf>,
+}
+
+/// Virtual roots coordinate existing independent path graphs and lockfiles.
+/// Resolve every member path before allowing an action to touch build outputs.
+pub(super) fn workspace(project: &Project) -> Result<Option<Vec<Project>>> {
+    let root = discover(project.manifest_path.as_deref())?;
+    let manifest = fs::read_to_string(root.join("tep.toml"))?;
+    let value: toml::Table = toml::from_str(&manifest)?;
+    if !value.contains_key("workspace") {
+        ensure!(
+            project.package.is_none(),
+            "--package requires a workspace manifest"
+        );
+        return Ok(None);
+    }
+    let layout: WorkspaceRoot = toml::from_str(&manifest)?;
+    ensure!(!layout.workspace.members.is_empty(), "empty workspace");
+    let mut members = BTreeMap::new();
+    for path in layout.workspace.members {
+        ensure!(path.is_relative(), "expected relative workspace member");
+        let dir = root.join(path).canonicalize()?;
+        ensure!(
+            dir != root && dir.starts_with(&root),
+            "workspace member must be inside the workspace"
+        );
+        let file = dir.join("tep.toml");
+        ensure!(
+            !file.is_symlink(),
+            "workspace member manifest must not be a symlink"
+        );
+        let member: Manifest = toml::from_str(&fs::read_to_string(&file)?)?;
+        let name = member.package.name;
+        ensure!(valid_name(&name), "invalid package name '{name}'");
+        ensure!(
+            members.insert(name.clone(), file).is_none(),
+            "duplicate workspace package '{name}'"
+        );
+    }
+    if let Some(name) = &project.package {
+        ensure!(
+            members.contains_key(name),
+            "unknown workspace package '{name}'"
+        );
+        members.retain(|n, _| n == name);
+    }
+    let build = root.join("build");
+    ensure!(
+        !build.is_symlink(),
+        "workspace build directory cannot be a symlink"
+    );
+    Ok(Some(
+        members
+            .into_iter()
+            .map(|(name, manifest)| Project {
+                manifest_path: Some(manifest),
+                package: None,
+                workspace_output: Some(build.join(name)),
+                ..project.clone()
+            })
+            .collect(),
+    ))
 }

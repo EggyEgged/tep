@@ -1,0 +1,36 @@
+## A native file descriptor. Drop releases the descriptor even on early return.
+pub struct File:
+    fd: u64
+
+impl Drop for File:
+    fn drop(&mut self):
+        match host.close(self.fd):
+            case Err(error):
+                eprint(error)
+            case Ok(_):
+                pass
+
+pub fn open(path: &str) -> Result[File, IoError]:
+    return Ok(File(fd=host.open_file(path)?))
+
+pub fn create(path: &str) -> Result[File, IoError]:
+    return Ok(File(fd=host.create_file(path)?))
+
+impl File:
+    ## Read up to limit bytes. An empty buffer means EOF.
+    pub fn read(&mut self, limit: usize) -> Result[Vec[u8], IoError]:
+        return host.read_chunk(self.fd, limit)
+
+    ## Return the number of bytes written, which can be less than the input size.
+    pub fn write(&mut self, bytes: &[u8]) -> Result[usize, IoError]:
+        return host.write_chunk(self.fd, bytes)
+
+    pub fn write_all(&mut self, bytes: &[u8]) -> Result[(), IoError]:
+        var at: usize = 0
+        while at < bytes.len():
+            let tail = bytes.get_range(at..bytes.len()).expect("remaining bytes")
+            at += self.write(tail)?
+        return Ok(())
+
+    pub fn seek(&mut self, offset: u64) -> Result[(), IoError]:
+        return host.seek(self.fd, offset)

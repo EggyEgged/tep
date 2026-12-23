@@ -107,21 +107,25 @@ impl State {
         let mut seen = Live::new();
         let mut todo: Vec<_> = live
             .iter()
-            .filter(|(id, _)| !self.origins[**id].is_empty())
-            .map(|(&id, &span)| (id, span))
+            .filter(|((id, _), _)| !self.origins[*id].is_empty())
+            .map(|(key, &span)| (key.clone(), span))
             .collect();
-        while let Some((id, span)) = todo.pop() {
-            if seen.contains_key(&id) {
+        while let Some((key, span)) = todo.pop() {
+            if seen.contains_key(&key) {
                 continue;
             }
-            seen.insert(id, span);
-            for origin in &self.origins[id] {
+            let (id, path) = &key;
+            for origin in &self.origins[*id] {
+                if !related(path, &origin.stored) {
+                    continue;
+                }
                 if let Root::Owner(owner) = origin.target.root
                     && !self.origins[owner].is_empty()
                 {
-                    todo.push((owner, span));
+                    todo.push(((owner, vec![]), span));
                 }
             }
+            seen.insert(key, span);
         }
         seen
     }

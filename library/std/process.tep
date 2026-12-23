@@ -1,0 +1,36 @@
+## Build an argument vector and synchronously run a program without a shell.
+pub struct Command:
+    program: String
+    args: Vec[String]
+    directory: String
+
+pub struct Output:
+    pub status: u64
+    pub stdout: Vec[u8]
+    pub stderr: Vec[u8]
+
+impl Command:
+    pub fn new(program: &str) -> Command:
+        return Command(program=String.from(program), args=[], directory=String.new())
+
+    pub fn arg(&mut self, value: &str):
+        self.args.push(String.from(value))
+
+    pub fn current_dir(&mut self, directory: &str):
+        self.directory = String.from(directory)
+
+    ## Inherit all three streams. A nonzero child status is still a successful wait.
+    pub fn status(&self) -> Result[u64, IoError]:
+        return host.status(&self.program, &self.args, &self.directory)
+
+    ## Capture raw stdout and stderr independently. Standard input is inherited.
+    pub fn output(&self) -> Result[Output, IoError]:
+        let (code, out, err) = host.output(&self.program, &self.args, &self.directory)?
+        return Ok(Output(status=code, stdout=out, stderr=err))
+
+impl Output:
+    pub fn stdout_text(&self) -> Result[String, IoError]:
+        return host.decode(&self.stdout)
+
+    pub fn stderr_text(&self) -> Result[String, IoError]:
+        return host.decode(&self.stderr)

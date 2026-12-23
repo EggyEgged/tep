@@ -1,0 +1,42 @@
+## SplitMix64 for reproducible simulation and testing. Not for secrets.
+pub struct Random:
+    state: u64
+
+pub fn seeded(seed: u64) -> Random:
+    return Random(state=seed)
+
+impl Random:
+    pub fn next_u64(&mut self) -> u64:
+        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15)
+        var z = self.state
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+        return z ^ (z >> 31)
+
+    pub fn boolean(&mut self) -> bool:
+        return self.next_u64() >> 63 != 0
+
+    pub fn fraction(&mut self) -> f64:
+        return (self.next_u64() >> 11).to_f64() / 9007199254740992.0
+
+    pub fn range(&mut self, low: u64, high: u64) -> u64:
+        core.mem.assert(low < high)
+        let width = high - low
+        let threshold = (u64.MAX - width + 1) % width
+        var x = self.next_u64()
+        while x < threshold:
+            x = self.next_u64()
+        return low + x % width
+
+    pub fn shuffle[T](&mut self, items: &mut Vec[T]):
+        var end = items.len()
+        while end > 1:
+            let i = self.range(0, end.truncate_u64()).truncate_usize()
+            end -= 1
+            items.swap_at(i, end)
+
+    pub fn choose['a, T](&mut self, items: &'a [T]) -> Option[&'a T]:
+        if items.is_empty():
+            return None
+        let i = self.range(0, items.len().truncate_u64()).truncate_usize()
+        return items.get(i)

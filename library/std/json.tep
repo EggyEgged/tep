@@ -1,0 +1,375 @@
+## An immutable JSON document. Nodes are stored in preorder with an exclusive
+## subtree end index. Member names occupy a string node before their value.
+struct Node:
+    begin: usize
+    end: usize
+    after: usize
+    token: u8
+    decoded: String
+
+pub struct Value:
+    source: String
+    nodes: Vec[Node]
+
+pub struct Error:
+    pub line: usize
+    pub column: usize
+    pub message: String
+
+struct Reader:
+    source: String
+    nodes: Vec[Node]
+    at: usize
+
+impl Reader:
+    fn peek(&self) -> u8:
+        if self.at >= self.source.len():
+            return 0
+        return self.source.bytes()[self.at]
+
+    fn spaces(&mut self):
+        while true:
+            let b = self.peek()
+            if b != 32 and b != 9 and b != 10 and b != 13:
+                return
+            self.at += 1
+
+    fn hex(&mut self) -> Result[u32, String]:
+        match self.source.get_range(self.at..self.at + 4):
+            case Some(part):
+                match part.parse_radix(16):
+                    case Ok(n):
+                        self.at += 4
+                        return Ok(n.truncate_u32())
+                    case Err(_):
+                        return Err(String.from("invalid hexadecimal escape"))
+            case None:
+                return Err(String.from("incomplete Unicode escape"))
+
+    fn escape(&mut self) -> Result[char, String]:
+        let b = self.peek()
+        if b == 0:
+            return Err(String.from("incomplete escape"))
+        self.at += 1
+        if b == 117:
+            var n = self.hex()?
+            if n >= 0xd800 and n <= 0xdbff:
+                if self.peek() != 92:
+                    return Err(String.from("expected low surrogate"))
+                self.at += 1
+                if self.peek() != 117:
+                    return Err(String.from("expected Unicode escape"))
+                self.at += 1
+                let low = self.hex()?
+                if low < 0xdc00 or low > 0xdfff:
+                    return Err(String.from("invalid low surrogate"))
+                n = 65536 + (n - 0xd800) * 1024 + (low - 0xdc00)
+            return char.from_u32(n).ok_or(String.from("invalid Unicode scalar"))
+        if b == 34 or b == 47 or b == 92:
+            return Ok(char.from_u32(u32.from(b)).expect("ASCII"))
+        if b == 110:
+            return Ok('\n')
+        if b == 114:
+            return Ok('\r')
+        if b == 116:
+            return Ok('\t')
+        if b == 98:
+            return Ok(char.from_u32(8).expect("backspace"))
+        if b == 102:
+            return Ok(char.from_u32(12).expect("form feed"))
+        self.at -= 1
+        return Err(String.from("unknown escape"))
+
+    fn quoted(&mut self) -> Result[String, String]:
+        self.at += 1
+        var start = self.at
+        var out = String.new()
+        while self.at < self.source.len():
+            let b = self.peek()
+            if b < 32:
+                return Err(String.from("control character in string"))
+            if b == 34 or b == 92:
+                out.push_str(self.source.get_range(start..self.at).expect("ASCII boundary"))
+                self.at += 1
+                if b == 34:
+                    return Ok(out)
+                out.push(self.escape()?)
+                start = self.at
+            else:
+                self.at += 1
+        return Err(String.from("unterminated string"))
+
+    fn digits(&mut self) -> Result[(), String]:
+        let start = self.at
+        while self.peek() >= 48 and self.peek() <= 57:
+            self.at += 1
+        if start == self.at:
+            return Err(String.from("expected decimal digit"))
+        return Ok(())
+
+    fn number(&mut self) -> Result[(), String]:
+        let start = self.at
+        if self.peek() == 45:
+            self.at += 1
+        if self.peek() == 48:
+            self.at += 1
+        else:
+            self.digits()?
+        if self.peek() == 46:
+            self.at += 1
+            self.digits()?
+        if self.peek() == 69 or self.peek() == 101:
+            self.at += 1
+            if self.peek() == 43 or self.peek() == 45:
+                self.at += 1
+            self.digits()?
+        let raw = self.source.get_range(start..self.at).expect("decimal")
+        if raw.parse_f64().is_none():
+            return Err(String.from("number outside finite f64 range"))
+        return Ok(())
+
+    fn literal(&mut self, word: &str) -> Result[(), String]:
+        for b in word.bytes():
+            if self.peek() != *b:
+                return Err(String.from("invalid literal"))
+            self.at += 1
+        return Ok(())
+
+    fn sequence(&mut self, object: bool, depth: usize) -> Result[(), String]:
+        var close: u8 = 93
+        if object:
+            close = 125
+        self.at += 1
+        self.spaces()
+        if self.peek() == close:
+            self.at += 1
+            return Ok(())
+        while true:
+            if object:
+                if self.peek() != 34:
+                    return Err(String.from("expected quoted member name"))
+                self.value(depth + 1)?
+                self.spaces()
+                if self.peek() != 58:
+                    return Err(String.from("expected ':'"))
+                self.at += 1
+                self.spaces()
+            self.value(depth + 1)?
+            self.spaces()
+            if self.peek() == close:
+                self.at += 1
+                return Ok(())
+            if self.peek() != 44:
+                return Err(String.from("expected comma or closing delimiter"))
+            self.at += 1
+            self.spaces()
+
+    fn value(&mut self, depth: usize) -> Result[(), String]:
+        let index = self.nodes.len()
+        if depth > 64 or index >= 100000:
+            return Err(String.from("JSON nesting or node limit exceeded"))
+        let b = self.peek()
+        self.nodes.push(Node(begin=self.at, end=0, after=0, token=b, decoded=String.new()))
+        if b == 34:
+            let decoded = self.quoted()?
+            self.nodes[index].decoded = decoded
+        elif b == 123 or b == 91:
+            self.sequence(b == 123, depth)?
+        elif b == 110:
+            self.literal("null")?
+        elif b == 116:
+            self.literal("true")?
+        elif b == 102:
+            self.literal("false")?
+        elif b == 45 or (b >= 48 and b <= 57):
+            self.number()?
+        else:
+            return Err(String.from("expected JSON value"))
+        self.nodes[index].end = self.at
+        let after = self.nodes.len()
+        self.nodes[index].after = after
+        return Ok(())
+
+    fn document(&mut self) -> Result[(), String]:
+        self.spaces()
+        self.value(0)?
+        self.spaces()
+        if self.at != self.source.len():
+            return Err(String.from("unexpected trailing input"))
+        return Ok(())
+
+pub fn parse(text: &str) -> Result[Value, Error]:
+    if text.len() > 4194304:
+        return Err(Error(line=1, column=1, message=String.from("input exceeds 4 MiB")))
+    var reader = Reader(source=String.from(text), nodes=[], at=0)
+    match reader.document():
+        case Ok(_):
+            return Ok(Value(source=reader.source, nodes=reader.nodes))
+        case Err(reason):
+            var line: usize = 1
+            var column: usize = 1
+            let bytes = text.bytes()
+            for i in 0..reader.at:
+                if bytes[i] == 10:
+                    line += 1
+                    column = 1
+                elif bytes[i] < 128 or bytes[i] >= 192:
+                    column += 1
+            return Err(Error(line=line, column=column, message=reason))
+
+impl Value:
+    fn raw(&self, i: usize) -> &str:
+        let node = &self.nodes[i]
+        return self.source.get_range(node.begin..node.end).expect("node boundary")
+
+    fn lookup(&self, key: &str) -> Option[usize]:
+        if self.nodes[0].token != 123:
+            return None
+        var found: Option[usize] = None
+        var i: usize = 1
+        while i < self.nodes.len():
+            if self.nodes[i].decoded.as_str() == key:
+                found = Some(i + 1)
+            i = self.nodes[i + 1].after
+        return found
+
+    pub fn get(&self, key: &str) -> Option[&str]:
+        match self.lookup(key):
+            case Some(i):
+                return Some(self.raw(i))
+            case None:
+                return None
+
+    pub fn get_str(&self, key: &str) -> Option[&str]:
+        match self.lookup(key):
+            case Some(i):
+                if self.nodes[i].token == 34:
+                    return Some(self.nodes[i].decoded.as_str())
+                return None
+            case None:
+                return None
+
+    pub fn at(&self, index: usize) -> Option[&str]:
+        if self.nodes[0].token != 91:
+            return None
+        var n: usize = 0
+        var i: usize = 1
+        while i < self.nodes.len():
+            if n == index:
+                return Some(self.raw(i))
+            i = self.nodes[i].after
+            n += 1
+        return None
+
+    fn emit(&self, i: usize, depth: usize, pretty: bool, out: &mut String):
+        let node = &self.nodes[i]
+        let object = node.token == 123
+        if not object and node.token != 91:
+            out.push_str(self.raw(i))
+            return
+        if object:
+            out.push('{')
+        else:
+            out.push('[')
+        var j = i + 1
+        while j < node.after:
+            if j != i + 1:
+                out.push(',')
+            if pretty:
+                out.push('\n')
+                for k in 0..depth + 1:
+                    out.push_str("  ")
+            if object:
+                out.push_str(self.raw(j))
+                out.push(':')
+                if pretty:
+                    out.push(' ')
+                j += 1
+            self.emit(j, depth + 1, pretty, out)
+            j = self.nodes[j].after
+        if pretty and node.after > i + 1:
+            out.push('\n')
+            for k in 0..depth:
+                out.push_str("  ")
+        if object:
+            out.push('}')
+        else:
+            out.push(']')
+
+    pub fn format(&self, pretty: bool) -> String:
+        var out = String.new()
+        self.emit(0, 0, pretty, &mut out)
+        return out
+
+    pub fn is_null(&self) -> bool:
+        return self.nodes[0].token == 110
+
+    pub fn as_str(&self) -> Option[&str]:
+        if self.nodes[0].token == 34:
+            return Some(self.nodes[0].decoded.as_str())
+        return None
+
+    pub fn as_bool(&self) -> Option[bool]:
+        return self.raw(0).parse_bool()
+
+    pub fn as_f64(&self) -> Option[f64]:
+        return self.raw(0).parse_f64()
+
+fn too_long() -> Error:
+    return Error(line=1, column=1, message=String.from("encoded value exceeds 4 MiB"))
+
+# Copy runs verbatim. Every escape boundary is an ASCII byte, so slicing
+# cannot cut through a multibyte UTF-8 scalar.
+fn quoted(text: &str, out: &mut String) -> Result[(), Error]:
+    let hex = "0123456789abcdef".bytes()
+    let bytes = text.bytes()
+    if text.len() > 4194304:
+        return Err(too_long())
+    out.push('"')
+    var start: usize = 0
+    for i in 0..bytes.len():
+        let b = bytes[i]
+        if b < 32 or b == 34 or b == 92:
+            out.push_str(text.get_range(start..i).expect("ASCII escape"))
+            if b == 34 or b == 92:
+                out.push('\\')
+                out.push(char.from_u32(u32.from(b)).expect("ASCII"))
+            else:
+                out.push_str("\\u00")
+                out.push(char.from_u32(u32.from(hex[usize.from(b / 16)])).expect("hex digit"))
+                out.push(char.from_u32(u32.from(hex[usize.from(b % 16)])).expect("hex digit"))
+            start = i + 1
+            if out.len() > 4194304:
+                return Err(too_long())
+    out.push_str(text.get_range(start..text.len()).expect("string suffix"))
+    out.push('"')
+    return Ok(())
+
+pub fn string(text: &str) -> Result[Value, Error]:
+    var out = String.new()
+    quoted(text, &mut out)?
+    return parse(&out)
+
+pub fn array(items: &[Value]) -> Result[Value, Error]:
+    var out = String.from("[")
+    for i in 0..items.len():
+        if i != 0:
+            out.push(',')
+        out.push_str(items[i].raw(0))
+        if out.len() > 4194304:
+            return Err(too_long())
+    out.push(']')
+    return parse(&out)
+
+pub fn object(entries: &[(String, Value)]) -> Result[Value, Error]:
+    var out = String.from("{")
+    for i in 0..entries.len():
+        if i != 0:
+            out.push(',')
+        quoted(&entries[i].0, &mut out)?
+        out.push(':')
+        out.push_str(entries[i].1.raw(0))
+        if out.len() > 4194304:
+            return Err(too_long())
+    out.push('}')
+    return parse(&out)

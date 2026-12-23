@@ -22,6 +22,8 @@ pub struct Config {
     pub pointer_width: u8,
     pub executable: bool,
     pub tests: bool,
+    pub packages: BTreeMap<usize, usize>,
+    pub library_files: std::collections::BTreeSet<usize>,
     pub names: BTreeMap<usize, BTreeMap<String, String>>,
 }
 impl Default for Config {
@@ -31,6 +33,8 @@ impl Default for Config {
             pointer_width: 64,
             executable: true,
             tests: false,
+            packages: BTreeMap::new(),
+            library_files: Default::default(),
             names: BTreeMap::new(),
         }
     }
@@ -55,7 +59,7 @@ pub struct World {
     pub items: BTreeMap<String, Item>,
     pub functions: BTreeMap<String, Signature>,
     pub intrinsics: BTreeMap<(usize, String), String>,
-    pub std_fs: BTreeMap<usize, String>,
+
     pub defs: BTreeMap<String, Definition>,
     pub methods: BTreeMap<String, Ty>,
 }
@@ -82,7 +86,7 @@ impl World {
             items: BTreeMap::new(),
             functions: BTreeMap::new(),
             intrinsics: BTreeMap::new(),
-            std_fs: BTreeMap::new(),
+
             defs: BTreeMap::new(),
             methods: BTreeMap::new(),
         };
@@ -132,7 +136,7 @@ impl World {
         );
         let (outcomes, errors) = tep_frontend::parser::frontend(&outcomes);
         assert!(errors.is_empty(), "invalid core outcomes {errors:?}");
-        impls.extend(outcomes.items);
+
         for item in module.items {
             let name = item.name.kind.clone();
             if let ItemKind::Import(path) = &item.kind
@@ -144,14 +148,27 @@ impl World {
                 continue;
             }
             if let ItemKind::Import(path) = &item.kind
-                && dotted(path) == "std.fs"
+                && matches!(dotted(path).as_str(), "std.fs" | "std.io" | "std.env")
             {
-                world.require(Layer::Std, item.span, "std.fs")?;
-                if world.std_fs.insert(item.span.file, name).is_some() {
+                let module = dotted(path);
+                world.require(Layer::Std, item.span, &module)?;
+                if module == "std.io" {
+                    world
+                        .config
+                        .names
+                        .entry(item.span.file)
+                        .or_default()
+                        .insert(format!("{name}.Error"), "IoError".into());
+                }
+                if world
+                    .intrinsics
+                    .insert((item.span.file, name), module)
+                    .is_some()
+                {
                     return Err(Diagnostic::new(
                         "E0202",
                         item.span,
-                        "duplicate filesystem import",
+                        "duplicate standard library import",
                     ));
                 }
                 continue;
@@ -186,7 +203,18 @@ impl World {
             world.items.insert(name, item);
         }
         world.collect_data()?;
-        world.collect_methods(impls)?;
+        if world.config.layer >= Layer::Alloc {
+            let source = tep_frontend::Source::new(
+                0,
+                "alloc/vec.tep",
+                include_str!("../../../library/alloc/vec.tep"),
+            );
+            let (vec_impls, errors) = tep_frontend::parser::frontend(&source);
+            assert!(errors.is_empty(), "invalid vector methods {errors:?}");
+            world.collect_methods(vec_impls.items, true)?;
+        }
+        world.collect_methods(outcomes.items, true)?;
+        world.collect_methods(impls, false)?;
         world.contracts()?;
         world.validate_records()?;
         for (name, item) in &world.items {
@@ -272,14 +300,15 @@ impl World {
                 );
             };
             if !sig.args.is_empty()
-                || !matches!(sig.output, Ty::Unit | Ty::I32)
+                || (!matches!(sig.output, Ty::Unit | Ty::I32)
+                    && sig.output != Ty::result(Ty::Unit, Ty::adt("IoError", vec![])))
                 || sig.unsafe_
                 || sig.export.is_some()
             {
                 return Err(Diagnostic::new(
                     "E0301",
                     sig.span,
-                    "invalid entry point, expected 'fn main()' or 'fn main() -> i32'",
+                    "invalid entry point, expected main returning (), i32 or Result[(), io.Error]",
                 ));
             }
         }
@@ -325,7 +354,14 @@ impl World {
         }
         let ty = match &t.kind {
             TypeKind::Path(path, args) => {
-                let name = self.canonical(&dotted(path), t.span);
+                // A lexical type parameter wins over a module declaration
+                // with the same spelling, including in prelude templates.
+                let raw = dotted(path);
+                let name = if params.contains_key(&raw) {
+                    raw
+                } else {
+                    self.canonical(&raw, t.span)
+                };
                 if self.config.layer == Layer::Core
                     && matches!(name.as_str(), "Vec" | "String" | "Box")
                 {
@@ -361,6 +397,10 @@ impl World {
                 if let Some(ty) = Ty::primitive(&name).or_else(|| params.get(&name).cloned()) {
                     count(0)?;
                     ty
+                } else if name == "IoError" {
+                    self.require(Layer::Std, t.span, "IoError")?;
+                    count(0)?;
+                    Ty::adt("IoError", vec![])
                 } else if matches!(name.as_str(), "String" | "Vec" | "Box") {
                     count(usize::from(name != "String"))?;
                     Ty::Adt(name, actuals)
@@ -485,7 +525,7 @@ impl World {
         ty.check_complexity(t.span)?;
         Ok(ty)
     }
-    fn collect_methods(&mut self, impls: Vec<Item>) -> DResult<()> {
+    fn collect_methods(&mut self, impls: Vec<Item>, builtin: bool) -> DResult<()> {
         for item in impls {
             let ItemKind::Impl {
                 interface,
@@ -501,6 +541,13 @@ impl World {
                 .map(|n| (n.clone(), Ty::Param(n.clone())))
                 .collect();
             let ty = self.value_with(target, &params)?;
+            if self.config.library_files.contains(&item.span.file)
+                && (ty.is_adt("String") || matches!(ty, Ty::Int(_)))
+                && let Some(interface) = interface
+            {
+                self.implement(interface, &ty, members, &item.params)?;
+                continue;
+            }
             let Ty::Adt(n, _) = &ty else {
                 return Err(Diagnostic::new(
                     "E0501",
@@ -508,7 +555,7 @@ impl World {
                     "expected a nominal implementing type",
                 ));
             };
-            if !self.defs.contains_key(n) {
+            if !self.defs.contains_key(n) && !(builtin && n == "Vec" && interface.is_none()) {
                 return Err(unknown(n, target.span));
             }
             let Ty::Adt(_, args) = &ty else {
@@ -531,12 +578,49 @@ impl World {
                     .label(*old, "previous implementation"));
                 }
             }
-            if args != &names.into_iter().map(Ty::Param).collect::<Vec<_>>()
-                || item.params.iter().any(|g| g.name.kind.starts_with('\''))
+            if !builtin && let Some(package) = self.config.packages.get(&item.span.file) {
+                let local = |key: &str| {
+                    !matches!(
+                        key,
+                        "Option"
+                            | "Result"
+                            | "RangeError"
+                            | "Ordering"
+                            | "ParseIntError"
+                            | "Iterator"
+                            | "IntoIterator"
+                            | "AllocError"
+                    ) && self
+                        .items
+                        .get(key)
+                        .is_some_and(|it| self.config.packages.get(&it.span.file) == Some(package))
+                };
+                let local_trait=interface.as_ref().is_some_and(|t|matches!(&t.kind,TypeKind::Path(path,_) if local(&self.canonical(&dotted(path),t.span))));
+                if !local(n) && !local_trait {
+                    return Err(Diagnostic::new(
+                        "E0502",
+                        target.span,
+                        "implementation must belong to the package defining the type or trait",
+                    ));
+                }
+            }
+            // A permutation of distinct variables still covers the entire
+            // nominal head. Index its bounds by receiver slot, not spelling.
+            let mut ordered = vec![];
+            let mut remaining: BTreeMap<_, _> =
+                item.params.iter().map(|g| (&g.name.kind, g)).collect();
+            for arg in args {
+                if let Ty::Param(key) = arg
+                    && let Some(g) = remaining.remove(key)
+                {
+                    ordered.push(g.clone());
+                }
+            }
+            if !remaining.is_empty() || ordered.len() != args.len() || ordered.len() != names.len()
             {
                 return Err(Diagnostic::unsupported(
                     target.span,
-                    "specialized or reordered implementation parameters",
+                    "specialized or repeated implementation parameters",
                 ));
             }
             if !args.is_empty()
@@ -610,7 +694,7 @@ impl World {
                     def.copy = true;
                     continue;
                 }
-                self.implement(interface, &ty, members, &item.params)?;
+                self.implement(interface, &ty, members, &ordered)?;
                 continue;
             }
             if members.is_empty() {

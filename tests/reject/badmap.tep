@@ -1,0 +1,7 @@
+import alloc.collections.HashMap
+fn main():
+    var map: HashMap[i32, i32] = HashMap.new()
+    let key = 1
+    let old = map.get(&key)
+    map.clear()
+    print(old.is_some())

@@ -1,0 +1,2 @@
+[workspace]
+members = ["calc", "csvstats", "jsonfmt", "life", "search", "server", "tasks", "wordfreq"]

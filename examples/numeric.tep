@@ -1,0 +1,17 @@
+import std.math
+import std.random
+
+fn main():
+    assert(math.is_nan(math.NAN))
+    assert(math.is_infinite(math.INFINITY))
+    assert(math.is_normal(math.PI))
+    assert(math.abs(math.sin(math.PI)) < 0.000001)
+    print(math.sqrt(144.0))
+    print(math.gcd(54, 24))
+    print(math.lcm(12, 15))
+    var rng = random.seeded(42)
+    print(rng.next_u64())
+    var values = [1, 2, 3, 4, 5]
+    rng.shuffle(&mut values)
+    print(rng.choose(&values).expect("nonempty"))
+    print(rng.range(9, 10))
