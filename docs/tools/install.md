@@ -1,4 +1,4 @@
-# Install the 0.8 development build
+# Install the 0.9 development build
 
 Use a trusted checkout or an archive you built locally. There is no public
 download service. The compiler embeds its standard library and runtime
@@ -16,7 +16,7 @@ The following commands run from the checkout and keep tep files under
 cargo build --release --locked -p tep
 export TEP_HOME="$PWD/target/my-tep"
 export XDG_CACHE_HOME="$PWD/target/my-cache"
-target/release/tep toolchain install 0.8.0-dev.1
+target/release/tep toolchain install 0.9.0-dev.1
 export PATH="$TEP_HOME/bin:$PATH"
 tep toolchain verify
 tep doctor
@@ -29,9 +29,9 @@ against your trusted build record, and unpack the archive. The adjacent
 checksum is useful for checking transfer errors. It is unsigned.
 
 ```sh
-sha256sum -c tep-0.8.0-dev.1-linux-x64.zip.sha256
-unzip tep-0.8.0-dev.1-linux-x64.zip
-./tep-0.8.0-dev.1-linux-x64/install.sh "$PWD/local-tep"
+sha256sum -c tep-0.9.0-dev.1-linux-x64.zip.sha256
+unzip tep-0.9.0-dev.1-linux-x64.zip
+./tep-0.9.0-dev.1-linux-x64/install.sh "$PWD/local-tep"
 ./local-tep/bin/tep doctor
 ```
 
@@ -73,7 +73,7 @@ tep toolchain list
 tep toolchain install experimental
 tep toolchain use experimental
 tep toolchain rollback
-tep toolchain use 0.8.0-dev.1 --project
+tep toolchain use 0.9.0-dev.1 --project
 tep toolchain remove experimental
 tep component list
 tep component add docs --from docs

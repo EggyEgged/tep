@@ -55,6 +55,10 @@ pub unsafe extern "C" fn apply(x: u8, cb: fn(i16) -> i32) -> i32:
         verify(&ir);
         assert!(ir.contains(&format!("target datalayout = \"{}\"", target.data_layout)));
         assert!(ir.contains(&format!("target triple = \"{}\"", target.llvm_triple)));
+        assert_eq!(
+            ir.contains("+strict-align"),
+            target.triple == "aarch64-unknown-none"
+        );
         let narrow = target.os != "windows" && (target.arch != "aarch64" || target.os == "macos");
         assert_eq!(
             ir.contains("declare signext i16 @transform(i8 zeroext"),
@@ -122,6 +126,8 @@ fn board_interrupt_abi() {
 fn target_cpu_features_are_explicit() {
     for (triple, cpu, feature) in [
         ("aarch64-unknown-linux-gnu", "neon", "+neon"),
+        ("aarch64-unknown-none", "baseline", "+strict-align"),
+        ("aarch64-unknown-none", "neon", "+strict-align,+neon"),
         ("wasm32-unknown-unknown", "simd128", "+simd128"),
         ("riscv64-unknown-linux-gnu", "rv64gcv", "+v"),
     ] {

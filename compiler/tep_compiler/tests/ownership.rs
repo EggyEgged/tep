@@ -656,3 +656,50 @@ fn static_storage_does_not_upgrade_shared_reborrows() {
         "fn keep(r: &'static mut i32) -> &'static mut i32:\n    return r\nfn use_it(r: &'static mut i32):\n    let p = keep(r)\n    *p = 1",
     ).unwrap();
 }
+
+#[test]
+fn reinitializing_one_local_preserves_adjacent_partial_moves() {
+    let source = format!(
+        "{RECORD}struct Pair:
+    a: Value
+    b: Value
+fn exercise(flag: bool):
+    var left = Pair(a=Value(n=1), b=Value(n=2))
+    var middle = Pair(a=Value(n=3), b=Value(n=4))
+    var right = Pair(a=Value(n=5), b=Value(n=6))
+    if flag:
+        drop(left.b)
+        drop(middle.a)
+        drop(right.a)
+    middle = Pair(a=Value(n=7), b=Value(n=8))
+    print(left.a.n + middle.a.n + right.b.n)
+"
+    );
+    checked(&source).unwrap();
+    for field in ["left.b", "right.a"] {
+        reject("E0401", &format!("{source}    print({field}.n)"));
+        checked(&format!(
+            "{source}    {field} = Value(n=9)\n    print({field}.n)"
+        ))
+        .unwrap();
+    }
+}
+
+#[test]
+fn back_edge_keeps_the_later_use_as_a_witness() {
+    let text = "fn update(flag: bool):
+    var n = 1
+    let view = &n
+    while flag:
+        print(*view)
+        n = 2
+";
+    let conflict = reject("E0410", text);
+    assert!(
+        conflict
+            .labels
+            .iter()
+            .any(|(span, _)| { text[span.start..span.end].contains("view") })
+    );
+    checked(&text.replace("n = 2", "n = 2\n        break")).unwrap();
+}

@@ -378,3 +378,44 @@ fn main():
         assert_eq!(child.stdout, out.stdout.as_bytes());
     }
 }
+
+#[test]
+fn push_spare_capacity_relocation_and_zero_stride() {
+    let (p, ir) = program(
+        "import core.ptr
+
+struct Ticket:
+    id: usize
+
+impl Drop for Ticket:
+    fn drop(&mut self):
+        print(self.id)
+
+fn main():
+    var tickets: Vec[Ticket] = Vec.with_capacity(2)
+    var units: Vec[()] = []
+    for i in 0..9:
+        units.push(())
+        tickets.push(Ticket(id=i))
+    assert(units.len() == 9 and tickets.len() == 9)
+    for i in 0..tickets.len():
+        assert(tickets[i].id == i)
+    print(tickets.capacity())
+    unsafe:
+        let base = ptr.allocate(2, 8)
+        assert(not base.is_null())
+        ptr.fill(base, 42, 1)
+        ptr.copy(ptr.add(base, 1), base, 1)
+        assert(ptr.read(ptr.add(base, 1)) == 42)
+        ptr.deallocate(base)
+",
+    );
+    assert!(ir.contains("@tep_rt_reserve("));
+    assert!(ir.contains("@llvm.memcpy.p0.p0.i64("));
+    let expected = interpret(&p, 100000).unwrap();
+    for mode in ["dev", "release"] {
+        let output = run(&ir, mode);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(output.stdout, expected.stdout.as_bytes());
+    }
+}

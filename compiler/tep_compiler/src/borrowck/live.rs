@@ -78,6 +78,12 @@ pub(crate) fn solve(world: &World, body: &Body) -> Vec<Vec<Live>> {
             if let Term::If(i, ..) | Term::Return(i) = block.term {
                 live.insert((i, vec![]), body.locals[i].span);
             }
+            // Backward transfer depends only on the fixed block and its exit
+            // liveness. Compare witness spans too, even though convergence
+            // depends only on the keys. The first visit has no saved exit.
+            if result[id].last() == Some(&live) {
+                continue;
+            }
             let mut points = vec![live.clone()];
             for stmt in block.stmts.iter().rev() {
                 before(world, body, stmt, &mut live);

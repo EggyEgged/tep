@@ -198,6 +198,13 @@ fn ty_at_region_path(world: &World, root: &Ty, path: &[usize]) -> Option<Ty> {
     Some(ty)
 }
 
+// Place orders by base first, then projection. A local is a valid vector
+// index, so base + 1 is representable, even for the final local. Restricting
+// searches to this interval preserves the first diagnostic witness.
+pub(super) fn local_places(base: Local) -> std::ops::Range<Place> {
+    Place::new(base)..Place::new(base + 1)
+}
+
 impl State {
     pub fn new(world: &World, body: &Body, sig: &crate::resolve::Signature) -> Self {
         let mut state = Self {
@@ -297,7 +304,9 @@ impl State {
     }
     pub fn mark_init(&mut self, world: &World, body: &Body, p: &Place) {
         if p.path.is_empty() {
-            self.missing.retain(|other, _| other.base != p.base);
+            self.missing
+                .extract_if(local_places(p.base), |_, _| true)
+                .for_each(drop);
             return;
         }
         if !p.path.iter().all(|x| matches!(x, Projection::Field(_))) {
@@ -315,7 +324,9 @@ impl State {
             }
             parent.path.push(proj.clone());
         }
-        self.missing.retain(|other, _| !prefix(p, other));
+        self.missing
+            .extract_if(local_places(p.base), |other, _| prefix(p, other))
+            .for_each(drop);
     }
 }
 pub(super) fn prefix(a: &Place, b: &Place) -> bool {

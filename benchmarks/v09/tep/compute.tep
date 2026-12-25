@@ -1,0 +1,435 @@
+# The harness passes nonnegative lengths bounded per workload in compute.py.
+# This external observer consumes initialized bytes without retaining pointers.
+import core.ptr
+import core.simd
+import std.memory
+
+extern "C" fn observe(data: *const u8, len: usize)
+
+fn sample(i: usize, seed: usize) -> usize:
+    return ((i * 1103515245 + seed * 12345) >> 11) & 65535
+
+fn doubles(n: usize, seed: usize) -> Vec[f64]:
+    var a: Vec[f64] = Vec.with_capacity(n)
+    for i in 0..n:
+        a.push(sample(i, seed).to_f64())
+    return a
+
+fn vectors(which: usize, n: usize, seed: usize) -> usize:
+    var a = doubles(n, seed)
+    let b = doubles(n, seed + 1)
+    var total = 0.0
+    if which == 2:
+        for i in 0..n:
+            a[i] += b[i]
+        if n > 0:
+            # Keep the materialized sum visible at ABI boundary.
+            unsafe:
+                let data: *const u8 = ptr.cast(a.as_ptr())
+                observe(data, n * 8)
+        for x in &a:
+            total += *x
+    else:
+        for i in 0..n:
+            total += a[i] * b[i]
+    return total.to_bits().truncate_usize()
+
+fn matrix(n: usize, seed: usize, transpose: bool) -> usize:
+    let a = doubles(n * n, seed)
+    var b = doubles(n * n, seed + 1)
+    if transpose:
+        for i in 0..n:
+            for j in 0..i:
+                let t = b[i * n + j]
+                b[i * n + j] = b[j * n + i]
+                b[j * n + i] = t
+    var total = 0.0
+    for i in 0..n:
+        for j in 0..n:
+            var cell = 0.0
+            if transpose:
+                for k in 0..n:
+                    cell += a[i * n + k] * b[j * n + k]
+            else:
+                for k in 0..n:
+                    cell += a[i * n + k] * b[k * n + j]
+            total += cell
+    return total.to_bits().truncate_usize()
+
+fn escape(cx: f64, cy: f64) -> usize:
+    var x = 0.0
+    var y = 0.0
+    for i in 0..48:
+        let xx = x * x
+        let yy = y * y
+        if xx + yy > 4.0:
+            return i.truncate_usize()
+        y = 2.0 * x * y + cy
+        x = xx - yy + cx
+    return 48
+
+fn numeric(which: usize, n: usize, seed: usize) -> usize:
+    if which == 0:
+        var x = seed
+        for _ in 0..n:
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            x ^= x >> 27
+        return x
+    if which == 1:
+        var x = seed.to_f64() / 65536.0
+        for _ in 0..n:
+            x = 3.875 * x * (1.0 - x)
+        return x.to_bits().truncate_usize()
+    if which == 2 or which == 3:
+        return vectors(which, n, seed)
+    if which == 4 or which == 32:
+        return matrix(n, seed, which == 32)
+    if which == 5:
+        var sum: usize = 0
+        for i in 0..n:
+            sum = sum.wrapping_add(sample(i, seed))
+        return sum
+    if which == 6:
+        var area = 0.0
+        if n != 0:
+            let dx = (1.0 + seed.to_f64() / 65536.0) / n.to_f64()
+            for i in 0..n:
+                let x = (i.to_f64() + 0.5) * dx
+                area += 4.0 / (1.0 + x * x)
+            area *= dx
+        return area.to_bits().truncate_usize()
+    if which == 7:
+        var total = 0.0
+        for i in 0..n:
+            let x = sample(i, seed).to_f64() / 65536.0
+            total += (((x - 2.0) * x + 3.0) * x - 4.0) * x + 5.0
+        return total.to_bits().truncate_usize()
+    if which == 8:
+        var hits: usize = 0
+        for j in 0..n:
+            let y = j.to_f64() * 2.5 / n.to_f64() - 1.25
+            for i in 0..n:
+                let x = (i.to_f64() + seed.to_f64() / 65536.0) * 3.0 / n.to_f64() - 2.0
+                hits += escape(x, y)
+        return hits
+    if which == 9:
+        var position = seed.to_f64() / 65536.0
+        var velocity = 0.0
+        for _ in 0..n:
+            velocity -= position * 0.001
+            position += velocity * 0.001
+        return position.to_bits().truncate_usize() ^ velocity.to_bits().truncate_usize()
+    var lanes: simd.U32x4 = [seed.truncate_u32(), 13, 31, 47]
+    for _ in 0..n:
+        lanes = simd.add(simd.mul(lanes, lanes), simd.shuffle(lanes, [1, 2, 3, 0]))
+    return usize.from(simd.sum(lanes))
+
+fn words(n: usize, seed: usize) -> Vec[usize]:
+    var a: Vec[usize] = Vec.with_capacity(n)
+    for i in 0..n:
+        a.push(sample(i, seed))
+    return a
+
+fn weighted(a: &[usize]) -> usize:
+    var total: usize = 0
+    for i in 0..a.len():
+        total += (i + 1) * a[i]
+    return total
+
+fn sift(a: &mut [usize], start: usize, stop: usize):
+    var root = start
+    while 2 * root + 1 < stop:
+        var child = 2 * root + 1
+        if child + 1 < stop and a[child] < a[child + 1]:
+            child += 1
+        if a[root] >= a[child]:
+            return
+        let t = a[root]
+        a[root] = a[child]
+        a[child] = t
+        root = child
+
+fn heapsort(n: usize, seed: usize) -> usize:
+    var a = words(n, seed)
+    var i = n / 2
+    while i > 0:
+        i -= 1
+        sift(&mut a, i, n)
+    var end = n
+    while end > 1:
+        end -= 1
+        let t = a[end]
+        a[end] = a[0]
+        a[0] = t
+        sift(&mut a, 0, end)
+    return weighted(&a)
+
+fn search(which: usize, n: usize, seed: usize) -> usize:
+    var a: Vec[usize] = Vec.with_capacity(n)
+    for i in 0..n:
+        a.push(2 * i)
+    var hits: usize = 0
+    let queries: usize = 64
+    for q in 0..queries:
+        var key = sample(q, seed) % (2 * n + 1)
+        if which == 31:
+            key |= 1
+        if which == 12:
+            var lo: usize = 0
+            var hi = n
+            while lo < hi:
+                let mid = lo + (hi - lo) / 2
+                if a[mid] < key:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo < n and a[lo] == key:
+                hits += lo + 1
+        else:
+            for i in 0..n:
+                if a[i] == key:
+                    hits += i + 1
+                    break
+    return hits
+
+fn bfs(n: usize, seed: usize) -> usize:
+    if n == 0:
+        return 0
+    var dist: Vec[usize] = Vec.with_capacity(n)
+    var queue: Vec[usize] = Vec.with_capacity(n)
+    for _ in 0..n:
+        dist.push(n)
+    queue.push(0)
+    dist[0] = 0
+    var head: usize = 0
+    while head < queue.len():
+        let u = queue[head]
+        head += 1
+        let neighbors: [usize; 2] = [(u + 1) % n, sample(u, seed) % n]
+        for v in &neighbors:
+            if dist[*v] == n:
+                dist[*v] = dist[u] + 1
+                queue.push(*v)
+    return weighted(&dist)
+
+fn shortest(n: usize, seed: usize) -> usize:
+    # A weighted DAG with edges to the next vertex and the fifth successor.
+    var dist: Vec[usize] = Vec.with_capacity(n + 1)
+    dist.push(0)
+    for i in 1..=n:
+        var best = dist[i - 1] + 1 + sample(i, seed) % 11
+        if i >= 5:
+            let other = dist[i - 5] + 1 + sample(i, seed + 1) % 23
+            if other < best:
+                best = other
+        dist.push(best)
+    return dist[n]
+
+fn visit(a: &[usize], i: usize, depth: usize) -> usize:
+    if i >= a.len():
+        return 0
+    return a[i] * depth + visit(a, i * 2 + 1, depth + 1) + visit(a, i * 2 + 2, depth + 1)
+
+fn text(n: usize, seed: usize) -> Vec[u8]:
+    var a: Vec[u8] = Vec.with_capacity(n)
+    for i in 0..n:
+        a.push((97 + sample(i * i, seed) % 4).truncate_u8())
+    return a
+
+fn count_matches(n: usize, seed: usize) -> usize:
+    let a = text(n, seed)
+    var total: usize = 0
+    var i: usize = 0
+    while i + 4 <= n:
+        if a[i] == 97 and a[i + 1] == 98 and a[i + 2] == 99 and a[i + 3] == 100:
+            total += 1
+        i += 1
+    return total
+
+fn edit_distance(n: usize, seed: usize) -> usize:
+    let a = text(n, seed)
+    let b = text(n, seed + 113)
+    var row: Vec[usize] = Vec.with_capacity(n + 1)
+    for i in 0..=n:
+        row.push(i)
+    for i in 1..=n:
+        var prev = row[0]
+        row[0] = i
+        for j in 1..=n:
+            let old = row[j]
+            var cost = prev
+            if a[i - 1] != b[j - 1]:
+                cost += 1
+            if old + 1 < cost:
+                cost = old + 1
+            if row[j - 1] + 1 < cost:
+                cost = row[j - 1] + 1
+            row[j] = cost
+            prev = old
+    return row[n]
+
+fn filtering(n: usize, seed: usize) -> usize:
+    var a = words(n, seed)
+    a.retain(|x| *x < 32768)
+    return weighted(&a)
+
+fn publish(a: &[u8]):
+    if a.len() > 0:
+        unsafe:
+            observe(a.as_ptr(), a.len())
+
+fn allocations(n: usize, seed: usize, capacity: usize) -> usize:
+    var sum: usize = 0
+    for i in 0..n:
+        var block: Vec[u8] = Vec.with_capacity(capacity)
+        block.push(sample(i, seed).truncate_u8())
+        publish(&block)
+        sum += usize.from(block[0])
+    return sum
+
+fn growing(n: usize, seed: usize) -> usize:
+    var a: Vec[u8] = []
+    for i in 0..n:
+        a.push(sample(i, seed).truncate_u8())
+    publish(&a)
+    var total: usize = 0
+    for x in &a:
+        total += usize.from(*x)
+    return total
+
+fn arena(n: usize, seed: usize) -> usize:
+    if n == 0:
+        return 0
+    var a = memory.Arena.new(n * 16, 8).expect("space")
+    for i in 0..n:
+        let slot = a.reserve(16, 8).expect("slot")
+        assert(a.write(slot, sample(i, seed).truncate_u8()))
+    var total: usize = 0
+    for j in 0..(n * 16):
+        total += usize.from(a.get(j).expect("initialized"))
+    return total
+
+fn transfer(n: usize, seed: usize, copying: bool) -> usize:
+    if n == 0:
+        return 0
+    let out = ptr.allocate(n, 8)
+    assert(not out.is_null())
+    var sum: usize = 0
+    # All buffers are disjoint, live and at least n bytes long. Only publish
+    # initialized data. No borrowed address outlives the enclosing allocation.
+    unsafe:
+        let destination: *const u8 = ptr.cast(out)
+        let rounds: usize = 8
+        if copying:
+            let src = ptr.allocate(n, 8)
+            assert(not src.is_null())
+            let input: *const u8 = ptr.cast(src)
+            ptr.fill(src, seed.truncate_u8(), n)
+            observe(input, n)
+            for i in 0..rounds:
+                ptr.copy(out, input, n)
+                observe(destination, n)
+                sum += usize.from(ptr.read(ptr.add(out, i % n)))
+            ptr.deallocate(src)
+        else:
+            for i in 0..rounds:
+                ptr.fill(out, (seed + i).truncate_u8(), n)
+                observe(destination, n)
+                sum += usize.from(ptr.read(ptr.add(out, i % n)))
+        ptr.deallocate(out)
+    return sum
+
+fn access(which: usize, n: usize, seed: usize) -> usize:
+    if n == 0:
+        return 0
+    var links: Vec[usize] = Vec.with_capacity(n)
+    for i in 0..n:
+        links.push(i)
+    var state = seed
+    # Sattolo's algorithm produces one cycle, including non-power-of-two n.
+    var end = n - 1
+    while end > 0:
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let j = state % end
+        let t = links[end]
+        links[end] = links[j]
+        links[j] = t
+        end -= 1
+    var sum: usize = 0
+    var p = seed % n
+    let scans: usize = 16
+    for scan in 0..scans:
+        for i in 0..n:
+            if which == 26:
+                p = links[i]
+            elif which == 27:
+                p = links[links[i]]
+            else:
+                p = links[p]
+            sum = sum.wrapping_add((scan * n + i + 1).wrapping_mul(p))
+    return sum
+
+fn histogram(n: usize, seed: usize) -> usize:
+    var bins: [u8; 256] = [0; 256]
+    for i in 0..n:
+        let index = sample(i, seed) & 255
+        bins[index] = bins[index].wrapping_add(1)
+    publish(&bins)
+    var total: usize = 0
+    for j in 0..bins.len():
+        total += (j + 1) * usize.from(bins[j])
+    return total
+
+fn churn(n: usize, seed: usize) -> usize:
+    var blocks: Vec[Vec[u8]] = Vec.with_capacity(n)
+    for i in 0..n:
+        var block: Vec[u8] = Vec.with_capacity(32 + sample(i, seed) % 480)
+        block.push(sample(i, seed).truncate_u8())
+        publish(&block)
+        blocks.push(block)
+    for i in (0..n).step_by(2):
+        var next: Vec[u8] = Vec.with_capacity(512 + sample(i, seed) % 512)
+        next.push(sample(i, seed + 1).truncate_u8())
+        publish(&next)
+        blocks[i] = next
+    var sum: usize = 0
+    for block in &blocks:
+        sum += usize.from(block[0])
+    return sum
+
+@export("compute")
+pub extern "C" fn compute(which: usize, n: usize, seed: usize) -> usize:
+    if which <= 10 or which == 32:
+        return numeric(which, n, seed)
+    if which == 11:
+        return heapsort(n, seed)
+    if which == 12 or which == 13 or which == 31:
+        return search(which, n, seed)
+    if which == 14:
+        return bfs(n, seed)
+    if which == 15:
+        return shortest(n, seed)
+    if which == 16:
+        let tree = words(n, seed)
+        return visit(&tree, 0, 1)
+    if which == 17:
+        return count_matches(n, seed)
+    if which == 18:
+        return edit_distance(n, seed)
+    if which == 19:
+        return filtering(n, seed)
+    if which == 20:
+        return allocations(n, seed, 32)
+    if which == 21:
+        return allocations(n, seed, 262144)
+    if which == 22:
+        return growing(n, seed)
+    if which == 23:
+        return arena(n, seed)
+    if which == 24 or which == 25:
+        return transfer(n, seed, which == 24)
+    if which < 29:
+        return access(which, n, seed)
+    if which == 29:
+        return histogram(n, seed)
+    return churn(n, seed)

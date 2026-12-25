@@ -318,6 +318,7 @@ impl Toolchain {
                                 "-x",
                                 "c",
                             ])
+                            .args((t.arch == "aarch64").then_some("-mstrict-align"))
                             .arg(src)
                             .arg("-o")
                             .arg(&obj),

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### 0.9.0-dev.1 · performance baselines
+
+- Limited ownership searches to paths with the same local and reused
+  backward liveness results for unchanged exits.
+- Lowered vector push and borrowed string append to a capacity check,
+  checked growth when needed and a typed or byte-counted copy.
+- Reused vacant hash slots below the growth threshold, filtered UTF-8
+  search candidates and shared splitting logic. Short decimal fields
+  use local storage for the terminator during native parsing.
+- Added a [benchmark suite](benchmarks/v09/README.md), archived trials,
+  [individual comparisons](benchmarks/v09/reports/linux-x64-dev1/REPORT.md)
+  and [performance roadmap](docs/performance/OPTIMIZATION_PLAN.md).
+  Results apply to the recorded datasets and host.
+
 ### 0.8.0-dev.1 · experimental developer ecosystem
 
 - Added a [local registry](docs/tools/packages.md), named sources, Git

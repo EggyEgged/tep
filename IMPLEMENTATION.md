@@ -10,6 +10,48 @@ Use stable Rust with Cargo, rustfmt and Clippy. The initial host is x86-64 Linux
 Clang/LLVM 23 and a system C toolchain. Use `cargo test --workspace --locked` as the
 workspace test command. Keep new code formatted and add a regression test for each fix.
 
+## 0.9.0-dev.1 performance work
+
+The development compiler keeps edition 1, checked arithmetic and the existing
+native and interpreter contracts. See the [measurements](docs/performance/RESULTS.md)
+and [reproduction guide](benchmarks/v09/README.md). The following invariants
+matter when modifying these paths.
+
+- `Place` sorts by local before projection. `borrowck/state.rs` uses the
+  half-open interval from a bare local to its successor. A local indexes
+  an existing vector, so that successor is representable. The interval
+  retains the original ordering of conflicting witnesses. The existing
+  projection and overlapping-storage logic still decides conflicts.
+  `borrowck/live.rs` reuses a backward transfer only after an earlier
+  visit and equality of all exit paths **and witness spans**. A changed
+  exit recomputes the entire block, including loops.
+- In `tep_llvm/src/emit/alloc.rs`, owned buffers maintain `len <= cap`.
+  Comparing the incoming count against `cap - len` avoids overflow. A
+  successful reserve retains the old length and may relocate the buffer,
+  so data is loaded after both paths join. The input item occupies a
+  separate local. Safe borrowing excludes aliasing a mutable destination
+  with a borrowed input. The shared memcpy intrinsic copies one full
+  element stride or the UTF-8 byte length. Only then does the length
+  increase. Zero-size items still transfer ownership. Growth failures,
+  fallible pushes and destruction retain their existing paths.
+- `HashMap.insert` uses its first vacant slot directly when the next size
+  fits the existing three-quarter load bound. Rehash invalidates the
+  probe. Replacements keep the original key. A nonempty UTF-8 pattern
+  starts with a leading byte. Mismatches can skip range construction,
+  a one-byte match is ASCII, and longer matches still check the range.
+  Empty delimiters use the original scalar boundaries.
+- The native decimal parser checks the alphabet before attaching a
+  terminator. At most 63 input bytes fit in the local 64-byte array.
+  Longer inputs keep the fallible heap allocation. Both paths use the
+  same C locale, end-pointer and finiteness checks. No global locale is
+  changed.
+
+Bare AArch64 can run before MMU setup. Combining two adjacent eight-byte
+fields into an unaligned 16-byte load caused a data abort during the QEMU
+heap test. The backend requests `+strict-align` for that target, including
+when NEON is enabled. It passes `-mstrict-align` to the corresponding board
+C builds. Hosted AArch64 keeps its existing policy.
+
 ## 0.8.0-dev.1 developer ecosystem
 
 The [checkpoint report](PROGRESS.md#08-checkpoint) records validation and

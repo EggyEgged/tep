@@ -1,0 +1,360 @@
+import alloc.collections.BinaryHeap
+import alloc.collections.Deque
+import alloc.collections.HashMap
+import alloc.collections.HashSet
+import alloc.collections.TreeMap
+import alloc.collections.TreeSet
+import std.csv
+import std.json
+
+fn sample(i: usize, seed: usize) -> usize:
+    return ((i + seed) * 48271) % 65521
+
+fn key(i: usize, seed: usize) -> usize:
+    return (i * 2654435761) ^ seed
+
+fn vector(which: usize, n: usize, seed: usize) -> usize:
+    var cap: usize = 0
+    if which != 0:
+        cap = n
+    var v: Vec[usize] = Vec.with_capacity(cap)
+    for i in 0..n:
+        v.push(sample(i, seed))
+    var total: usize = 0
+    if which == 2:
+        for x in v:
+            total += x
+    else:
+        for x in &v:
+            total += *x
+    return total
+
+fn table(remove: bool, n: usize, seed: usize) -> usize:
+    var map: HashMap[usize, usize] = HashMap.with_capacity(n)
+    for i in 0..n:
+        let _ = map.insert(key(i, seed), sample(i, seed))
+    var total: usize = 0
+    if remove:
+        for i in 0..n:
+            let k = key(i, seed)
+            total += map.remove(&k).expect("key")
+        assert(map.is_empty())
+    else:
+        for i in 0..n:
+            let k = key(i, seed)
+            total += *map.get(&k).expect("key")
+    return total
+
+fn membership(n: usize, seed: usize) -> usize:
+    var keys: HashSet[usize] = HashSet.with_capacity(n)
+    for i in 0..n:
+        let _ = keys.insert(key(i, seed))
+    var hits: usize = 0
+    for i in 0..n * 2:
+        let k = key(i, seed)
+        if keys.contains(&k):
+            hits += 1
+    return hits
+
+fn tree(which: usize, n: usize, seed: usize) -> usize:
+    var total: usize = 0
+    if which == 6:
+        var map: TreeMap[usize, usize] = TreeMap.new()
+        for i in 0..n:
+            let _ = map.insert(key(i, seed), sample(i, seed))
+        for i in 0..n:
+            let k = key(i, seed)
+            total += *map.get(&k).expect("key")
+    else:
+        var keys: TreeSet[usize] = TreeSet.new()
+        for i in 0..n:
+            let _ = keys.insert(key(i, seed))
+        for i in 0..n * 2:
+            let k = key(i, seed)
+            if keys.contains(&k):
+                total += 1
+    return total
+
+fn deque(n: usize, seed: usize) -> usize:
+    var q: Deque[usize] = Deque.with_capacity(n)
+    for i in 0..n:
+        if i % 2 == 0:
+            q.push_front(sample(i, seed))
+        else:
+            q.push_back(sample(i, seed))
+    var total: usize = 0
+    for i in 0..n:
+        total += (i + 1) * q.pop_front().expect("front")
+    return total
+
+fn heap(n: usize, seed: usize) -> usize:
+    var q: BinaryHeap[usize] = BinaryHeap.new()
+    for i in 0..n:
+        q.push(sample(i, seed))
+    var total: usize = 0
+    for i in 0..n:
+        total += (i + 1) * q.pop().expect("top")
+    return total
+
+fn distinct(n: usize, seed: usize) -> usize:
+    var v: Vec[usize] = Vec.with_capacity(n)
+    for i in 0..n:
+        v.push(sample(i, seed) % 503)
+    v.sort_unstable()
+    v.dedup()
+    var total: usize = 0
+    for i in 0..v.len():
+        total += (i + 1) * (v[i] + 1)
+    return total
+
+fn mix(x: usize, delta: usize) -> usize:
+    return (x ^ (x >> 14)).wrapping_mul(33).wrapping_add(delta)
+
+fn first(x: usize) -> usize:
+    return mix(x, 17)
+
+fn second(x: usize) -> usize:
+    return mix(x, 31)
+
+trait Step:
+    fn apply(&self, x: usize) -> usize
+
+struct Offset:
+    delta: usize
+
+struct Twice:
+    delta: usize
+
+impl Step for Offset:
+    fn apply(&self, x: usize) -> usize:
+        return mix(x, self.delta)
+
+impl Step for Twice:
+    fn apply(&self, x: usize) -> usize:
+        return mix(x, self.delta * 2)
+
+fn specialized[T: Step](op: T, n: usize, seed: usize) -> usize:
+    var x = seed
+    for _ in 0..n:
+        x = op.apply(x)
+    return x
+
+fn virtual_loop(op: &dyn Step, n: usize, seed: usize) -> usize:
+    var x = seed
+    for _ in 0..n:
+        x = op.apply(x)
+    return x
+
+fn calls(which: usize, n: usize, seed: usize) -> usize:
+    var x = seed
+    if which == 11:
+        for _ in 0..n:
+            x = first(x)
+    elif which == 12:
+        var f = first
+        if seed % 2 == 0:
+            f = second
+        for _ in 0..n:
+            x = f(x)
+    elif which == 13:
+        return specialized(Offset(delta=seed), n, seed)
+    elif which == 14:
+        let a = Offset(delta=seed)
+        let b = Twice(delta=seed)
+        var op: &dyn Step = &a
+        if seed % 2 == 0:
+            op = &b
+        return virtual_loop(op, n, seed)
+    else:
+        let apply = |v| mix(v, seed)
+        for _ in 0..n:
+            x = apply(x)
+    return x
+
+fn fused(n: usize, seed: usize) -> usize:
+    return RangeIter.new(0, n).into_iter().map(|i| sample(i, seed)).filter(|v| *v % 2 == 0).map(|v| v * 3 + 1).sum()
+
+fn stored(n: usize, seed: usize) -> usize:
+    let values = RangeIter.new(0, n).into_iter().map(|i| sample(i, seed))
+    let evens = values.filter(|v| *v % 2 == 0)
+    let mapped = evens.map(|v| v * 3 + 1)
+    var total: usize = 0
+    for v in mapped:
+        total += v
+    return total
+
+enum Event:
+    Single(usize)
+    Pair(usize, usize)
+    Skip
+
+fn event(x: usize) -> Event:
+    if x % 3 == 0:
+        return Event.Single(x)
+    if x % 3 == 1:
+        return Event.Pair(x, x % 11)
+    return Event.Skip
+
+fn events(n: usize, seed: usize) -> usize:
+    var total: usize = 0
+    for i in 0..n:
+        match event(sample(i, seed)):
+            case Event.Single(x):
+                total += x
+            case Event.Pair(x, y):
+                total += x * y
+            case Event.Skip:
+                pass
+    return total
+
+fn select(x: usize) -> Option[usize]:
+    if x % 7 == 0:
+        return None
+    return Some(x)
+
+fn transform(x: usize) -> Result[usize, usize]:
+    let value = select(x).ok_or(3)?
+    return Ok(value * 2)
+
+fn outcomes(n: usize, seed: usize) -> usize:
+    var total: usize = 0
+    for i in 0..n:
+        match transform(sample(i, seed)):
+            case Ok(value):
+                total += value
+            case Err(code):
+                total += code
+    return total
+
+struct Ticket:
+    value: usize
+
+impl Drop for Ticket:
+    fn drop(&mut self):
+        assert(self.value < 65521)
+
+fn owners(n: usize, seed: usize) -> usize:
+    var boxes: Vec[Box[Ticket]] = Vec.with_capacity(n)
+    for i in 0..n:
+        boxes.push(Box.new(Ticket(value=sample(i, seed))))
+    var total: usize = 0
+    for item in boxes:
+        total += item.value
+    return total
+
+fn checksum(text: &str) -> usize:
+    var total: usize = 0
+    let bytes = text.bytes()
+    for i in 0..bytes.len():
+        total += (i + 1) * usize.from(bytes[i])
+    return total
+
+fn piece(i: usize) -> &str:
+    if i % 2 == 0:
+        return "abλ,"
+    return "xy🐍,"
+
+fn text_work(which: usize, n: usize, seed: usize) -> usize:
+    if which == 25:
+        var raw: Vec[u8] = Vec.with_capacity(n * 7)
+        for i in 0..n:
+            raw.extend_from_slice(piece(seed + i).bytes())
+        let valid = String.from_utf8(raw).expect("UTF-8")
+        return checksum(valid.as_str())
+    var s = String.new()
+    for i in 0..n:
+        s.push_str(piece(seed + i))
+    if which == 22:
+        s.push_str("::")
+        return s.find("::").expect("suffix")
+    if which == 23:
+        let parts = s.split(",")
+        var total: usize = 0
+        for i in 0..parts.len():
+            total += (i + 1) * (parts[i].len() + 1)
+        return total
+    if which == 24:
+        let replaced = s.replace(",", "||")
+        return checksum(replaced.as_str())
+    return checksum(s.as_str())
+
+fn format_rows(n: usize, seed: usize) -> usize:
+    var total: usize = 0
+    for i in 0..n:
+        let line = f"{i}:{seed};"
+        total += checksum(line.as_str())
+    return total
+
+fn parse_numbers(which: usize, n: usize, seed: usize) -> usize:
+    let ints: [&str; 8] = ["0", "852", "19", "12345", "78281", "99", "651", "96"]
+    let reals: [&str; 8] = ["0.125", "8.25e2", "19.5", "12345.0", "78.25", "99.5", "651.25", "96.75"]
+    var total: usize = 0
+    if which == 27:
+        for i in 0..n:
+            total += ints[sample(i, seed) % 8].parse_usize().expect("integer")
+    else:
+        for i in 0..n:
+            let x = reals[sample(i, seed) % 8].parse_f64().expect("decimal")
+            total += usize.try_from((x * 8.0).trunc_i32().expect("small")).expect("positive")
+    return total
+
+fn json_roundtrip(n: usize, seed: usize) -> usize:
+    let ints: [&str; 8] = ["0", "852", "19", "12345", "78281", "99", "651", "96"]
+    var raw = String.from("[")
+    for i in 0..n:
+        if i > 0:
+            raw.push_str(", ")
+        raw.push_str(ints[sample(i, seed) % 8])
+    raw.push(']')
+    let values: Vec[usize] = json.decode(raw.as_str()).expect("integers")
+    let packed = json.encode(&values).expect("compact")
+    return checksum(packed.as_str())
+
+fn csv_roundtrip(n: usize, seed: usize) -> usize:
+    var raw = String.new()
+    for i in 0..n:
+        if (i + seed) % 2 == 0:
+            raw.push_str("a,\"b,b\",é\r\n")
+        else:
+            raw.push_str("α,\"a\"\"x\",9\r\n")
+    let rows = csv.parse(raw.as_str()).expect("table")
+    let packed = csv.write(&rows)
+    return checksum(packed.as_str())
+
+@export("library")
+pub extern "C" fn library(which: usize, n: usize, seed: usize) -> usize:
+    if which <= 2:
+        return vector(which, n, seed)
+    if which <= 4:
+        return table(which == 4, n, seed)
+    if which == 5:
+        return membership(n, seed)
+    if which <= 7:
+        return tree(which, n, seed)
+    if which == 8:
+        return deque(n, seed)
+    if which == 9:
+        return heap(n, seed)
+    if which == 10:
+        return distinct(n, seed)
+    if which <= 15:
+        return calls(which, n, seed)
+    if which == 16:
+        return fused(n, seed)
+    if which == 17:
+        return stored(n, seed)
+    if which == 18:
+        return events(n, seed)
+    if which == 19:
+        return outcomes(n, seed)
+    if which == 20:
+        return owners(n, seed)
+    if which <= 25:
+        return text_work(which, n, seed)
+    if which == 26:
+        return format_rows(n, seed)
+    if which <= 28:
+        return parse_numbers(which, n, seed)
+    if which == 29:
+        return json_roundtrip(n, seed)
+    return csv_roundtrip(n, seed)

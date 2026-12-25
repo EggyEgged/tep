@@ -1,5 +1,12 @@
 use super::*;
 
+// Tie the copy size to the capacity increment. A typed item always advances
+// one slot, whereas a borrowed UTF-8 span occupies its length in bytes.
+enum Push<'a> {
+    Item(&'a Ty),
+    Text(&'a str),
+}
+
 impl Emitter<'_> {
     // Emit stack slots once per invocation, even when the expression appears in a loop.
     pub(super) fn scratch(&mut self, ty: &str) -> String {
@@ -38,6 +45,49 @@ impl Emitter<'_> {
             "call {int_result} @tep_rt_append(ptr {slot}, ptr {source}, {word} {len}, {word} {stride})"
         ));
         self.alloc_check(&ok, span)
+    }
+    // A buffer owns independent storage for cap elements. Reserve is the same
+    // checked grow used by tep_rt_append and leaves len unchanged. Either
+    // branch proves len + count fits. Reload data after a possible relocation.
+    fn push(&mut self, buffer: &str, src: &str, input: Push<'_>, span: Span) {
+        let word = self.word();
+        let int_result = self.runtime_result("i32");
+        let buf = self.ty(&Ty::string());
+        let (ty, count) = match input {
+            Push::Item(ty) => (ty, "1"),
+            Push::Text(len) => (&Ty::U8, len),
+        };
+        let stride = self.stride(ty);
+        let bytes = match input {
+            Push::Item(_) => stride.as_str(),
+            Push::Text(len) => len,
+        };
+        let len_ptr = self.reg(format!("getelementptr {buf}, ptr {buffer}, i32 0, i32 1"));
+        let cap_ptr = self.reg(format!("getelementptr {buf}, ptr {buffer}, i32 0, i32 2"));
+        let len = self.reg(format!("load {word}, ptr {len_ptr}"));
+        let cap = self.reg(format!("load {word}, ptr {cap_ptr}"));
+        let spare = self.reg(format!("sub {word} {cap}, {len}"));
+        let room = self.reg(format!("icmp ule {word} {count}, {spare}"));
+        let id = self.id();
+        self.line(format!("  br i1 {room}, label %push{id}, label %grow{id}"));
+        self.line(format!("grow{id}:"));
+        self.declare(format!("{int_result} @tep_rt_reserve(ptr, {word}, {word})"));
+        let ok = self.reg(format!(
+            "call {int_result} @tep_rt_reserve(ptr {buffer}, {word} {count}, {word} {stride})"
+        ));
+        self.alloc_check(&ok, span);
+        self.line(format!("  br label %push{id}"));
+        self.line(format!("push{id}:"));
+        let data = self.reg(format!("load ptr, ptr {buffer}"));
+        let dst = self.reg(format!(
+            "getelementptr {}, ptr {data}, {word} {len}",
+            self.ty(ty)
+        ));
+        // Preserve the byte copy of the independent input slot, including
+        // padding. A zero stride consumes ownership without touching data.
+        self.copy_bytes(&dst, src, bytes);
+        let next = self.reg(format!("add {word} {len}, {count}"));
+        self.line(format!("  store {word} {next}, ptr {len_ptr}"));
     }
     pub(super) fn vec_literal(&mut self, t: &Ty, args: &[Local], span: Span) -> String {
         let slot = self.buffer(t, &args.len().to_string(), span);
@@ -151,10 +201,12 @@ impl Emitter<'_> {
                     "select i1 {failed}, {ty} {error}, {ty} zeroinitializer"
                 )));
             }
-            Builtin::Push => {
-                let stride = self.stride(body.ty(args[1]));
-                self.append(x, &format!("%l{}", args[1]), "1", &stride, span)
-            }
+            Builtin::Push => self.push(
+                x,
+                &format!("%l{}", args[1]),
+                Push::Item(body.ty(args[1])),
+                span,
+            ),
             Builtin::PushChar => {
                 let ch = self.load(body, args[1]);
                 self.declare(format!("{int_result} @tep_rt_push_char(ptr, {int_arg})"));
@@ -166,7 +218,7 @@ impl Emitter<'_> {
             Builtin::PushStr => {
                 let text = self.load(body, args[1]);
                 let (ptr, len) = self.view(&text);
-                self.append(x, &ptr, &len, "1", span)
+                self.push(x, &ptr, Push::Text(&len), span)
             }
             Builtin::Capacity => {
                 let p = self.reg(format!(

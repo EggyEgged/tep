@@ -43,7 +43,9 @@ def package(profile):
             relative = doc.relative_to(root)
             if 'build' in relative.parts or doc.is_symlink() or not doc.is_file():
                 continue
-            if doc.suffix in {'.md', '.tep', '.toml', '.lock', '.txt', '.mjs', '.js',
+            bench_source = (relative.parts[:2] == ('benchmarks', 'v09')
+                            and doc.suffix in {'.py', '.rs', '.csv', '.gz'})
+            if bench_source or doc.suffix in {'.md', '.tep', '.toml', '.lock', '.txt', '.mjs', '.js',
                               '.c', '.h', '.S', '.s', '.ld', '.cfg', '.json', '.html'}:
                 entries['handbook/' + str(relative)] = doc
     for item in ('editors/vscode/README.md', 'tools/tep/src/printers.py', 'editors/tep.tmLanguage.json'):

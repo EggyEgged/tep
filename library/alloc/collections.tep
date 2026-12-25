@@ -386,6 +386,12 @@ impl[K: Eq + Hash, V] HashMap[K, V]:
                         case Slot.Empty:
                             panic("occupied slot missing")
                 if empty:
+                    # The first vacancy is final unless reserve would resize.
+                    # Only a resize invalidates this probe sequence.
+                    if self.size < cap - cap / 4:
+                        self.slots[idx] = Slot.Occupied(h, key, value)
+                        self.size += 1
+                        return None
                     break
                 idx = (idx + 1) & mask
         let _ = self.insert_new_hashed(h, key, value)

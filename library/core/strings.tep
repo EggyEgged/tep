@@ -1,25 +1,6 @@
 ## Non-overlapping UTF-8 matches, including leading and trailing empty parts.
 fn split['a](text: &'a str, delimiter: &str) -> Vec[&'a str]:
-    var result: Vec[&str] = []
-    var start: usize = 0
-    var pos: usize = 0
-    if delimiter.len() <= text.len():
-        let last = text.len() - delimiter.len()
-        while pos <= last:
-            let end = pos + delimiter.len()
-            match text.get_range(pos..end):
-                case Some(piece):
-                    if piece == delimiter:
-                        result.push(text.get_range(start..pos).expect("valid delimiter boundary"))
-                        start = end
-                        if end > pos:
-                            pos = end
-                            continue
-                case None:
-                    pass
-            pos += 1
-    result.push(text.get_range(start..text.len()).expect("valid suffix"))
-    return result
+    return text.splitn(usize.MAX, delimiter)
 
 fn replace_text(text: &str, old: &str, new: &str) -> String:
     var result = String.new()
@@ -87,11 +68,17 @@ fn splitn['a](text: &'a str, limit: usize, delimiter: &str) -> Vec[&'a str]:
     var pos: usize = 0
     if limit > 1 and delimiter.len() <= text.len():
         let last = text.len() - delimiter.len()
+        let bytes = text.bytes()
+        let pattern = delimiter.bytes()
         while pos <= last and result.len() + 1 < limit:
+            # Empty delimiters still match every scalar boundary, including EOF.
+            if pattern.len() > 0 and bytes[pos] != pattern[0]:
+                pos += 1
+                continue
             let end = pos + delimiter.len()
             match text.get_range(pos..end):
                 case Some(piece):
-                    if piece == delimiter:
+                    if pattern.len() == 1 or piece == delimiter:
                         result.push(text.get_range(start..pos).expect("valid delimiter boundary"))
                         start = end
                         if end > pos:

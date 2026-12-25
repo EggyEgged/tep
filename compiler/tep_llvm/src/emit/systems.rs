@@ -1,5 +1,15 @@
 use super::*;
 impl Emitter<'_> {
+    pub(super) fn copy_bytes(&mut self, dst: &str, src: &str, bytes: &str) {
+        let word = self.word();
+        self.declare(format!(
+            "void @llvm.memcpy.p0.p0.{word}(ptr, ptr, {word}, i1 immarg)"
+        ));
+        self.line(format!(
+            "  call void @llvm.memcpy.p0.p0.{word}(ptr {dst}, ptr {src}, {word} {bytes}, i1 false)"
+        ));
+    }
+
     pub(super) fn system_op(
         &mut self,
         body: &Body,
@@ -193,11 +203,12 @@ different:
                     vals[0], vals[1], vals[2]
                 ));
             }
-            Copy | Move | Fill => {
-                let (intrinsic, src) = match op {
-                    Copy => ("memcpy.p0.p0", "ptr"),
-                    Move => ("memmove.p0.p0", "ptr"),
-                    _ => ("memset.p0", "i8"),
+            Copy => self.copy_bytes(&vals[0], &vals[1], &vals[2]),
+            Move | Fill => {
+                let (intrinsic, src) = if matches!(op, Move) {
+                    ("memmove.p0.p0", "ptr")
+                } else {
+                    ("memset.p0", "i8")
                 };
                 self.declare(format!(
                     "void @llvm.{intrinsic}.{word}(ptr, {src}, {word}, i1)"

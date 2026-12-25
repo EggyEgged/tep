@@ -1,0 +1,35 @@
+import alloc.collections.HashMap
+
+struct Key:
+    id: usize
+    label: usize
+
+impl Eq for Key:
+    fn equals(&self, other: &Key) -> bool:
+        return self.id == other.id
+
+impl Hash for Key:
+    fn hash(&self) -> usize:
+        return 0
+
+impl Drop for Key:
+    fn drop(&mut self):
+        print(self.label)
+
+fn main():
+    var map: HashMap[Key, usize] = HashMap.with_capacity(6)
+    for i in 0..6:
+        assert(map.insert(Key(id=i, label=i), i).is_none())
+    assert(map.capacity() == 8)
+    assert(map.insert(Key(id=4, label=99), 10).expect("old") == 4)
+    assert(map.len() == 6 and map.capacity() == 8)
+    assert(map.insert(Key(id=6, label=6), 6).is_none())
+    assert(map.len() == 7 and map.capacity() == 16)
+    for i in 0..7:
+        let k = Key(id=i, label=i + 10)
+        let v = map.remove(&k).expect("collision")
+        if i == 4:
+            assert(v == 10)
+        else:
+            assert(v == i)
+    assert(map.is_empty())

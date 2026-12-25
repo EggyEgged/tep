@@ -4,6 +4,16 @@
 
 The first [byte-counting experiment](../../benchmarks/count/README.md) covers one Linux host. The [implementation tracker](../../PROGRESS.md) lists current conformance tests. This chapter defines the evidence required before making claims about correctness, ease of use, safety, native performance or replacement readiness.
 
+## Reproducing the 0.9 performance checkpoint
+
+Run the existing conformance suites below with a locked build. The
+[performance harness](../../benchmarks/v09/README.md) adds independent
+oracles, randomized move and text checks, sanitizer builds of all kernel
+groups, cross-language controls and a report generator. Preserve the 0.8
+compiler and matching runtime. Allow the test builds and servers to finish
+before starting a timed run. Use the [measurement rules](../performance/METHODOLOGY.md)
+when interpreting a regression or comparing machines.
+
 ## Reproducing the 0.8 checkpoint
 
 Use the [installation prerequisites](../tools/install.md) and the

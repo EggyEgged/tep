@@ -216,3 +216,31 @@ fn main():
     }
     assert_eq!(actual.len(), expected.len());
 }
+
+#[test]
+fn colliding_keys_keep_the_original_owner_through_growth() {
+    let source = root().join("tests/runtime/hash_probe.tep");
+    for args in [&["interpret"][..], &["run", "--release"]] {
+        let out = tep().args(args).arg(&source).output().unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        assert_eq!(
+            out.stdout,
+            b"99\n0\n10\n1\n11\n2\n12\n3\n13\n4\n14\n5\n15\n6\n16\n"
+        );
+    }
+}
+
+#[test]
+fn string_and_decimal_boundaries_agree() {
+    for name in ["text_boundaries", "decimal"] {
+        let source = root().join(format!("tests/runtime/{name}.tep"));
+        for args in [&["interpret"][..], &["run"], &["run", "--release"]] {
+            let out = tep().args(args).arg(&source).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{name} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}

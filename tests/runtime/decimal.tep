@@ -1,0 +1,11 @@
+fn main():
+    for length in 60..67:
+        var digits = "0".repeat(length)
+        digits.push_str("1.5")
+        assert(digits.parse_f64().expect("decimal") == 1.5)
+        digits.push_str("e")
+        assert(digits.parse_f64().is_none())
+    assert("-0.0".parse_f64().expect("zero").to_bits() == 9223372036854775808)
+    assert("1\0e3".parse_f64().is_none())
+    assert("1e999".parse_f64().is_none())
+    assert("5e-324".parse_f64().expect("subnormal").to_bits() == 1)

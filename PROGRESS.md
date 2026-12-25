@@ -1,6 +1,6 @@
 # tep implementation status
 
-**2026-12-25 UTC · 0.8.0-dev.1 · edition 1 · experimental developer ecosystem, tooling and distribution**
+**2026-12-25 UTC · 0.9.0-dev.1 · edition 1 · performance baselines and initial optimizations**
 
 This is a development checkpoint — **not** a stable release. The language,
 bundled interfaces, and private ABI can still change, and no independent
@@ -11,6 +11,36 @@ and [validation guide](docs/project/validation.md). The handbook also includes
 longer-term designs. Commit `eb84842` is the 0.3.0-dev.2 baseline,
 `a9a693f` is the 0.3.0-dev.1 checkpoint and
 `63ea455` is the original 0.1.0-dev baseline.
+
+## 0.9 performance checkpoint
+
+Work started from `783eb311e9629bcf88ccd798e3b5080610a0f8c3`
+(0.8.0-dev.1). The reference tree, debug and release binaries, original
+trials and earlier distribution bundles were preserved. The workspace now
+reports `0.9.0-dev.1`.
+
+- [Reproduce the performance suite](benchmarks/v09/README.md) or inspect
+  the [results](docs/performance/RESULTS.md), [individual comparisons](benchmarks/v09/reports/linux-x64-dev1/REPORT.md)
+  and [local dashboard](benchmarks/v09/reports/linux-x64-dev1/index.html).
+- Ownership checking limits searches by local and reuses unchanged block
+  exits. Generated push and string append paths avoid a runtime call when
+  spare capacity suffices. Hash insert reuses a vacant slot. Text search
+  filters impossible candidates. Decimal parsing avoids a temporary heap
+  allocation for short inputs.
+- The baseline passed 253 debug and 253 release workspace tests. The
+  candidate passed 258 in each, 63 differential examples, 83 sanitizer
+  checks and 32 concurrency programs, plus 2,580 instrumented benchmark
+  checks. The 17-target object matrix, browser and WASI, four emulated
+  Linux targets, kernel, boards, application packages and developer tools
+  were exercised. See [validation details](docs/performance/RESULTS.md).
+- Repeated comparisons exposed real slowdowns on some small sorting,
+  heap and outcome workloads. A relink experiment reproduced variation
+  with object placement. All measurements, including unsuccessful
+  optimization attempts, remain available.
+- The numbers apply to this Linux x86-64 machine. Keep native macOS,
+  Windows, ARM performance and the outstanding 0.8 portability and
+  ecosystem limitations open. Next, measure fixed prelude and cache
+  costs as described in the [dev.2–dev.8 roadmap](docs/performance/OPTIMIZATION_PLAN.md).
 
 ## 0.8 checkpoint
 

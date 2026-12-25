@@ -30,17 +30,7 @@ fn ends_with(text: &str, suffix: &str) -> bool:
             return false
 
 fn contains(text: &str, needle: &str) -> bool:
-    if needle.len() > text.len():
-        return false
-    let end = text.len() - needle.len() + 1
-    for i in 0..end:
-        match text.get_range(i..i + needle.len()):
-            case Some(part):
-                if part == needle:
-                    return true
-            case None:
-                pass
-    return false
+    return text.find(needle).is_some()
 
 fn char_count(text: &str) -> usize:
     var n: usize = 0
@@ -49,10 +39,20 @@ fn char_count(text: &str) -> usize:
     return n
 
 fn find(text: &str, needle: &str) -> Option[usize]:
+    if needle.is_empty():
+        return Some(0)
+    let bytes = text.bytes()
+    let first = needle.bytes()[0]
     if needle.len() > text.len():
         return None
     let end = text.len() - needle.len() + 1
     for i in 0..end:
+        # A nonempty UTF-8 needle starts on a leading byte. For an ASCII
+        # needle this byte is the complete match.
+        if bytes[i] != first:
+            continue
+        if needle.len() == 1:
+            return Some(i)
         match text.get_range(i..i + needle.len()):
             case Some(part):
                 if part == needle:
@@ -62,11 +62,21 @@ fn find(text: &str, needle: &str) -> Option[usize]:
     return None
 
 fn rfind(text: &str, needle: &str) -> Option[usize]:
+    if needle.is_empty():
+        return Some(text.len())
+    let bytes = text.bytes()
+    let first = needle.bytes()[0]
     if needle.len() > text.len():
         return None
     var i = text.len() - needle.len() + 1
     while i > 0:
         i -= 1
+        # A nonempty UTF-8 needle starts on a leading byte. For an ASCII
+        # needle this byte is the complete match.
+        if bytes[i] != first:
+            continue
+        if needle.len() == 1:
+            return Some(i)
         match text.get_range(i..i + needle.len()):
             case Some(part):
                 if part == needle:

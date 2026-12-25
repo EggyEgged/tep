@@ -430,14 +430,25 @@ int tep_rt_parse_f64(const unsigned char *s, size_t n, double *out) {
     for (size_t i = 0; i < n; ++i)
         if (!(s[i] >= '0' && s[i] <= '9') && s[i] != '+' && s[i] != '-' &&
             s[i] != '.' && s[i] != 'e' && s[i] != 'E') return 0;
-    char *copy;
-    if (terminated(s, n, &copy)) return 0;
+    // strtod_l needs a terminator. Keep ordinary decimal fields local;
+    // the alphabet check above has already excluded embedded NULs.
+    char local[64];
+    char *copy = local;
+    if (n < sizeof local) {
+        memcpy(local, s, n);
+        local[n] = 0;
+    } else if (terminated(s, n, &copy)) {
+        return 0;
+    }
 #ifdef _WIN32
     _locale_t c = _create_locale(LC_NUMERIC, "C");
 #else
     locale_t c = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
 #endif
-    if (!c) { free(copy); return 0; }
+    if (!c) {
+        if (copy != local) free(copy);
+        return 0;
+    }
     char *end;
 #ifdef _WIN32
     double number = _strtod_l(copy, &end, c);
@@ -448,7 +459,7 @@ int tep_rt_parse_f64(const unsigned char *s, size_t n, double *out) {
 #endif
     int ok = end == copy + n && isfinite(number);
     if (ok) *out = number;
-    free(copy);
+    if (copy != local) free(copy);
     return ok;
 }
 

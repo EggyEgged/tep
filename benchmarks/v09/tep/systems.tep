@@ -1,0 +1,333 @@
+import core.ptr
+import std.channel
+import std.fs
+import std.http
+import std.io
+import std.net
+import std.par
+import std.process
+import std.sync
+import std.task
+import std.thread
+
+fn spawn_join(n: usize, seed: usize) -> usize:
+    var total: usize = 0
+    for i in 0..n:
+        let x = seed + i
+        total += thread.spawn(move || x).expect("spawn").join()
+    return total
+
+fn lock_sum(n: usize, seed: usize) -> usize:
+    let counter: sync.Mutex[usize] = sync.Mutex.new(0)
+    for i in 0..n:
+        var g = counter.lock()
+        *g = *g + seed + i
+    return counter.into_inner()
+
+fn rw_sum(n: usize, seed: usize) -> usize:
+    let cell: sync.RwLock[usize] = sync.RwLock.new(0)
+    var total: usize = 0
+    for i in 0..n:
+        var g = cell.write()
+        *g = seed + i
+        drop(g)
+        total += *cell.read()
+    return total
+
+fn add_atomic(counter: sync.Arc[sync.AtomicUsize], n: usize, seed: usize):
+    for i in 0..n:
+        let _ = (*counter).fetch_add(seed + i, sync.Ordering.AcqRel)
+
+fn atomic_sum(n: usize, seed: usize) -> usize:
+    let counter = sync.Arc.new(sync.AtomicUsize.new(0))
+    let copy = counter.clone()
+    let worker = thread.spawn(move || add_atomic(copy, n, seed)).expect("spawn")
+    add_atomic(counter.clone(), n, seed)
+    worker.join()
+    return (*counter).load(sync.Ordering.Acquire)
+
+fn add_locked(counter: sync.Arc[sync.Mutex[usize]], n: usize, seed: usize):
+    for i in 0..n:
+        var g = (*counter).lock()
+        *g = *g + seed + i
+
+fn shared_sum(n: usize, seed: usize) -> usize:
+    let counter: sync.Arc[sync.Mutex[usize]] = sync.Arc.new(sync.Mutex.new(0))
+    let copy = counter.clone()
+    let worker = thread.spawn(move || add_locked(copy, n, seed)).expect("spawn")
+    add_locked(counter.clone(), n, seed)
+    worker.join()
+    return *(*counter).lock()
+
+fn produce(tx: channel.Sender[usize], n: usize, seed: usize):
+    for i in 0..n:
+        tx.send(seed + i).expect("send")
+
+fn channel_sum(n: usize, seed: usize) -> usize:
+    let (tx, rx): (channel.Sender[usize], channel.Receiver[usize]) = channel.bounded(64)
+    let worker = thread.spawn(move || produce(tx, n, seed)).expect("spawn")
+    var total: usize = 0
+    for i in 0..n:
+        total += rx.recv().expect("recv") * (i + 1)
+    worker.join()
+    return total
+
+fn pool_sum(n: usize, seed: usize) -> usize:
+    let pool = thread.ThreadPool.new(2)
+    var handles: Vec[thread.JoinHandle[usize]] = Vec.with_capacity(n)
+    for i in 0..n:
+        let x = seed + i
+        handles.push(pool.submit(move || x * x).expect("submit"))
+    var total: usize = 0
+    for h in handles:
+        total += h.join()
+    pool.shutdown()
+    return total
+
+fn reduce(values: &[usize]) -> usize:
+    return values.par_iter().map(|x| *x * *x).sum()
+
+fn sorted_sum(input: Vec[usize]) -> usize:
+    var values = input
+    par.sort(&mut values)
+    var total: usize = 0
+    for i in 0..values.len():
+        total += (i + 1) * values[i]
+    return total
+
+fn parallel(n: usize, seed: usize, workers: usize, sort: bool) -> usize:
+    var values: Vec[usize] = Vec.with_capacity(n)
+    for i in 0..n:
+        values.push(((i + seed) * 37) % 1009)
+    let pool = par.ParPool.new(workers).expect("pool")
+    var total: usize = 0
+    if sort:
+        total = pool.install(move || sorted_sum(values))
+    else:
+        let data = &values[0..values.len()]
+        total = pool.install(move || reduce(data))
+    pool.shutdown()
+    return total
+
+async fn yield_once(value: usize) -> usize:
+    await task.yield_now()
+    return value
+
+async fn spawn_tasks(n: usize, seed: usize) -> usize:
+    var handles: Vec[task.Task[usize]] = Vec.with_capacity(n)
+    for i in 0..n:
+        handles.push(task.spawn(yield_once(seed + i)))
+    var total: usize = 0
+    for h in handles:
+        total += await h.join()
+    return total
+
+async fn poll_task(n: usize, seed: usize) -> usize:
+    var total: usize = 0
+    for i in 0..n:
+        await task.yield_now()
+        total += seed + i
+    return total
+
+fn cancel_parent(parent: task.CancellationToken):
+    parent.cancel()
+
+fn cancellation(n: usize, seed: usize) -> usize:
+    let parent = task.CancellationToken.new()
+    var children: Vec[task.CancellationToken] = Vec.with_capacity(n)
+    for _ in 0..n:
+        let child = parent.child()
+        assert(not child.is_cancelled())
+        children.push(child)
+    thread.spawn(move || cancel_parent(parent)).expect("spawn").join()
+    var total: usize = 0
+    for i in 0..n:
+        assert(children[i].is_cancelled())
+        total += seed + i
+    return total
+
+fn buffered(n: usize, seed: usize) -> usize:
+    let path = fs.temp_file("tep09_").expect("temp file")
+    var w = io.BufWriter.new(fs.create(&path).expect("create"))
+    for _ in 0..n:
+        w.write_all("abcdefghijklmno\n".bytes()).expect("write")
+    w.into_inner().expect("flush").close().expect("close")
+    var r = io.BufReader.new(fs.open(&path).expect("open"))
+    var total: usize = 0
+    while true:
+        match r.read_line().expect("line"):
+            case Some(line):
+                total += line.len() + seed
+            case None:
+                break
+    r.into_inner().close().expect("close")
+    fs.remove_file(&path).expect("unlink")
+    return total
+
+fn file_sum(n: usize, seed: usize) -> usize:
+    let path = fs.temp_file("tep09_").expect("temp file")
+    var bytes: Vec[u8] = Vec.with_capacity(n)
+    for i in 0..n:
+        bytes.push((seed + i).truncate_u8())
+    fs.write_bytes(&path, &bytes).expect("write")
+    let read = fs.read_bytes(&path).expect("read")
+    fs.remove_file(&path).expect("unlink")
+    assert(read.len() == n)
+    var total: usize = 0
+    for b in &read:
+        total += usize.from(*b)
+    return total
+
+fn directory_sum(n: usize, seed: usize) -> usize:
+    let path = fs.temp_dir("tep09_").expect("temp dir")
+    for i in 0..n:
+        let name = f"{path}/{seed}-{i}"
+        fs.write_text(&name, "").expect("write")
+    var total: usize = 0
+    for name in fs.read_dir(&path).expect("read dir"):
+        total += name.len()
+        let entry = f"{path}/{name}"
+        fs.remove_file(&entry).expect("unlink")
+    fs.remove_dir(&path).expect("rmdir")
+    return total
+
+fn tcp_sum(n: usize, seed: usize) -> usize:
+    let listener = net.TcpListener.bind("127.0.0.1", 0).expect("bind")
+    let port = listener.local_port().expect("port")
+    var client = net.TcpStream.connect("127.0.0.1", port).expect("connect")
+    var server = listener.accept().expect("accept")
+    var total: usize = 0
+    for i in 0..n:
+        let b = [(seed + i).truncate_u8()]
+        client.write_all(&b).expect("send")
+        let got = server.read(1).expect("recv")
+        assert(got.len() == 1)
+        server.write_all(&got).expect("send")
+        total += usize.from(client.read(1).expect("recv")[0])
+    return total
+
+fn udp_sum(n: usize, seed: usize) -> usize:
+    let client = net.UdpSocket.bind("127.0.0.1", 0).expect("bind")
+    let server = net.UdpSocket.bind("127.0.0.1", 0).expect("bind")
+    let port = server.local_port().expect("port")
+    let back = client.local_port().expect("port")
+    var total: usize = 0
+    for i in 0..n:
+        let b = [(seed + i).truncate_u8()]
+        client.send_to(&b, "127.0.0.1", port).expect("send")
+        let got = server.receive(1).expect("recv")
+        assert(got.len() == 1)
+        server.send_to(&got, "127.0.0.1", back).expect("send")
+        total += usize.from(client.receive(1).expect("recv")[0])
+    return total
+
+# All SQL inputs here are static NUL-terminated strings. Borrow the byte
+# pointers only during prepare. The SQLite VM owns the compiled statement.
+@link("sqlite3")
+extern "C" fn sqlite3_open(filename: *const u8, db: *mut * mut u8) -> i32
+@link("sqlite3")
+extern "C" fn sqlite3_prepare_v2(db: *mut u8, sql: *const u8, n: i32, stmt: *mut * mut u8, tail: *mut * const u8) -> i32
+@link("sqlite3")
+extern "C" fn sqlite3_bind_int64(stmt: *mut u8, idx: i32, value: i64) -> i32
+@link("sqlite3")
+extern "C" fn sqlite3_step(stmt: *mut u8) -> i32
+@link("sqlite3")
+extern "C" fn sqlite3_reset(stmt: *mut u8) -> i32
+@link("sqlite3")
+extern "C" fn sqlite3_finalize(stmt: *mut u8) -> i32
+@link("sqlite3")
+extern "C" fn sqlite3_column_int64(stmt: *mut u8, idx: i32) -> i64
+@link("sqlite3")
+extern "C" fn sqlite3_close(db: *mut u8) -> i32
+
+fn sql_sum(n: usize, seed: usize) -> usize:
+    var db: *mut u8 = ptr.null_mut()
+    var stmt: *mut u8 = ptr.null_mut()
+    var tail: *const u8 = ptr.null()
+    var total: i64 = 0
+    unsafe:
+        assert(sqlite3_open(":memory:\0".bytes().as_ptr(), ptr.from_mut(&mut db)) == 0)
+        assert(sqlite3_prepare_v2(db, "CREATE TABLE t(x INTEGER)\0".bytes().as_ptr(), -1, ptr.from_mut(&mut stmt), ptr.from_mut(&mut tail)) == 0)
+        assert(sqlite3_step(stmt) == 101)
+        assert(sqlite3_finalize(stmt) == 0)
+        assert(sqlite3_prepare_v2(db, "INSERT INTO t VALUES (?)\0".bytes().as_ptr(), -1, ptr.from_mut(&mut stmt), ptr.from_mut(&mut tail)) == 0)
+        for i in 0..n:
+            assert(sqlite3_bind_int64(stmt, 1, (seed + i).truncate_i64()) == 0)
+            assert(sqlite3_step(stmt) == 101)
+            assert(sqlite3_reset(stmt) == 0)
+        assert(sqlite3_finalize(stmt) == 0)
+        assert(sqlite3_prepare_v2(db, "SELECT SUM(x) FROM t\0".bytes().as_ptr(), -1, ptr.from_mut(&mut stmt), ptr.from_mut(&mut tail)) == 0)
+        assert(sqlite3_step(stmt) == 100)
+        total = sqlite3_column_int64(stmt, 0)
+        assert(sqlite3_finalize(stmt) == 0)
+        assert(sqlite3_close(db) == 0)
+    return usize.try_from(total).expect("sum")
+
+fn process_sum(n: usize, seed: usize) -> usize:
+    var total: usize = 0
+    for i in 0..n:
+        let cmd = process.Command.new("/bin/true")
+        assert(cmd.status().expect("spawn") == 0)
+        total += seed + i
+    return total
+
+fn http_sum(n: usize, seed: usize) -> usize:
+    var total: usize = 0
+    for i in 0..n:
+        let id = seed + i
+        let raw = f"GET /items/{id}?a=2 HTTP/1.1\r\nHost: localhost\r\nAccept: text/plain\r\nConnection: close\r\n\r\n"
+        let req = http.parse_request(raw).expect("request")
+        total += req.target.len() + req.header("host").expect("host").len() + req.header("connection").expect("conn").len()
+    return total
+
+@export("systems")
+pub extern "C" fn systems(which: usize, n: usize, seed: usize) -> usize:
+    if which == 0:
+        return spawn_join(n, seed)
+    if which == 1:
+        return lock_sum(n, seed)
+    if which == 2:
+        return rw_sum(n, seed)
+    if which == 3:
+        return atomic_sum(n, seed)
+    if which == 4:
+        return channel_sum(n, seed)
+    if which == 5:
+        return pool_sum(n, seed)
+    if which >= 6 and which <= 9:
+        var workers: usize = 2
+        if which == 6:
+            workers = 1
+        if which == 8:
+            workers = 4
+        return parallel(n, seed, workers, which == 9)
+    if which == 10 or which == 20:
+        let rt = task.Runtime.current_thread()
+        var total: usize = 0
+        if which == 10:
+            total = rt.block_on(spawn_tasks(n, seed))
+        else:
+            total = rt.block_on(poll_task(n, seed))
+        rt.shutdown()
+        return total
+    if which == 11:
+        return cancellation(n, seed)
+    if which == 12:
+        return buffered(n, seed)
+    if which == 13:
+        return file_sum(n, seed)
+    if which == 14:
+        return directory_sum(n, seed)
+    if which == 15:
+        return tcp_sum(n, seed)
+    if which == 16:
+        return udp_sum(n, seed)
+    if which == 17:
+        return sql_sum(n, seed)
+    if which == 18:
+        return process_sum(n, seed)
+    if which == 19:
+        return http_sum(n, seed)
+    if which == 21:
+        return shared_sum(n, seed)
+    panic("unknown systems workload")

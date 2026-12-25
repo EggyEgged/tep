@@ -22,11 +22,13 @@ fn main():
 
 This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
 
-**Status · Experimental compiler 0.8.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+**Status · Experimental compiler 0.9.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
 
-[Install tep](docs/tools/install.md) · [Learn by building a weather station](docs/guide/book.md) · [VS Code](docs/tools/editor.md) · [Debugger](docs/tools/debugger.md) · [Packages](docs/tools/packages.md) · [Checkpoint report](PROGRESS.md#08-checkpoint)
+[Install tep](docs/tools/install.md) · [Learn by building a weather station](docs/guide/book.md) · [VS Code](docs/tools/editor.md) · [Debugger](docs/tools/debugger.md) · [Packages](docs/tools/packages.md) · [Checkpoint report](PROGRESS.md#09-performance-checkpoint)
 
-## Start a project in 0.8
+[Performance results](docs/performance/RESULTS.md) · [Local interactive report](benchmarks/v09/reports/linux-x64-dev1/index.html) · [Reproduce the measurements](benchmarks/v09/README.md)
+
+## Start a project in 0.9
 
 After installing the compiler, try a local project on Linux.
 

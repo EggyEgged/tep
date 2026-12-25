@@ -68,12 +68,17 @@ fn emit_target(
         bail!("inconsistent compiler configuration for {}", target.triple);
     }
     let mut attributes = String::new();
+    let mut features = Vec::new();
     if bare {
         // Panic aborts. Bare images have no exception unwinder (in
         // particular no ARM EHABI personality functions).
         attributes.push_str(" nounwind");
         if target.arch == "x86_64" {
             attributes.push_str(" noredzone");
+        } else if target.arch == "aarch64" {
+            // Early boot can run with the MMU off. In that case even plain
+            // RAM can fault on unaligned loads introduced by store merging.
+            features.push("+strict-align");
         }
     }
     if let Some(cpu) = cpu.or(program.world.config.cpu.as_deref()) {
@@ -84,11 +89,14 @@ fn emit_target(
         // representation as scalar lowering. Never infer them from the host.
         match cpu {
             "baseline" => (),
-            "simd128" => attributes.push_str(r#" "target-features"="+simd128""#),
-            "neon" => attributes.push_str(r#" "target-features"="+neon""#),
-            "rv64gcv" => attributes.push_str(r#" "target-features"="+v""#),
+            "simd128" => features.push("+simd128"),
+            "neon" => features.push("+neon"),
+            "rv64gcv" => features.push("+v"),
             _ => attributes.push_str(&format!(r#" "target-cpu"="{cpu}""#)),
         }
+    }
+    if !features.is_empty() {
+        attributes.push_str(&format!(r#" "target-features"="{}""#, features.join(",")));
     }
     let mut emitter = Emitter {
         debug: (debug && !sources.0.is_empty())

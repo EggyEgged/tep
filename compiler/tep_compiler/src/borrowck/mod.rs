@@ -502,7 +502,7 @@ impl Point<'_> {
                 .record_field(self.body, p)
                 .is_some_and(|(d, _)| d.storage.overlaps());
         if access != Access::End && !init {
-            for (missing, &moved) in &self.state.missing {
+            for (missing, &moved) in self.state.missing.range(local_places(p.base)) {
                 if overlaps(p, missing) {
                     let name = self.name(p.base);
                     if matches!(self.body.ty(p.base),Ty::Closure(env) if env.capability()=="FnOnce")
@@ -555,7 +555,7 @@ impl Point<'_> {
                     if let Some((_, &moved)) = self
                         .state
                         .missing
-                        .iter()
+                        .range(local_places(p.base))
                         .find(|(missing, _)| prefix(missing, &parent))
                     {
                         return Err(Diagnostic::new(

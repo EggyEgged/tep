@@ -1,0 +1,188 @@
+{
+  "tep08": {
+    "footprint": {
+      "stack_histogram": {
+        "16384": {
+          "observer_depth_bytes": 272
+        },
+        "32768": {
+          "observer_depth_bytes": 272
+        },
+        "65536": {
+          "observer_depth_bytes": 272
+        }
+      },
+      "heap_churn": {
+        "512": {
+          "arena_bytes": 417792,
+          "non_top_free_bytes": 0,
+          "free_chunks": 1
+        },
+        "1024": {
+          "arena_bytes": 835584,
+          "non_top_free_bytes": 12272,
+          "free_chunks": 40
+        },
+        "2048": {
+          "arena_bytes": 1536000,
+          "non_top_free_bytes": 148816,
+          "free_chunks": 528
+        }
+      }
+    },
+    "vectorized": 1,
+    "missed": 49,
+    "packed_f64_adds": 2,
+    "append_sites": 18,
+    "reserve_sites": 0,
+    "all_calls": 589,
+    "allocas": 50
+  },
+  "tep": {
+    "footprint": {
+      "stack_histogram": {
+        "16384": {
+          "observer_depth_bytes": 272
+        },
+        "32768": {
+          "observer_depth_bytes": 272
+        },
+        "65536": {
+          "observer_depth_bytes": 272
+        }
+      },
+      "heap_churn": {
+        "512": {
+          "arena_bytes": 417792,
+          "non_top_free_bytes": 0,
+          "free_chunks": 1
+        },
+        "1024": {
+          "arena_bytes": 835584,
+          "non_top_free_bytes": 12272,
+          "free_chunks": 40
+        },
+        "2048": {
+          "arena_bytes": 1536000,
+          "non_top_free_bytes": 148816,
+          "free_chunks": 528
+        }
+      }
+    },
+    "vectorized": 1,
+    "missed": 49,
+    "packed_f64_adds": 2,
+    "append_sites": 0,
+    "reserve_sites": 17,
+    "all_calls": 572,
+    "allocas": 34
+  },
+  "clang": {
+    "footprint": {
+      "stack_histogram": {
+        "16384": {
+          "observer_depth_bytes": 352
+        },
+        "32768": {
+          "observer_depth_bytes": 352
+        },
+        "65536": {
+          "observer_depth_bytes": 352
+        }
+      },
+      "heap_churn": {
+        "512": {
+          "arena_bytes": 409600,
+          "non_top_free_bytes": 0,
+          "free_chunks": 1
+        },
+        "1024": {
+          "arena_bytes": 819200,
+          "non_top_free_bytes": 12272,
+          "free_chunks": 40
+        },
+        "2048": {
+          "arena_bytes": 1503232,
+          "non_top_free_bytes": 148816,
+          "free_chunks": 528
+        }
+      }
+    },
+    "vectorized": 36,
+    "missed": 44,
+    "packed_f64_adds": 2,
+    "append_sites": 0,
+    "reserve_sites": 0,
+    "all_calls": 213,
+    "allocas": 1
+  },
+  "gcc": {
+    "footprint": {
+      "stack_histogram": {
+        "16384": {
+          "observer_depth_bytes": 384
+        },
+        "32768": {
+          "observer_depth_bytes": 384
+        },
+        "65536": {
+          "observer_depth_bytes": 384
+        }
+      },
+      "heap_churn": {
+        "512": {
+          "arena_bytes": 409600,
+          "non_top_free_bytes": 0,
+          "free_chunks": 1
+        },
+        "1024": {
+          "arena_bytes": 819200,
+          "non_top_free_bytes": 12272,
+          "free_chunks": 40
+        },
+        "2048": {
+          "arena_bytes": 1503232,
+          "non_top_free_bytes": 148816,
+          "free_chunks": 528
+        }
+      }
+    }
+  },
+  "rust": {
+    "footprint": {
+      "stack_histogram": {
+        "16384": {
+          "observer_depth_bytes": 352
+        },
+        "32768": {
+          "observer_depth_bytes": 352
+        },
+        "65536": {
+          "observer_depth_bytes": 352
+        }
+      },
+      "heap_churn": {
+        "512": {
+          "arena_bytes": 417792,
+          "non_top_free_bytes": 0,
+          "free_chunks": 1
+        },
+        "1024": {
+          "arena_bytes": 835584,
+          "non_top_free_bytes": 12272,
+          "free_chunks": 40
+        },
+        "2048": {
+          "arena_bytes": 1536000,
+          "non_top_free_bytes": 148816,
+          "free_chunks": 528
+        }
+      }
+    },
+    "packed_f64_adds": 2,
+    "append_sites": 0,
+    "reserve_sites": 0,
+    "all_calls": 405,
+    "allocas": 7
+  }
+}

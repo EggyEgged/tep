@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tep · Performance laboratory</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f6;color:#142b35;font:14px system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#102c37;color:white;padding:23px 4%;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+h1,h2,h3,p{margin:0}h1{font-size:27px;letter-spacing:-.9px;font-weight:530}h1 b{color:#7fe1c9;margin-right:15px;font:700 30px monospace}
+header span{color:#bcd1d8;font-size:13px}main{margin:auto;max-width:1680px;padding:25px 4%}
+label,h3,.eyebrow{display:block;text-transform:uppercase;letter-spacing:1.1px;font-weight:650;font-size:11px;color:#516670}
+.filters{display:grid;grid-template-columns:1.6fr repeat(5,1fr);gap:12px}
+select,input{margin-top:6px;width:100%;height:38px;min-width:0;border:1px solid #c5d1d4;background:white;color:#123240;border-radius:6px;padding:0 10px;font:14px system-ui}
+.cards{display:grid;grid-template-columns:repeat(6,1fr);gap:1px;border:1px solid #d9e2e4;background:#d9e2e4;margin:22px 0 15px;border-radius:8px;overflow:hidden}
+.cards div{background:white;padding:15px 18px}.cards strong{font-size:28px;display:block;letter-spacing:-1px;font-weight:560;margin-top:5px}
+.grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(360px,1fr);gap:17px}
+section,aside{background:white;border:1px solid #d9e2e4;border-radius:9px;overflow:hidden;min-width:0}section{align-self:start}
+aside{padding:20px}.head{padding:14px 17px;display:flex;align-items:center;flex-wrap:wrap;gap:6px;border-bottom:1px solid #dfe7e9}
+.head select{width:auto;margin:0 0 0 auto;height:33px;font-size:13px}
+h2{font-weight:630;font-size:19px;letter-spacing:-.5px;overflow-wrap:anywhere}aside h2{margin:5px 0}
+p{color:#526973;line-height:1.55;font-size:13px}footer{padding:18px 0 0}
+.scroll{overflow:auto;max-height:650px}table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap}
+td,th{padding:11px 12px;border-bottom:1px solid #e5ecee;font-size:13px}th{position:sticky;top:0;z-index:1;background:#f4f8f8;color:#4b616b;font-size:12px;font-weight:580}
+td:first-child,th:first-child{text-align:left}small{display:block;font-size:11px;color:#617983;margin-top:4px}
+tbody tr:hover{background:#f0f9f7}#list tr{cursor:pointer}#list tr[aria-selected=true]{background:#e0f5ef;box-shadow:inset 3px 0 #0b8267}
+button{border:0;padding:0;background:transparent;font:inherit;color:inherit;cursor:pointer;text-align:left}
+.win{color:#007459}.loss{color:#aa421d}.muted{color:#647682}.warn{color:#ae3d19}hr{border:0;border-top:1px solid #dde6e8;margin:18px 0}
+.track{height:11px;background:#edf2f3;border-radius:3px;position:relative}.bar{height:100%;background:#8ca3b8;border-radius:3px}
+.range{height:3px;background:#102c37;position:absolute;top:4px}.range:before,.range:after{content:"";position:absolute;top:-3px;height:9px;width:1px;background:inherit}.range:after{right:0}
+.measure{display:grid;grid-template-columns:72px 1fr 95px;gap:9px;align-items:center;font-size:13px;margin:13px 0}
+.measure span:last-child{text-align:right}.pairs{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:15px 0}
+.pairs b{font-size:17px;display:block;margin:4px 0;font-weight:600}.pairs small{margin:0}
+#scale td,#scale th{padding:8px 5px;font-size:12px}
+#scale{overflow:auto}#detail p{overflow-wrap:anywhere}#detail label{margin-top:16px}#scale button{text-decoration:underline;text-underline-offset:3px}
+@media(max-width:1140px){.grid{grid-template-columns:minmax(0,1.5fr) minmax(340px,1fr)}main{padding:18px 2%}.filters{grid-template-columns:repeat(3,1fr)}.cards div{padding:12px 10px}}
+@media(max-width:920px){.grid{grid-template-columns:1fr}.cards{grid-template-columns:repeat(3,1fr)}.scroll{max-height:380px}main{padding:16px 3%}}
+@media(max-width:560px){.filters{grid-template-columns:repeat(2,1fr)}.cards strong{font-size:21px}.cards span{font-size:10px}.cards div{padding:10px 8px}td,th{padding:10px 7px}.head h2{font-size:16px}.head select{max-width:50%}h1{font-size:21px}header{padding:14px}.pairs small{font-size:10px}}
+#history{margin-top:17px;padding:18px}#history .head{padding:0 0 12px;margin-bottom:15px}
+#blocks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:12px}
+#blocks article{padding:15px;background:#f4f8f8;border-radius:6px}
+#blocks .measure{grid-template-columns:108px 1fr 75px;font-size:12px}
+</style>
+<header><h1><b>tep</b>Performance laboratory</h1><span>0.9.0-dev.1 &nbsp; / &nbsp; Linux x86-64 &nbsp; · &nbsp; Offline results</span></header>
+<main>
+<div class="filters">
+<label>Workload<input type="search" id="search" placeholder="Search by name or group"></label>
+<label>Run<select id="run"></select></label>
+<label>Build<select id="profile"></select></label>
+<label>Category<select id="category"></select></label>
+<label>Compare with<select id="rival"><option value="best">Fastest C or Rust</option><option>C</option><option>Rust</option><option value="previous">tep 0.8</option></select></label>
+<label>Show<select id="filter"><option value="">All decisions</option><option value="tep">tep wins</option><option>C</option><option>Rust</option><option value="tep08">0.8 wins</option><option>inconclusive</option><option>unavailable</option><option value="time">Time regressions</option><option value="resources">Resource flags</option></select></label>
+</div>
+<div id="cards" class="cards"></div>
+<div class="grid">
+<section>
+<div class="head"><h2>Workloads</h2>
+<select id="order" aria-label="Sort by"><option value="gap">Largest timing gaps</option><option value="gain">Largest leads</option><option value="change">Slowdowns vs 0.8</option><option value="progress">Gains vs 0.8</option><option value="name">Workload name</option><option value="time">Longest tep time</option></select></div>
+<div class="scroll"><table><thead><tr><th>Workload</th><th>N</th><th>tep time</th><th>Rival / tep</th><th>Decision</th><th>0.8 / tep</th></tr></thead><tbody id="list"></tbody></table></div>
+</section>
+<aside id="detail"></aside>
+</div>
+<section id="history" hidden>
+<div class="head"><h2>Optimization history</h2><select id="work" aria-label="Checkpoint experiment"></select></div>
+<div id="blocks"></div><p>Each panel is one independent 20-trial comparison. Every bar includes a median interval. Stages 6 and 7 reduced allocation counts but slowed down replacement. Both were discarded.</p></section>
+<footer><p>Ratios above 1 favor tep. Bars show lower-is-better measurements. Dark whiskers bound each median at ≥99% confidence. Comparisons use simultaneous bounds within each row. Counts refer to the filtered rows, including separately labeled repeats. No across-suite error correction. C uses the faster observed compiler on this workload. Wasm uses Clang only. The winning rival label identifies the fastest observed median. A dash means unavailable. See REPORT.md for the full table.</p></footer>
+</main>
+<script id="data" type="application/json">__DATA__</script>
+<script id="stages" type="application/json">__STAGES__</script>
+<script>
+const data=JSON.parse(document.getElementById('data').textContent);
+const $=id=>document.getElementById(id), val=id=>$(id).value;
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const labels={tep:'tep 0.9',tep08:'tep 0.8',rust:'Rust',clang:'Clang',gcc:'GCC',inconclusive:'Unclear',unavailable:'—'};
+const names={A:'Idiomatic',B:'Matched',C:'Optimized',D:'Applications',E:'Deployment',F:'Toolchain'};
+const metrics={median:'Median time',cold_ns:'First call',peak_kib:'Peak RSS (KiB)',allocations:'Allocation calls',allocated_bytes:'Requested bytes',binary_bytes:'Executable bytes',stripped_bytes:'Stripped bytes',staticlib_bytes:'Static archive bytes',build_ns:'Kernel build time',cycles:'Cycles',instructions:'Instructions',branch_misses:'Branch misses',cache_misses:'Cache misses',event_p50:'Request p50',event_p95:'Request p95',event_p99:'Request p99',startup_ns:'Server startup',setup_ns:'Wasm setup',wall_ns:'Process wall time'};
+const langs=['tep','tep08','clang','gcc','rust'];
+const num=x=>x==null?'—':x.toLocaleString('en',{maximumSignificantDigits:4});
+const size=x=>x.toLocaleString('en');
+const time=x=>x==null?'—':x<1e3?num(x)+' ns':x<1e6?num(x/1e3)+' µs':x<1e9?num(x/1e6)+' ms':num(x/1e9)+' s';
+const fmt=(x,m)=>m==='median'||m.endsWith('_ns')||m.startsWith('event_')?time(x):num(x);
+const ratio=x=>x==null?'—':Number(x).toPrecision(3)+'×';
+const color=x=>x==='tep'?'win':['C','Rust','tep08'].includes(x)?'loss':'muted';
+let selected,metric='median',shown=[];
+for(const key of ['run','profile','category']){
+  $(key).add(new Option('All',''));
+  for(const v of [...new Set(data.map(r=>r[key]))].sort())$(key).add(new Option(key==='category'?v+' · '+names[v]:v,v));
+}
+function show(row){
+  selected=row;
+  for(const tr of $('list').rows)tr.setAttribute('aria-selected',shown[tr.rowIndex-1]===row);
+  if(!row){$('detail').textContent='No matches. Clear a filter to explore results.';return}
+  const samples=row.results, tep=samples.tep;
+  const pairs=[['C','C'],['Rust','Rust'],['best','Fastest rival'],['previous','tep 0.8']].map(([key,text])=>{
+    const c=row.comparisons[key];
+    return '<div><span class="eyebrow">'+text+' / tep</span><b class="'+color(c.decision)+'">'+ratio(c.ratio)+'</b><small>'+
+      (c.interval?c.interval.map(ratio).join(' – '):'No interval')+'</small></div>';
+  }).join('');
+  $('detail').innerHTML='<span class="eyebrow">'+esc(row.run)+(row.run===row.profile?'':' · '+esc(row.profile))+' · '+esc(row.category)+'</span>'+
+    '<h2>'+esc(row.name)+'</h2><p>N = '+size(row.n)+' · '+tep.trials+' trials per implementation</p>'+
+    (row.flags.length?'<p class="warn">Review '+esc(row.flags.join(', '))+'</p>':'')+
+    '<label>Measurement<select id="metric"></select></label><div id="bars"></div><p id="note"></p><hr>'+
+    '<div class="pairs">'+pairs+'</div><hr><h3>Scaling by input size</h3><div id="scale"></div>';
+  const available=Object.keys(metrics).filter(m=>Object.values(samples).some(s=>s[m]!=null));
+  if(!available.includes(metric))metric='median';
+  for(const m of available)$('metric').add(new Option(metrics[m],m));
+  $('metric').value=metric;
+  $('metric').onchange=()=>{metric=val('metric');draw()};
+  draw();
+}
+function draw(){
+  const r=selected,m=metric,v=r.results,keys=langs.filter(k=>v[k]);
+  const max=Math.max(1,...keys.map(k=>(m==='median'?v[k].high:null)??v[k][m]??0));
+  $('bars').innerHTML=keys.map(k=>{
+    const s=v[k],x=s[m];
+    const w=m==='median'&&s.low!=null?'<div class="range" style="left:'+100*s.low/max+'%;width:'+100*(s.high-s.low)/max+'%"></div>':'';
+    return '<div class="measure"><span>'+labels[k]+'</span><div class="track"><div class="bar" style="width:'+100*(x||0)/max+'%;background:'+({tep:'#078469',tep08:'#487082'}[k]||'#95a9bb')+'"></div>'+w+'</div><span>'+fmt(x,m)+'</span></div>';
+  }).join('');
+  $('note').textContent= m==='median'?'tep median absolute deviation '+time(v.tep.mad)+' · '+num(v.tep.calls_s)+' calls/s':
+    m==='build_ns'?'One setup build per kernel suite. Use Toolchain for repeated compiler trials.':
+    m.includes('bytes')||m==='allocations'?'File sizes and direct allocator requests are single observations. Kernel executables contain the whole group.':
+    m==='peak_kib'?'Median process peak. Small values may reflect loader and page accounting.':
+    m.startsWith('event_')?'Individual loopback HTTP requests across all trials.':'See the methodology for measurement scope.';
+  const related=data.filter(x=>x.run===r.run&&x.name===r.name&&x.profile===r.profile).sort((a,b)=>a.n-b.n);
+  $('scale').innerHTML='<table><thead><tr><th>N</th>'+keys.map(k=>'<th>'+labels[k]+'</th>').join('')+'</tr></thead><tbody>'+
+    related.map(x=>'<tr><td><button>'+size(x.n)+'</button></td>'+keys.map(k=>'<td>'+fmt(x.results[k]?.[m],m)+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+  $('scale').querySelectorAll('button').forEach((b,i)=>b.onclick=()=>show(related[i]));
+}
+function render(){
+  const compare=r=>r.comparisons[val('rival')], prior=r=>r.comparisons.previous;
+  const q=val('search').trim().toLowerCase().replaceAll(' ','_'), f=val('filter');
+  shown=data.filter(r=>[r.name,r.group].some(x=>x.includes(q))&&['run','profile','category'].every(k=>!val(k)||r[k]===val(k))&&
+    (!f||compare(r).decision===f||f==='time'&&r.flags.includes('time')||f==='resources'&&r.flags.some(k=>k!=='time')));
+  const score=r=>({gap:compare(r).ratio,gain:-compare(r).ratio,change:prior(r).ratio,progress:-prior(r).ratio,time:-r.results.tep.median}[val('order')]);
+  shown.sort((a,b)=>(Number.isFinite(score(a))?score(a):Infinity)-(Number.isFinite(score(b))?score(b):Infinity)||a.name.localeCompare(b.name)||a.n-b.n);
+  const count=key=>shown.filter(r=>compare(r).decision===key).length;
+  const cards=[['Rows',shown.length],['tep wins',count('tep'),'win'],['Rival wins',count('C')+count('Rust')+count('tep08'),'loss'],['Unclear',count('inconclusive')],['Unavailable',count('unavailable')],['Slower vs 0.8',shown.filter(r=>r.flags.includes('time')).length,'loss']];
+  $('cards').innerHTML=cards.map(([name,n,c])=>'<div><span class="eyebrow">'+name+'</span><strong class="'+(c||'')+'">'+n+'</strong></div>').join('');
+  $('list').innerHTML=shown.map(r=>{
+    const c=compare(r),old=prior(r);
+    return '<tr><td><button>'+esc(r.name)+'</button><small>'+esc(r.category+' · '+r.profile+(r.run===r.profile?'':' · '+r.run))+'</small></td><td>'+size(r.n)+'</td><td>'+time(r.results.tep.median)+'</td><td>'+ratio(c.ratio)+'</td><td class="'+color(c.decision)+'">'+(labels[c.decision]||esc(c.decision))+'</td><td class="'+color(old.decision)+'">'+ratio(old.ratio)+'</td></tr>';
+  }).join('');
+  Array.from($('list').rows).forEach((tr,i)=>tr.onclick=()=>show(shown[i]));
+  $('list').closest('.scroll').scrollTop=0;
+  show(shown[0]);
+}
+for(const id of ['search','profile','category','rival','filter','run','order'])$(id).oninput=render;
+render();
+const experiments=JSON.parse($('stages').textContent);
+function checkpoints(){
+  $('blocks').innerHTML=experiments.filter(r=>r.name===val('work')).map(r=>{
+    const max=Math.max(...Object.values(r.series).map(s=>s.ci99[1]));
+    const bars=Object.entries(r.series).map(([stage,s])=>{
+      const [lo,hi]=s.ci99,hue=stage.includes('Rejected')?'#c35b37':stage==='0.8'?'#487082':'#078469';
+      return '<div class="measure" title="'+time(lo)+' – '+time(hi)+'"><span>'+esc(stage)+'</span><div class="track"><div class="bar" style="width:'+100*s.median/max+'%;background:'+hue+'"></div><div class="range" style="left:'+100*lo/max+'%;width:'+100*(hi-lo)/max+'%"></div></div><span>'+time(s.median)+'</span></div>';
+    }).join('');
+    return '<article><h3>'+esc(r.block)+' · N = '+size(r.n)+'</h3>'+bars+'</article>';
+  }).join('');
+}
+if(experiments.length){
+  $('history').hidden=false;
+  for(const name of new Set(experiments.map(r=>r.name)))$('work').add(new Option(name,name));
+  $('work').oninput=checkpoints;
+  checkpoints();
+}
+</script>
+</html>
