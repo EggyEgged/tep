@@ -1,0 +1,82 @@
+import std.channel
+import std.thread
+
+fn send_delayed_str(tx: channel.Sender[String]):
+    thread.sleep_ms(15)
+    tx.send(String.from("from-str")).expect("send str")
+
+fn send_delayed_int(tx: channel.Sender[i32]):
+    thread.sleep_ms(15)
+    tx.send(99).expect("send int")
+
+fn main():
+    let (itx, irx): (channel.Sender[i32], channel.Receiver[i32]) = channel.bounded(4)
+    let (stx, srx): (channel.Sender[String], channel.Receiver[String]) = channel.bounded(4)
+    let (btx, brx): (channel.Sender[bool], channel.Receiver[bool]) = channel.bounded(4)
+
+    # Empty Select reports None on all wait modes.
+    let empty_sel = channel.Select.new()
+    assert(empty_sel.try_ready().is_none())
+    assert(empty_sel.ready().is_none())
+    assert(empty_sel.ready_timeout_ms(10).is_none())
+    drop(empty_sel)
+
+    # Register three differently typed receivers.
+    var sel = channel.Select.new()
+    let i_idx = sel.recv(&irx)
+    let s_idx = sel.recv(&srx)
+    let b_idx = sel.recv(&brx)
+    assert(i_idx == 0 and s_idx == 1 and b_idx == 2)
+
+    assert(sel.try_ready().is_none())
+    assert(sel.ready_timeout_ms(15).is_none())
+
+    # Send across all three channels and drain with Select.ready.
+    itx.send(10).expect("send i32")
+    stx.send(String.from("hello")).expect("send String")
+    btx.send(true).expect("send bool")
+
+    var int_sum: i32 = 0
+    var str_len: usize = 0
+    var bool_count: usize = 0
+    for _ in 0..3:
+        let idx = sel.ready().expect("ready index")
+        if idx == i_idx:
+            int_sum += irx.recv().expect("recv i32")
+        elif idx == s_idx:
+            str_len += srx.recv().expect("recv String").len()
+        elif idx == b_idx:
+            if brx.recv().expect("recv bool"):
+                bool_count += 1
+        else:
+            panic("unexpected select index")
+
+    assert(int_sum == 10)
+    assert(str_len == 5)
+    assert(bool_count == 1)
+
+    # Wait with ready_timeout_ms until a worker thread sends on the String channel.
+    let stx_worker = stx.clone()
+    let t1 = thread.spawn(move || send_delayed_str(stx_worker)).expect("spawn t1")
+    let ready_idx = sel.ready_timeout_ms(500).expect("expected ready String channel")
+    assert(ready_idx == s_idx)
+    let got_str = srx.recv().expect("recv delayed str")
+    t1.join()
+    assert(got_str.as_str() == "from-str")
+
+    # Drop sel while receivers are still alive.
+    drop(sel)
+
+    # select2 and select2_timeout_ms helpers.
+    assert(channel.select2_timeout_ms(&irx, &srx, 15).is_none())
+    let itx_worker = itx.clone()
+    let t2 = thread.spawn(move || send_delayed_int(itx_worker)).expect("spawn t2")
+    let which = channel.select2(&irx, &srx)
+    assert(which == 0)
+    let got_int = irx.recv().expect("recv delayed int")
+    t2.join()
+    assert(got_int == 99)
+
+    print(int_sum)
+    print(got_str)
+    print(got_int)

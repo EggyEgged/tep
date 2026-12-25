@@ -1,9 +1,11 @@
+import std.channel
 import std.env
 import std.fs
 import std.http
 import std.io
 import std.json
 import std.net
+import std.thread
 import std.time
 import package.api
 import package.config
@@ -29,18 +31,40 @@ fn http_error_response(err: &http.HttpError) -> Option[http.Response]:
         case _:
             return None
 
+# Only owned requests and responses cross the database boundary.
+
+type Job = (http.Request, channel.OneshotSender[http.Response])
+
+fn dispatch(jobs: &channel.Sender[Job], req: http.Request) -> http.Response:
+    let (
+        tx,
+        rx
+    ): (
+        channel.OneshotSender[http.Response],
+        channel.OneshotReceiver[http.Response]
+    ) = channel.oneshot(
+    )
+    if jobs.send((req, tx)).is_err():
+        return api.error_response(503, "database unavailable")
+    match rx.recv():
+        case Ok(response):
+            return response
+        case Err(_):
+            return api.error_response(503, "database unavailable")
+
 fn handle_connection(
     stream: &mut net.TcpStream,
-    router: &http.Router,
-    db: &sqlite.Database,
+    jobs: &channel.Sender[Job],
     limits: &http.Limits,
     logger: &log.Logger,
 ):
     var started = time.Instant.now().ok()
     match http.read_request_with_limits(stream, limits):
         case Ok(req):
-            let resp = api.handle_request(router, db, &req)
-            match http.write_response(stream, &resp):
+            let method = req.method.clone()
+            let path = req.path.clone()
+            let resp = dispatch(jobs, req)
+            match http.write_response_with_limits(stream, &resp, limits):
                 case Ok(_):
                     pass
                 case Err(err):
@@ -50,7 +74,12 @@ fn handle_connection(
                 case Some(t0):
                     match t0.elapsed():
                         case Ok(elapsed):
-                            logger.request(req.method.as_str(), req.path.as_str(), resp.status, &elapsed)
+                            logger.request(
+                                method.as_str(),
+                                path.as_str(),
+                                resp.status,
+                                &elapsed
+                            )
                         case Err(_):
                             logger.info("request completed")
                 case None:
@@ -58,7 +87,7 @@ fn handle_connection(
         case Err(err):
             match http_error_response(&err):
                 case Some(resp):
-                    match http.write_response(stream, &resp):
+                    match http.write_response_with_limits(stream, &resp, limits):
                         case Ok(_):
                             pass
                         case Err(werr):
@@ -82,7 +111,48 @@ fn format_listen_url(host: &str, port: u64) -> String:
         return f"http://[{host}]:{port}/"
     return f"http://{host}:{port}/"
 
-fn serve(cfg: &config.Config, logger: &log.Logger, db: &sqlite.Database, listener: &net.TcpListener) -> i32:
+fn worker(
+    connections: channel.Receiver[net.TcpStream],
+    jobs: channel.Sender[Job],
+    limits: http.Limits,
+    level: u8,
+):
+    let logger = log.Logger.new(level)
+    while true:
+        match connections.recv():
+            case Err(_):
+                return
+            case Ok(conn):
+                var stream = conn
+                handle_connection(&mut stream, &jobs, &limits, &logger)
+
+fn accept_loop(
+    listener: net.TcpListener,
+    connections: channel.Sender[net.TcpStream],
+    max_requests: u64,
+    level: u8,
+) -> i32:
+    let logger = log.Logger.new(level)
+    var handled: u64 = 0
+    while max_requests == 0 or handled < max_requests:
+        match listener.accept():
+            case Err(err):
+                let emsg = f"accept error: {err}"
+                logger.warn(emsg.as_str())
+                continue
+            case Ok(conn):
+                if connections.send(conn).is_err():
+                    logger.error("no HTTP workers available")
+                    return 1
+                handled += 1
+    return 0
+
+fn serve(
+    cfg: &config.Config,
+    logger: &log.Logger,
+    db: &sqlite.Database,
+    listener: net.TcpListener
+) -> i32:
     var actual_port: u64 = 0
     match listener.local_port():
         case Ok(p):
@@ -90,6 +160,47 @@ fn serve(cfg: &config.Config, logger: &log.Logger, db: &sqlite.Database, listene
         case Err(err):
             let emsg = f"failed to query local port: {err}"
             logger.error(emsg.as_str())
+            return 1
+    let (
+        sockets,
+        incoming
+    ): (
+        channel.Sender[net.TcpStream],
+        channel.Receiver[net.TcpStream]
+    ) = channel.bounded(
+        8
+    )
+    let (jobs, requests): (channel.Sender[Job], channel.Receiver[Job]) = channel.bounded(4)
+    let level = cfg.log_threshold()
+    var workers: Vec[thread.JoinHandle[()]] = []
+    for _ in 0..4:
+        let rx = incoming.clone()
+        let tx = jobs.clone()
+        let limits = http.Limits(
+            max_header_bytes=65536,
+            max_headers=100,
+            max_body_bytes=cfg.max_body,
+            timeout_ms=cfg.timeout_ms,
+        )
+        match thread.spawn(move || worker(rx, tx, limits, level)):
+            case Ok(h):
+                workers.push(h)
+            case Err(_):
+                logger.error("cannot start HTTP worker")
+                drop(sockets)
+                for h in workers:
+                    h.join()
+                return 1
+    drop(incoming)
+    drop(jobs)
+    let count = cfg.max_requests
+    let acceptor = match thread.spawn(move || accept_loop(listener, sockets, count, level)):
+        case Ok(h):
+            h
+        case Err(_):
+            logger.error("cannot start listener thread")
+            for h in workers:
+                h.join()
             return 1
     let url = format_listen_url(cfg.host.as_str(), actual_port)
     print(url)
@@ -100,24 +211,20 @@ fn serve(cfg: &config.Config, logger: &log.Logger, db: &sqlite.Database, listene
             pass
     logger.startup(cfg.host.as_str(), actual_port, cfg.db.as_str())
     let router = api.build_router()
-    let limits = http.Limits(
-        max_header_bytes=65536,
-        max_headers=100,
-        max_body_bytes=cfg.max_body,
-        timeout_ms=cfg.timeout_ms,
-    )
-    var handled: u64 = 0
-    while cfg.max_requests == 0 or handled < cfg.max_requests:
-        match listener.accept():
-            case Err(err):
-                let emsg = f"accept error: {err}"
-                logger.warn(emsg.as_str())
-                continue
-            case Ok(conn):
-                var stream = conn
-                handle_connection(&mut stream, &router, db, &limits, logger)
-                handled += 1
-    return 0
+    # Keep the SQLite handle and every statement on this thread. After
+    # accept_loop exits, workers drain the socket queue and drop their senders.
+    while true:
+        match requests.recv():
+            case Ok(job):
+                let (req, reply) = job
+                let resp = api.handle_request(&router, db, &req)
+                if reply.send(resp).is_err():
+                    logger.warn("HTTP worker disconnected")
+            case Err(_):
+                break
+    for h in workers:
+        h.join()
+    return acceptor.join()
 
 fn run_with_config(cfg: &config.Config) -> i32:
     let logger = log.Logger.new(cfg.log_threshold())
@@ -134,12 +241,7 @@ fn run_with_config(cfg: &config.Config) -> i32:
                     logger.error(emsg.as_str())
                     code = 1
                 case Ok(listener):
-                    code = serve(cfg, &logger, &db, &listener)
-                    match listener.close():
-                        case Ok(_):
-                            pass
-                        case Err(_):
-                            pass
+                    code = serve(cfg, &logger, &db, listener)
             match db.close():
                 case Ok(_):
                     pass
@@ -204,7 +306,16 @@ test "sqlite CRUD round trip on temp file":
 test "sqlite parameterized query resists SQL injection":
     let db = sqlite.Database.open(":memory:").expect("memory db")
     let payload = "'; DROP TABLE tasks; --"
-    let created = db.create_task(payload, "desc \"quoted\"\nline", "open", "low", None, "2026-12-25T00:00:00Z").expect("create")
+    let created = db.create_task(
+        payload,
+        "desc \"quoted\"\nline",
+        "open",
+        "low",
+        None,
+        "2026-12-25T00:00:00Z"
+    ).expect(
+        "create"
+    )
     let fetched = db.get_task(created.id).expect("get").expect("row")
     assert(fetched.title.as_str() == payload)
     let filtered = db.list_tasks(Some("open"), Some("low"), 10, 0).expect("list")
@@ -217,7 +328,12 @@ test "sqlite parameterized query resists SQL injection":
 
 test "config parsing and validation":
     var kv = config.Config.defaults()
-    config.parse_config_text(&mut kv, "# comment\n\nhost = 0.0.0.0\nport = 9090\ndb = \"data.db\"\nlog_level = DEBUG\nmax_body = 4096\ntimeout_ms = 5000\n").expect("kv config")
+    config.parse_config_text(
+        &mut kv,
+        "# comment\n\nhost = 0.0.0.0\nport = 9090\ndb = \"data.db\"\nlog_level = DEBUG\nmax_body = 4096\ntimeout_ms = 5000\n"
+    ).expect(
+        "kv config"
+    )
     config.validate(&kv).expect("valid kv")
     assert(kv.host.as_str() == "0.0.0.0")
     assert(kv.port == 9090)
@@ -227,7 +343,12 @@ test "config parsing and validation":
     assert(kv.timeout_ms == 5000)
 
     var js = config.Config.defaults()
-    config.parse_config_text(&mut js, "{\"host\":\"127.0.0.1\",\"port\":0,\"log_level\":\"warn\",\"max_body\":2048,\"timeout_ms\":3000}").expect("json config")
+    config.parse_config_text(
+        &mut js,
+        "{\"host\":\"127.0.0.1\",\"port\":0,\"log_level\":\"warn\",\"max_body\":2048,\"timeout_ms\":3000}"
+    ).expect(
+        "json config"
+    )
     config.validate(&js).expect("valid json")
     assert(js.port == 0)
     assert(js.log_level.as_str() == "warn")
@@ -267,7 +388,11 @@ test "api validators and router matching":
 
     let db = sqlite.Database.open(":memory:").expect("db")
     let router = api.build_router()
-    let req = http.parse_request(String.from("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")).expect("req")
+    let req = http.parse_request(
+        String.from("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    ).expect(
+        "req"
+    )
     let resp = api.handle_request(&router, &db, &req)
     assert(resp.status == 200)
     let body = resp.body_text().expect("body")

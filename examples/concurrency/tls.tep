@@ -1,0 +1,46 @@
+import std.thread
+
+fn add_to(slot: &mut i32, delta: i32) -> i32:
+    *slot += delta
+    return *slot
+
+fn append_tag(slot: &mut String, tag: &str) -> usize:
+    slot.push_str(tag)
+    return slot.len()
+
+fn run_counter_worker(key: &thread.LocalKey[i32], delta: i32) -> i32:
+    let _ = key.with_mut(|v| add_to(v, delta))
+    return key.with(|v| *v)
+
+fn run_label_worker(label: &thread.LocalKey[String], suffix: &str) -> String:
+    let _ = label.with_mut(|s| append_tag(s, suffix))
+    return label.with(|s| s.clone())
+
+fn run_tls_checks(
+    s: &thread.Scope,
+    counter: &thread.LocalKey[i32],
+    label: &thread.LocalKey[String],
+) -> (i32, i32, String):
+    let h1 = s.spawn(move || run_counter_worker(counter, 1)).expect("worker 1")
+    let h2 = s.spawn(move || run_counter_worker(counter, 20)).expect("worker 2")
+    let h3 = s.spawn(move || run_label_worker(label, "worker")).expect("label worker")
+    return (h1.join(), h2.join(), h3.join())
+
+fn main():
+    let counter = thread.LocalKey.new(move || 10)
+    let prefix = String.from("tls-")
+    let label = thread.LocalKey.new(move || prefix.clone())
+
+    # Main thread mutates its own TLS instances
+    print(counter.with_mut(|v| add_to(v, 5)))
+    let _ = label.with_mut(|s| append_tag(s, "main"))
+
+    # Workers get independent TLS instances initialized from the same closures
+    let (w1, w2, wlabel) = thread.scope(|s| run_tls_checks(s, &counter, &label))
+    print(w1)
+    print(w2)
+    print(wlabel)
+
+    # Main thread's TLS instances remain unaffected
+    print(counter.with(|v| *v))
+    print(label.with(|s| s.clone()))

@@ -1,0 +1,8 @@
+struct MutexGuard[T]:
+    handle: u64
+
+fn bad(g: MutexGuard[i32]):
+    *g = 2
+
+fn main():
+    pass

@@ -62,6 +62,11 @@ pub fn format_with_width(src: &Source, width: usize) -> Result<String, Vec<Diagn
                 return 0;
             }
             let next = levels.range(line..).next().map(|(_, n)| *n).unwrap_or(0);
+            // A method's docs belong to the following declaration even when
+            // the lexer has not yet emitted the previous body's dedent.
+            if ts[0].kind == Kind::Doc {
+                return next;
+            }
             let prev = levels
                 .range(..line)
                 .next_back()
@@ -109,6 +114,7 @@ pub fn format_with_width(src: &Source, width: usize) -> Result<String, Vec<Diagn
                             | "match"
                             | "case"
                             | "not"
+                            | "await"
                             | "mut"
                             | "let"
                             | "var"
@@ -216,6 +222,7 @@ fn is_prefix_context(prev: &str) -> bool {
             | "and"
             | "or"
             | "not"
+            | "await"
             | "return"
             | "in"
             | ".."

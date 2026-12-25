@@ -1,0 +1,11 @@
+struct Handle:
+    ptr: *const i32
+
+fn send_it[T: Send + 'static](value: T):
+    pass
+
+fn bad(h: Handle):
+    send_it(h)
+
+fn main():
+    pass

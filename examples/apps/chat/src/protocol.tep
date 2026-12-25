@@ -1,0 +1,128 @@
+pub const MAX_LINE_BYTES: usize = 1024
+
+pub const MAX_NICK_BYTES: usize = 32
+
+## Parsed line-delimited command sent from a chat client to the server.
+pub enum ClientCmd:
+    Join(String)
+    Msg(String)
+    Quit
+    Shutdown
+
+## Validate a chat nickname (1..=32 bytes, printable ASCII without whitespace).
+pub fn validate_nick(raw: &str) -> Result[String, String]:
+    let nick = raw.trim()
+    if nick.is_empty():
+        return Err(String.from("nickname must not be empty"))
+    if nick.len() > MAX_NICK_BYTES:
+        return Err(String.from("nickname exceeds 32 bytes"))
+    for b in nick.bytes():
+        let c = *b
+        if c <= 32 or c >= 127:
+            return Err(String.from("nickname must use printable non-space ASCII characters"))
+    return Ok(String.from(nick))
+
+## Parse one client protocol line (with trailing CR/LF already stripped).
+pub fn parse_client_line(raw: &str) -> Result[ClientCmd, String]:
+    let line = raw.trim_end()
+    if line.len() > MAX_LINE_BYTES:
+        return Err(String.from("line exceeds maximum length"))
+    if line == "/quit":
+        return Ok(ClientCmd.Quit)
+    if line == "/shutdown":
+        return Ok(ClientCmd.Shutdown)
+    if line.starts_with("JOIN "):
+        let rest = line.get_range(5..line.len()).expect("JOIN slice")
+        let nick = validate_nick(rest)?
+        return Ok(ClientCmd.Join(nick))
+    if line.starts_with("MSG "):
+        let text = line.get_range(4..line.len()).expect("MSG slice")
+        if text.is_empty():
+            return Err(String.from("message must not be empty"))
+        for b in text.bytes():
+            let c = *b
+            if c == 0 or c == 10 or c == 13:
+                return Err(String.from("message contains invalid control byte"))
+        return Ok(ClientCmd.Msg(String.from(text)))
+    return Err(String.from("unknown command (expected JOIN <nick>, MSG <text>, /quit, or /shutdown)"))
+
+## Format a JOIN broadcast line.
+pub fn format_join(nick: &str) -> String:
+    return f"JOIN {nick}\n"
+
+## Format a chat message broadcast line.
+pub fn format_chat(nick: &str, text: &str) -> String:
+    return f"{nick}: {text}\n"
+
+## Format a LEAVE broadcast line.
+pub fn format_leave(nick: &str) -> String:
+    return f"LEAVE {nick}\n"
+
+## Format a server error line.
+pub fn format_err(reason: &str) -> String:
+    return f"ERR {reason}\n"
+
+## Incremental UTF-8 line decoder preserving coalesced bytes across TCP reads.
+pub struct LineBuffer:
+    buf: Vec[u8]
+
+impl LineBuffer:
+    ## Create an empty line decoder buffer.
+    pub fn new() -> LineBuffer:
+        return LineBuffer(buf=[])
+
+    ## Append newly received raw TCP bytes.
+    pub fn push_bytes(&mut self, data: &[u8]):
+        for b in data:
+            self.buf.push(*b)
+
+    ## Extract the next complete LF/CRLF-terminated UTF-8 line, if available.
+    pub fn pop_line(&mut self, max_bytes: usize) -> Result[Option[String], String]:
+        var found: Option[usize] = None
+        for i in 0..self.buf.len():
+            if self.buf[i] == 10:
+                found = Some(i)
+                break
+        match found:
+            case None:
+                if self.buf.len() > max_bytes:
+                    return Err(String.from("line exceeds maximum length"))
+                return Ok(None)
+            case Some(nl_idx):
+                var line_end = nl_idx
+                if line_end > 0 and self.buf[line_end - 1] == 13:
+                    line_end -= 1
+                if line_end > max_bytes:
+                    return Err(String.from("line exceeds maximum length"))
+                var line_bytes: Vec[u8] = Vec.with_capacity(line_end)
+                for i in 0..line_end:
+                    line_bytes.push(self.buf[i])
+                let consumed = nl_idx + 1
+                var rest: Vec[u8] = Vec.with_capacity(self.buf.len() - consumed)
+                for i in consumed..self.buf.len():
+                    rest.push(self.buf[i])
+                self.buf = rest
+                match String.from_utf8(line_bytes):
+                    case Ok(s):
+                        return Ok(Some(s))
+                    case Err(_):
+                        return Err(String.from("invalid UTF-8 in line"))
+
+    ## Consume any trailing unterminated bytes at EOF as a final line.
+    pub fn take_tail(&mut self, max_bytes: usize) -> Result[Option[String], String]:
+        if self.buf.is_empty():
+            return Ok(None)
+        if self.buf.len() > max_bytes:
+            return Err(String.from("line exceeds maximum length"))
+        var raw = core.mem.take(&mut self.buf)
+        if not raw.is_empty() and raw[raw.len() - 1] == 13:
+            match raw.pop():
+                case Some(_):
+                    pass
+                case None:
+                    pass
+        match String.from_utf8(raw):
+            case Ok(s):
+                return Ok(Some(s))
+            case Err(_):
+                return Err(String.from("invalid UTF-8 in trailing line"))

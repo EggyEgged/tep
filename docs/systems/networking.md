@@ -1,4 +1,4 @@
-# Networking, HTTP/1.1, and TLS in 0.3.0-dev.2
+# Networking, HTTP/1.1, and TLS in 0.4.0-dev.1
 
 Experimental `std.net`, `std.http`, and `std.tls` provide blocking Linux
 sockets, strict HTTP/1.1 framing, and verified TLS 1.2+ in native programs.
@@ -51,7 +51,26 @@ HTTPS verification with zero ASan/LSan leaks is exercised by
   `read_response_tls`, `read_response_tls_with_limits`. Includes
   `Transfer-Encoding` / `Content-Length` smuggling checks and chunked decoding.
 - Backwards-compatible `parse_request(headers: String)` and `respond(...)`
-  remain available. Known gaps: `read_request` reads headers byte-at-a-time via
-  `net.read_headers`, `parse_request` allocates eagerly via `split()` (see
-  [v03_compare](../../benchmarks/v03_compare/README.md)), `write_response` uses
-  a fixed 10 s timeout, and keep-alive pooling / HTTP/2 / async I/O are pending.
+  remain available. The default response write timeout is 10 seconds.
+  Use `write_response_timeout` or `write_response_with_limits` to override it.
+  The TLS variants are `write_response_tls_timeout` and `write_response_tls_with_limits`.
+
+## Async networking
+
+Use [AsyncTcpListener, AsyncTcpStream and AsyncUdpSocket](../../examples/concurrency/async_tcp_udp.tep)
+with the [task runtime](async.md). `std.tls` supplies `AsyncTlsStream` and
+`AsyncTlsAcceptor`. HTTPS clients verify the certificate chain and the
+requested DNS name or IP address. `AsyncClient.with_ca_file` uses a custom
+CA bundle and bypasses pooling to isolate trust configurations.
+
+[AsyncClient and AsyncServer](../../examples/concurrency/async_http.tep)
+support HTTP/1.1 keep-alive. `ConnectionPool.new(per_host, total)` bounds
+idle connections. Bound active requests separately. A stale pooled connection
+can trigger one fresh retry on GET or HEAD. There is no automatic POST replay.
+Request bodies are sent with a known length. The async client rejects
+outgoing transfer coding and inconsistent Content-Length values.
+
+`AsyncServer.with_limits` bounds headers, bodies, timeouts and active
+connections. Cancelling the shutdown token stops admission and allows active
+handlers to drain. The server example listens on plain TCP. HTTP/2, pipelining
+and production-grade overload management remain outside this checkpoint.

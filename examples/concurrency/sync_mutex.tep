@@ -1,0 +1,103 @@
+import std.sync
+import std.thread
+
+fn inc_worker(counter: sync.Arc[sync.Mutex[i64]], iters: i64):
+    for _ in 0..iters:
+        var guard = (*counter).lock()
+        *guard = *guard + 1
+
+fn collect_worker(log: sync.Arc[sync.Mutex[Vec[String]]], id: i32):
+    var guard = (*log).lock()
+    (*guard).push(f"worker-{id}")
+
+fn worker(counter: sync.Arc[sync.Mutex[i64]], log: sync.Arc[sync.Mutex[Vec[String]]], id: i32):
+    inc_worker(counter, 250)
+    collect_worker(log, id)
+
+fn main():
+    let counter: sync.Arc[sync.Mutex[i64]] = sync.Arc.new(sync.Mutex.new(0))
+    let log: sync.Arc[sync.Mutex[Vec[String]]] = sync.Arc.new(sync.Mutex.new([]))
+
+    # Exercise try_lock contention handling.
+    let held = (*counter).lock()
+    assert((*counter).try_lock().is_none())
+    drop(held)
+    match (*counter).try_lock():
+        case Some(g):
+            assert(*g == 0)
+        case None:
+            panic("expected unlocked mutex")
+
+    var handles: Vec[thread.JoinHandle[()]] = []
+    for i in 0..4:
+        let c = counter.clone()
+        let l = log.clone()
+        let id = i.truncate_i32()
+        handles.push(thread.spawn(move || worker(c, l, id)).expect("spawn"))
+
+    for h in handles:
+        h.join()
+
+        # Check Weak downgrade, upgrade while alive, and ptr_eq.
+    let weak = counter.downgrade()
+    assert(counter.strong_count() == 1)
+    assert(counter.weak_count() == 1)
+    assert(weak.strong_count() == 1)
+    assert(weak.weak_count() == 1)
+    match weak.upgrade():
+        case Some(upgraded):
+            assert(counter.ptr_eq(&upgraded))
+            assert(counter.strong_count() == 2)
+        case None:
+            panic("expected live weak upgrade")
+
+    let empty_weak: sync.Weak[i32] = sync.Weak.new()
+    assert(empty_weak.upgrade().is_none())
+    assert(empty_weak.strong_count() == 0)
+    assert(empty_weak.weak_count() == 0)
+
+    # try_unwrap fails while a second Arc exists, then succeeds when unique.
+    let extra = counter.clone()
+    let counter2 = match counter.try_unwrap():
+        case Ok(_):
+            panic("expected try_unwrap Err with two strong refs")
+        case Err(a):
+            a
+    drop(extra)
+    let mu = match counter2.try_unwrap():
+        case Ok(m):
+            m
+        case Err(_):
+            panic("expected try_unwrap Ok with one strong ref")
+    assert(weak.upgrade().is_none())
+    let total = mu.into_inner()
+    assert(total == 1000)
+
+    # Arc.get_mut succeeds only when strong == 1 and weak == 0.
+    var solo: sync.Arc[String] = sync.Arc.new(String.from("hello"))
+    match solo.get_mut():
+        case Some(s):
+            s.push_str(" world")
+        case None:
+            panic("expected unique Arc.get_mut")
+    let w2 = solo.downgrade()
+    assert(solo.get_mut().is_none())
+    drop(w2)
+    let text = match solo.try_unwrap():
+        case Ok(s):
+            s
+        case Err(_):
+            panic("expected solo unwrap")
+    assert(text.as_str() == "hello world")
+
+    let log_mu = match log.try_unwrap():
+        case Ok(m):
+            m
+        case Err(_):
+            panic("expected log unwrap")
+    let entries = log_mu.into_inner()
+    assert(entries.len() == 4)
+
+    print(total)
+    print(entries.len())
+    print(text)

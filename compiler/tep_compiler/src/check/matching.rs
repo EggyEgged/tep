@@ -4,8 +4,15 @@ use super::place::Storage;
 use super::*;
 use crate::coverage::{Shape, witness};
 
+type MatchPlan<'a> = (Local, Storage, Option<bool>, Vec<(&'a Case, Vec<Shape>)>);
+
 impl Checker<'_> {
-    pub(super) fn choice(&mut self, expr: &Expr, cases: &[Case], span: Span) -> DResult<()> {
+    fn prepare_match<'a>(
+        &mut self,
+        expr: &Expr,
+        cases: &'a [Case],
+        span: Span,
+    ) -> DResult<MatchPlan<'a>> {
         let id = self.expr(expr, None)?;
         let (subject, mode) = self.match_subject(id, span)?;
         let ty = &subject.ty;
@@ -54,6 +61,32 @@ impl Checker<'_> {
             )
             .help(format!("add 'case {witness}:' and handle this value")));
         }
+        Ok((id, subject, mode, arms))
+    }
+
+    fn run_guard(
+        &mut self,
+        q: &Shape,
+        subject: &Storage,
+        mode: Option<bool>,
+        guard: &Expr,
+        fail: BlockId,
+    ) -> DResult<()> {
+        self.scopes.push(Scope::default());
+        self.guarding = Some(subject.place.base);
+        self.commit(q, subject, mode, false, true)?;
+        let value = self.expr(guard, Some(&Ty::Bool))?;
+        self.guarding = None;
+        self.cleanup(self.scopes.len() - 1, Some(value), guard.span);
+        self.scopes.pop();
+        let success = self.new_block();
+        self.end(Term::If(value, success, fail));
+        self.current = success;
+        Ok(())
+    }
+
+    pub(super) fn choice(&mut self, expr: &Expr, cases: &[Case], span: Span) -> DResult<()> {
+        let (id, subject, mode, arms) = self.prepare_match(expr, cases, span)?;
         let exit = self.new_block();
         for (case, alts) in arms {
             let next_case = self.new_block();
@@ -61,16 +94,7 @@ impl Checker<'_> {
                 let next_alt = self.new_block();
                 self.test_shape(&q, &subject, next_alt, case.pat.span)?;
                 if let Some(guard) = &case.guard {
-                    self.scopes.push(Scope::default());
-                    self.guarding = Some(subject.place.base);
-                    self.commit(&q, &subject, mode, false, true)?;
-                    let value = self.expr(guard, Some(&Ty::Bool))?;
-                    self.guarding = None;
-                    self.cleanup(self.scopes.len() - 1, Some(value), guard.span);
-                    self.scopes.pop();
-                    let success = self.new_block();
-                    self.end(Term::If(value, success, next_case));
-                    self.current = success;
+                    self.run_guard(&q, &subject, mode, guard, next_case)?;
                 }
                 self.scopes.push(Scope::default());
                 self.commit(&q, &subject, mode, false, false)?;
@@ -89,6 +113,91 @@ impl Checker<'_> {
         self.current = exit;
         self.emit(Op::End(id), span);
         Ok(())
+    }
+
+    pub(super) fn match_expr(
+        &mut self,
+        expr: &Expr,
+        cases: &[Case],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> DResult<Local> {
+        let (id, subject, mode, arms) = self.prepare_match(expr, cases, span)?;
+        let target = expected
+            .cloned()
+            .unwrap_or_else(|| self.inf.fresh(Class::Any, span));
+        let result = self.local(target.clone(), span);
+        let exit = self.new_block();
+        let mut has_value_arm = false;
+        for (case, alts) in arms {
+            let next_case = self.new_block();
+            for q in alts {
+                let next_alt = self.new_block();
+                self.test_shape(&q, &subject, next_alt, case.pat.span)?;
+                if let Some(guard) = &case.guard {
+                    self.run_guard(&q, &subject, mode, guard, next_case)?;
+                }
+                self.scopes.push(Scope::default());
+                self.commit(&q, &subject, mode, false, false)?;
+                if let Some((last, leading)) = case.body.split_last()
+                    && matches!(last.kind, StmtKind::Expr(_) | StmtKind::Match(..))
+                {
+                    let leading_block = leading.to_vec();
+                    self.statements(&leading_block)?;
+                    let was_open = self.open();
+                    if !was_open {
+                        self.warnings.push(Diagnostic::new(
+                            "W0310",
+                            last.span,
+                            "unreachable statement",
+                        ));
+                        self.current = self.new_block();
+                    }
+                    let val = match &last.kind {
+                        StmtKind::Expr(tail) => self.expr(tail, Some(&target))?,
+                        StmtKind::Match(inner_subj, inner_cases) => {
+                            self.match_expr(inner_subj, inner_cases, Some(&target), last.span)?
+                        }
+                        _ => unreachable!(),
+                    };
+                    if self.open() {
+                        if self.ty(val) == Ty::Never {
+                            self.end(Term::Unreachable);
+                        } else if was_open {
+                            has_value_arm = true;
+                            self.set(result, Rvalue::Read(Place::new(val)), last.span);
+                        }
+                    }
+                } else {
+                    self.statements(&case.body)?;
+                    if self.open() {
+                        has_value_arm = true;
+                        self.inf.unify(&target, &Ty::Unit, case.pat.span)?;
+                        let unit = self.constant(Ty::Unit, Constant::Unit, case.pat.span);
+                        self.set(result, Rvalue::Read(Place::new(unit)), case.pat.span);
+                    }
+                }
+                if self.open() {
+                    self.cleanup(self.scopes.len() - 1, None, case.pat.span);
+                }
+                self.scopes.pop();
+                self.jump(exit);
+                self.current = next_alt;
+            }
+            self.jump(next_case);
+            self.current = next_case;
+        }
+        self.end(Term::Unreachable);
+        self.current = exit;
+        if !has_value_arm {
+            if expected.is_none() {
+                self.inf.unify(&target, &Ty::Never, span)?;
+            }
+            self.end(Term::Unreachable);
+            return Ok(result);
+        }
+        self.emit(Op::End(id), span);
+        Ok(result)
     }
     fn test_shape(&mut self, q: &Shape, s: &Storage, fail: BlockId, span: Span) -> DResult<()> {
         let (base, children) = match q {

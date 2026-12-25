@@ -10,10 +10,58 @@ impl World {
             Ty::Closure(env) => env.fields.iter().any(|t| self.needs_drop(t)),
             Ty::Tuple(ts) => ts.iter().any(|t| self.needs_drop(t)),
             Ty::Array(t, n) => *n != 0 && self.needs_drop(t),
+            Ty::Future(_) => true,
             Ty::Adt(name, _)
-                if matches!(name.as_str(), "Vec" | "String" | "Box" | "VecIntoIter") =>
+                if matches!(name.as_str(), "Vec" | "String" | "Box" | "VecIntoIter")
+                    || matches!(
+                        crate::concurrency::builtin_concurrency_adt(self, name),
+                        Some(
+                            "Arc"
+                                | "Weak"
+                                | "Rc"
+                                | "Mutex"
+                                | "MutexGuard"
+                                | "RwLock"
+                                | "RwLockReadGuard"
+                                | "RwLockWriteGuard"
+                                | "Condvar"
+                                | "Barrier"
+                                | "Semaphore"
+                                | "SemaphorePermit"
+                                | "Once"
+                                | "OnceLock"
+                                | "JoinHandle"
+                                | "ScopedJoinHandle"
+                                | "Scope"
+                                | "ThreadPool"
+                                | "LocalKey"
+                                | "Sender"
+                                | "Receiver"
+                                | "OneshotSender"
+                                | "OneshotReceiver"
+                                | "Select"
+                                | "Runtime"
+                                | "Task"
+                                | "CancellationToken"
+                                | "AsyncMutex"
+                                | "AsyncMutexGuard"
+                                | "AsyncSender"
+                                | "AsyncReceiver"
+                                | "ParPool"
+                                | "Future"
+                                | "LocalFuture"
+                        )
+                    ) =>
             {
                 true
+            }
+            Ty::Adt(name, args)
+                if matches!(
+                    crate::concurrency::builtin_concurrency_adt(self, name),
+                    Some("Cell" | "RefCell")
+                ) =>
+            {
+                args.first().is_some_and(|t| self.needs_drop(t))
             }
             Ty::Adt(..) => self.def(t).is_some_and(|(d, params)| {
                 d.destructor.is_some()
@@ -26,14 +74,17 @@ impl World {
             _ => false,
         }
     }
-    fn leaves(&self, place: Place, t: &Ty, out: &mut BTreeMap<Place, usize>) {
+    pub(crate) fn leaves(&self, place: Place, t: &Ty, out: &mut BTreeMap<Place, usize>) {
         if !self.needs_drop(t) {
             return;
         }
-        if matches!(t, Ty::Tuple(_) | Ty::Closure(_))
+        if !matches!(
+            t,
+            Ty::Adt(n, _) if crate::concurrency::builtin_concurrency_adt(self, n).is_some()
+        ) && (matches!(t, Ty::Tuple(_) | Ty::Closure(_))
             || self
                 .def(t)
-                .is_some_and(|(d, _)| !d.is_enum() && d.destructor.is_none())
+                .is_some_and(|(d, _)| !d.is_enum() && d.destructor.is_none()))
         {
             for (i, ty) in self.fields(t).iter().enumerate() {
                 self.leaves(place.clone().project(Projection::Field(i)), ty, out)
@@ -92,6 +143,7 @@ impl Plan<'_> {
             Op::Set(dst, value) => {
                 match value {
                     Rvalue::Read(p) | Rvalue::Unpack(p, _) => self.mark(p, false, span, out),
+                    Rvalue::Await(fut) => self.mark(&Place::new(*fut), false, span, out),
                     Rvalue::BoxObject(src, _) => self.mark(&Place::new(*src), false, span, out),
                     Rvalue::Builtin(Builtin::Drop, args) => {
                         self.destroy(&Place::new(args[0]), span, out)

@@ -102,6 +102,7 @@ pub fn compile_linked(
                 linker.arg(format!("-l{lib}"));
             }
             if hosted {
+                linker.arg("-pthread");
                 linker.arg("-lm");
             }
         }

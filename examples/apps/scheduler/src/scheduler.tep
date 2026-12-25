@@ -1,0 +1,337 @@
+import std.process
+import std.sync
+import std.task
+
+## Terminal outcome of a scheduled job.
+pub enum JobStatus:
+    Succeeded
+    TimedOut
+    Failed
+    Cancelled
+
+impl JobStatus:
+    ## Short lowercase status label for structured reporting.
+    pub fn as_str(&self) -> &str:
+        match self:
+            case JobStatus.Succeeded:
+                return "succeeded"
+            case JobStatus.TimedOut:
+                return "timed_out"
+            case JobStatus.Failed:
+                return "failed"
+            case JobStatus.Cancelled:
+                return "cancelled"
+
+## Declarative specification for an asynchronous scheduled job.
+pub struct JobSpec:
+    pub id: u32
+    pub name: String
+    pub delay_ms: u64
+    pub interval_ms: u64
+    pub max_ticks: usize
+    pub timeout_ms: u64
+    pub max_retries: usize
+    pub backoff_ms: u64
+    pub work: Work
+
+pub enum Work:
+    Demo(u64, usize)
+    Command(process.Command)
+
+## Result recorded when a scheduled job finishes.
+pub struct JobOutcome:
+    pub id: u32
+    pub name: String
+    pub status: JobStatus
+    pub attempts: usize
+    pub ticks: usize
+    pub retried: usize
+
+## Aggregate metrics for a completed schedule run.
+pub struct ScheduleSummary:
+    pub total: usize
+    pub succeeded: usize
+    pub timed_out: usize
+    pub failed: usize
+    pub cancelled: usize
+    pub retried: usize
+    pub max_active: usize
+    pub outcomes: Vec[JobOutcome]
+
+impl ScheduleSummary:
+    ## Build summary counts from job outcomes and peak observed concurrency.
+    pub fn from_outcomes(outcomes: Vec[JobOutcome], max_active: usize) -> ScheduleSummary:
+        var succeeded: usize = 0
+        var timed_out: usize = 0
+        var failed: usize = 0
+        var cancelled: usize = 0
+        var retried: usize = 0
+        for outcome in &outcomes:
+            retried += outcome.retried
+            match &outcome.status:
+                case JobStatus.Succeeded:
+                    succeeded += 1
+                case JobStatus.TimedOut:
+                    timed_out += 1
+                case JobStatus.Failed:
+                    failed += 1
+                case JobStatus.Cancelled:
+                    cancelled += 1
+        return ScheduleSummary(
+            total=outcomes.len(),
+            succeeded=succeeded,
+            timed_out=timed_out,
+            failed=failed,
+            cancelled=cancelled,
+            retried=retried,
+            max_active=max_active,
+            outcomes=outcomes,
+        )
+
+    ## Format the canonical single-line summary report.
+    pub fn format_line(&self) -> String:
+        return f"summary: total={self.total} succeeded={self.succeeded} timed_out={self.timed_out} retried={self.retried} cancelled={self.cancelled} max_active={self.max_active}"
+
+## Async scheduler enforcing a non-blocking concurrency cap via a permit channel.
+pub struct Scheduler:
+    max_concurrent: usize
+    active: sync.AtomicUsize
+    max_active: sync.AtomicUsize
+    permit_tx: task.AsyncSender[()]
+    permit_rx: task.AsyncReceiver[()]
+
+impl Scheduler:
+    ## Create a scheduler capped at max_concurrent simultaneously executing job attempts.
+    pub fn new(max_concurrent: usize) -> Scheduler:
+        var cap = max_concurrent
+        if cap == 0:
+            cap = 1
+        let (tx, rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(cap)
+        for _ in 0..cap:
+            match tx.try_send(()):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+        return Scheduler(
+            max_concurrent=cap,
+            active=sync.AtomicUsize.new(0),
+            max_active=sync.AtomicUsize.new(0),
+            permit_tx=tx,
+            permit_rx=rx,
+        )
+
+    ## Configured concurrency limit.
+    pub fn cap(&self) -> usize:
+        return self.max_concurrent
+
+    ## Peak number of simultaneously active job attempts observed so far.
+    pub fn peak_active(&self) -> usize:
+        return self.max_active.load(sync.Ordering.SeqCst)
+
+enum AttemptResult:
+    Done
+    WorkFailed
+    TimedOut
+    Cancelled
+
+async fn cancellable_sleep(ms: u64, token: &task.CancellationToken) -> bool:
+    if ms == 0:
+        return not token.is_cancelled()
+    match await task.select(task.sleep_ms(ms), token.cancelled()):
+        case task.Either.First(_):
+            return true
+        case task.Either.Second(_):
+            return false
+
+async fn simulated_work(work_ms: u64, should_fail: bool) -> bool:
+    if work_ms > 0:
+        await task.sleep_ms(work_ms)
+    return not should_fail
+
+async fn run_demo_attempt(
+    work_ms: u64,
+    timeout_ms: u64,
+    should_fail: bool,
+    token: &task.CancellationToken
+) -> AttemptResult:
+    if timeout_ms == 0:
+        match await task.select(simulated_work(work_ms, should_fail), token.cancelled()):
+            case task.Either.Second(_):
+                return AttemptResult.Cancelled
+            case task.Either.First(ok):
+                if ok:
+                    return AttemptResult.Done
+                return AttemptResult.WorkFailed
+    match await task.select(
+        task.timeout_ms(timeout_ms, simulated_work(work_ms, should_fail)),
+        token.cancelled()
+    ):
+        case task.Either.Second(_):
+            return AttemptResult.Cancelled
+        case task.Either.First(tr):
+            match tr:
+                case Err(_):
+                    return AttemptResult.TimedOut
+                case Ok(ok):
+                    if ok:
+                        return AttemptResult.Done
+                    return AttemptResult.WorkFailed
+
+async fn run_attempt(
+    work: &Work,
+    timeout_ms: u64,
+    attempt: usize,
+    token: &task.CancellationToken
+) -> AttemptResult:
+    match work:
+        case Work.Demo(ms, fail_attempts):
+            return await run_demo_attempt(*ms, timeout_ms, attempt < *fail_attempts, token)
+        case Work.Command(command):
+            # The process timeout owns child termination and reaping. Keep the
+            # permit until the child has exited, even after cancellation.
+            if token.is_cancelled():
+                return AttemptResult.Cancelled
+            match await command.status_async():
+                case Ok(code):
+                    if code == 0:
+                        return AttemptResult.Done
+                    return AttemptResult.WorkFailed
+                case Err(_):
+                    return AttemptResult.WorkFailed
+
+## Execute a single job spec honoring delay, periodic ticks, timeout, retries, backoff,
+## the scheduler's async permit cap, and cooperative cancellation.
+pub async fn run_job(
+    sched: sync.Arc[Scheduler],
+    spec: JobSpec,
+    token: task.CancellationToken
+) -> JobOutcome:
+    var attempts: usize = 0
+    var ticks: usize = 0
+    var retried: usize = 0
+    var target_ticks = spec.max_ticks
+    if target_ticks == 0:
+        target_ticks = 1
+
+    if not (await cancellable_sleep(spec.delay_ms, &token)):
+        return JobOutcome(
+            id=spec.id,
+            name=spec.name,
+            status=JobStatus.Cancelled,
+            attempts=attempts,
+            ticks=ticks,
+            retried=retried
+        )
+
+    for tick in 0..target_ticks:
+        if tick > 0:
+            if not (await cancellable_sleep(spec.interval_ms, &token)):
+                return JobOutcome(
+                    id=spec.id,
+                    name=spec.name,
+                    status=JobStatus.Cancelled,
+                    attempts=attempts,
+                    ticks=ticks,
+                    retried=retried
+                )
+        var tick_done = false
+        for attempt in 0..(spec.max_retries + 1):
+            if attempt > 0:
+                retried += 1
+                let wait_ms = spec.backoff_ms * u64.from(attempt)
+                if not (await cancellable_sleep(wait_ms, &token)):
+                    return JobOutcome(
+                        id=spec.id,
+                        name=spec.name,
+                        status=JobStatus.Cancelled,
+                        attempts=attempts,
+                        ticks=ticks,
+                        retried=retried
+                    )
+                    # Acquire async concurrency permit without blocking an OS thread.
+            match await task.select((*sched).permit_rx.recv(), token.cancelled()):
+                case task.Either.Second(_):
+                    return JobOutcome(
+                        id=spec.id,
+                        name=spec.name,
+                        status=JobStatus.Cancelled,
+                        attempts=attempts,
+                        ticks=ticks,
+                        retried=retried
+                    )
+                case task.Either.First(perm_res):
+                    match perm_res:
+                        case Err(_):
+                            return JobOutcome(
+                                id=spec.id,
+                                name=spec.name,
+                                status=JobStatus.Cancelled,
+                                attempts=attempts,
+                                ticks=ticks,
+                                retried=retried
+                            )
+                        case Ok(_):
+                            pass
+            let active_now = (*sched).active.fetch_add(1, sync.Ordering.SeqCst) + 1
+            let _prev_max = (*sched).max_active.fetch_max(active_now, sync.Ordering.SeqCst)
+            attempts += 1
+            let res = await run_attempt(&spec.work, spec.timeout_ms, attempt, &token)
+            let _prev_active = (*sched).active.fetch_sub(1, sync.Ordering.SeqCst)
+            match (*sched).permit_tx.try_send(()):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+            match res:
+                case AttemptResult.Done:
+                    ticks += 1
+                    tick_done = true
+                    break
+                case AttemptResult.Cancelled:
+                    return JobOutcome(
+                        id=spec.id,
+                        name=spec.name,
+                        status=JobStatus.Cancelled,
+                        attempts=attempts,
+                        ticks=ticks,
+                        retried=retried
+                    )
+                case AttemptResult.TimedOut:
+                    if attempt == spec.max_retries:
+                        return JobOutcome(
+                            id=spec.id,
+                            name=spec.name,
+                            status=JobStatus.TimedOut,
+                            attempts=attempts,
+                            ticks=ticks,
+                            retried=retried
+                        )
+                case AttemptResult.WorkFailed:
+                    if attempt == spec.max_retries:
+                        return JobOutcome(
+                            id=spec.id,
+                            name=spec.name,
+                            status=JobStatus.Failed,
+                            attempts=attempts,
+                            ticks=ticks,
+                            retried=retried
+                        )
+        if not tick_done:
+            return JobOutcome(
+                id=spec.id,
+                name=spec.name,
+                status=JobStatus.Failed,
+                attempts=attempts,
+                ticks=ticks,
+                retried=retried
+            )
+
+    return JobOutcome(
+        id=spec.id,
+        name=spec.name,
+        status=JobStatus.Succeeded,
+        attempts=attempts,
+        ticks=ticks,
+        retried=retried
+    )

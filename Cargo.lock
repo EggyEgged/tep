@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "tep"
-version = "0.3.0-dev.2"
+version = "0.4.0-dev.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -423,14 +423,14 @@ dependencies = [
 
 [[package]]
 name = "tep_compiler"
-version = "0.3.0-dev.2"
+version = "0.4.0-dev.1"
 dependencies = [
  "tep_frontend",
 ]
 
 [[package]]
 name = "tep_frontend"
-version = "0.3.0-dev.2"
+version = "0.4.0-dev.1"
 dependencies = [
  "serde_json",
  "unicode-width",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "tep_llvm"
-version = "0.3.0-dev.2"
+version = "0.4.0-dev.1"
 dependencies = [
  "anyhow",
  "tempfile",

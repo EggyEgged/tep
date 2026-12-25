@@ -1,0 +1,57 @@
+import core.ptr
+
+## Borrowed C byte string. The optional slice tracks the backing owner.
+pub struct CStr['a]:
+    backing: Option[&'a [u8]]
+    data: *const u8
+    length: usize
+
+impl['a] CStr['a]:
+    ## Safety: raw must point to an immutable, readable, NUL-terminated
+    ## byte sequence that stays valid for the entire program.
+    pub unsafe fn from_ptr(raw: *const u8) -> CStr['static]:
+        core.mem.assert(not raw.is_null())
+        var count: usize = 0
+        unsafe:
+            while ptr.read(ptr.add(raw, count)) != 0:
+                count += 1
+            return CStr(backing=None, data=raw, length=count)
+
+    ## Safety: raw must point to length non-NUL bytes and a NUL terminator,
+    ## all immutable and readable for the entire program.
+    pub unsafe fn from_raw_parts(raw: *const u8, length: usize) -> CStr['static]:
+        core.mem.assert(not raw.is_null())
+        return CStr(backing=None, data=raw, length=length)
+
+    ## Borrow a byte slice containing exactly one NUL, at the end.
+    pub fn from_bytes_with_nul(bytes: &'a [u8]) -> Option[CStr['a]]:
+        let n = bytes.len()
+        if n == 0 or bytes[n - 1] != 0:
+            return None
+        for i in 0..n - 1:
+            if bytes[i] == 0:
+                return None
+        return Some(CStr(backing=Some(bytes), data=bytes.as_ptr(), length=n - 1))
+
+    pub fn as_ptr(&self) -> *const u8:
+        return self.data
+
+    pub fn len(&self) -> usize:
+        return self.length
+
+    pub fn is_empty(&self) -> bool:
+        return self.len() == 0
+
+    pub fn byte_at(&self, index: usize) -> Option[u8]:
+        if index >= self.len():
+            return None
+        unsafe:
+            return Some(ptr.read(ptr.add(self.data, index)))
+
+    pub fn equals(&self, other: &CStr['a]) -> bool:
+        if self.len() != other.len():
+            return false
+        for i in 0..self.len():
+            if self.byte_at(i).expect("index") != other.byte_at(i).expect("index"):
+                return false
+        return true

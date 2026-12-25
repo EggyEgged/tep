@@ -1,0 +1,78 @@
+## Error returned when constructing a `CString` from bytes containing an interior NUL byte.
+pub enum NulError:
+    InteriorNul(usize)
+
+## Owned NUL-terminated C byte string buffer.
+pub struct CString:
+    bytes: Vec[u8]
+
+impl CString:
+    ## Construct a `CString` from a UTF-8 string slice without interior NUL bytes.
+    pub fn new(text: &str) -> Result[CString, NulError]:
+        return CString.from_bytes(text.bytes())
+
+    ## Construct a `CString` from raw bytes without interior NUL bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result[CString, NulError]:
+        var out: Vec[u8] = Vec.with_capacity(bytes.len() + 1)
+        for i in 0..bytes.len():
+            if bytes[i] == 0:
+                return Err(NulError.InteriorNul(i))
+            out.push(bytes[i])
+        out.push(0)
+        return Ok(CString(bytes=out))
+
+    ## Construct a `CString` by taking ownership of a byte vector without interior NUL bytes.
+    pub fn from_vec(bytes: Vec[u8]) -> Result[CString, NulError]:
+        for i in 0..bytes.len():
+            if bytes[i] == 0:
+                return Err(NulError.InteriorNul(i))
+        var out = bytes
+        out.push(0)
+        return Ok(CString(bytes=out))
+
+    ## Copy a borrowed `CStr` into an owned `CString`.
+    pub fn from_c_str['a](value: &CStr['a]) -> CString:
+        let n = value.len()
+        var out: Vec[u8] = Vec.with_capacity(n + 1)
+        for i in 0..n:
+            out.push(value.byte_at(i).expect("valid CStr index"))
+        out.push(0)
+        return CString(bytes=out)
+
+    ## Return a raw pointer to the NUL-terminated buffer.
+    pub fn as_ptr(&self) -> *const u8:
+        return self.bytes.as_ptr()
+
+    ## Borrow the contents excluding the trailing NUL byte.
+    pub fn as_bytes(&self) -> &[u8]:
+        return self.bytes.get_range(0..self.len()).expect("trailing NUL invariant")
+
+    ## Borrow the contents including the trailing NUL byte.
+    pub fn as_bytes_with_nul(&self) -> &[u8]:
+        return &self.bytes
+
+    ## Borrow this `CString` as a `core.ffi.CStr`.
+    pub fn as_c_str['a](&'a self) -> CStr['a]:
+        return CStr.from_bytes_with_nul(&self.bytes).expect("CString invariant")
+
+    ## Return the byte length excluding the trailing NUL byte.
+    pub fn len(&self) -> usize:
+        return self.bytes.len() - 1
+
+    ## Return true when there are no bytes before the trailing NUL.
+    pub fn is_empty(&self) -> bool:
+        return self.len() == 0
+
+    ## Consume this `CString` and return its bytes excluding the trailing NUL.
+    pub fn into_bytes(self) -> Vec[u8]:
+        var out = self.bytes
+        core.mem.drop(out.pop())
+        return out
+
+    ## Consume this `CString` and return its bytes including the trailing NUL.
+    pub fn into_bytes_with_nul(self) -> Vec[u8]:
+        return self.bytes
+
+    ## Consume this `CString` and decode its contents as UTF-8.
+    pub fn into_string(self) -> Result[String, String]:
+        return String.from_utf8(self.into_bytes())

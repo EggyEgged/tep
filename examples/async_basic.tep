@@ -1,0 +1,61 @@
+enum MathError:
+    Negative
+
+async fn calculate() -> i32:
+    return 42
+
+async fn add_one(x: i32) -> i32:
+    let base = await calculate()
+    return base + x + 1
+
+async fn chain_demo(x: i32) -> i32:
+    let first = await add_one(x)
+    return first * 2
+
+async fn branch_and_loop(limit: i32) -> i32:
+    var total = 0
+    var i = 0
+    while i < limit:
+        if i % 2 == 0:
+            let v = await calculate()
+            total += v
+        else:
+            let v = await add_one(i)
+            total += v
+        i += 1
+    return total
+
+async fn with_owned_string(tag: &str, bonus: i32) -> i32:
+    let label = String.from(tag)
+    let value = await chain_demo(bonus)
+    print(f"{label}{value}")
+    return value
+
+async fn fallible(x: i32) -> Result[i32, MathError]:
+    if x < 0:
+        return Err(MathError.Negative)
+    let base = await calculate()
+    return Ok(base + x)
+
+async fn checked_sum(a: i32, b: i32) -> Result[i32, MathError]:
+    let x = await fallible(a)?
+    let y = await fallible(b)?
+    return Ok(x + y)
+
+async fn main():
+    let result = await calculate()
+    print(result)
+    print(await chain_demo(7))
+    print(await branch_and_loop(4))
+    let _ = await with_owned_string("chain=", 3)
+    match await checked_sum(1, 2):
+        case Ok(v):
+            print(v)
+        case Err(MathError.Negative):
+            print("err")
+    match await checked_sum(1, -5):
+        case Ok(v):
+            print(v)
+        case Err(MathError.Negative):
+            print("neg")
+    drop(calculate())

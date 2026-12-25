@@ -1,0 +1,38 @@
+import std.thread
+
+fn sum_slice(values: &[i32]) -> i32:
+    var total = 0
+    for value in values:
+        total += *value
+    return total
+
+fn double_slice(values: &mut [i32]):
+    for i in 0..values.len():
+        values[i] = values[i] * 2
+
+fn parallel_sum(s: &thread.Scope, values: &[i32]) -> i32:
+    let mid = values.len() / 2
+    let left = &values[0..mid]
+    let right = &values[mid..values.len()]
+    let h1 = s.spawn(move || sum_slice(left)).expect("spawn left")
+    let h2 = s.spawn(move || sum_slice(right)).expect("spawn right")
+    return h1.join() + h2.join()
+
+fn parallel_double(s: &thread.Scope, values: &mut [i32]):
+    let mid = values.len() / 2
+    let (left, right) = values.split_at_mut(mid)
+    let h1 = s.spawn(move || double_slice(left)).expect("spawn mut left")
+    let h2 = s.spawn(move || double_slice(right)).expect("spawn mut right")
+    h1.join()
+    h2.join()
+
+fn main():
+    var values: [i32; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let total = thread.scope(|s| parallel_sum(s, &values))
+    print(total)
+
+    thread.scope(|s| parallel_double(s, &mut values))
+    let doubled = thread.scope(|s| parallel_sum(s, &values))
+    print(doubled)
+    print(values[0])
+    print(values[7])

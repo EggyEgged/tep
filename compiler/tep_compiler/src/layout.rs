@@ -45,12 +45,125 @@ impl World {
                 offsets: vec![0, 8],
             },
             Ty::Raw(..) | Ty::Ref(..) | Ty::Fn(..) => Layout::scalar(8),
+            Ty::Future(_) => Layout {
+                size: 16,
+                align: 8,
+                offsets: vec![0, 8],
+            },
             Ty::Adt(n, args) if n == "Box" && matches!(args.first(), Some(Ty::Dyn(_))) => Layout {
                 size: 16,
                 align: 8,
                 offsets: vec![0, 8],
             },
+            Ty::Adt(n, _)
+                if matches!(
+                    crate::concurrency::builtin_concurrency_adt(self, n),
+                    Some("Future" | "LocalFuture")
+                ) =>
+            {
+                Layout {
+                    size: 16,
+                    align: 8,
+                    offsets: vec![0, 8],
+                }
+            }
+            Ty::Adt(n, _)
+                if matches!(
+                    crate::concurrency::builtin_concurrency_adt(self, n),
+                    Some("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "AsyncMutexGuard")
+                ) =>
+            {
+                Layout {
+                    size: 16,
+                    align: 8,
+                    offsets: vec![0, 8],
+                }
+            }
             Ty::Adt(n, _) if n == "Box" => Layout::scalar(8),
+            Ty::Adt(n, _)
+                if matches!(
+                    crate::concurrency::builtin_concurrency_adt(self, n),
+                    Some(
+                        "Arc"
+                            | "Weak"
+                            | "Rc"
+                            | "Mutex"
+                            | "RwLock"
+                            | "Condvar"
+                            | "Barrier"
+                            | "Semaphore"
+                            | "SemaphorePermit"
+                            | "Once"
+                            | "OnceLock"
+                            | "JoinHandle"
+                            | "ScopedJoinHandle"
+                            | "Scope"
+                            | "ThreadPool"
+                            | "LocalKey"
+                            | "Sender"
+                            | "Receiver"
+                            | "OneshotSender"
+                            | "OneshotReceiver"
+                            | "Select"
+                            | "Runtime"
+                            | "Task"
+                            | "CancellationToken"
+                            | "AsyncMutex"
+                            | "AsyncSender"
+                            | "AsyncReceiver"
+                            | "ParPool"
+                    )
+                ) =>
+            {
+                Layout::scalar(8)
+            }
+            Ty::Adt(n, _)
+                if crate::concurrency::builtin_concurrency_adt(self, n) == Some("AtomicBool") =>
+            {
+                Layout::scalar(1)
+            }
+            Ty::Adt(n, _)
+                if matches!(
+                    crate::concurrency::builtin_concurrency_adt(self, n),
+                    Some("AtomicI32" | "AtomicU32")
+                ) =>
+            {
+                Layout::scalar(4)
+            }
+            Ty::Adt(n, _)
+                if matches!(
+                    crate::concurrency::builtin_concurrency_adt(self, n),
+                    Some("AtomicI64" | "AtomicU64" | "AtomicIsize" | "AtomicUsize" | "AtomicPtr")
+                ) =>
+            {
+                Layout::scalar(8)
+            }
+            Ty::Adt(n, args)
+                if crate::concurrency::builtin_concurrency_adt(self, n) == Some("Cell")
+                    && args.len() == 1 =>
+            {
+                self.layout_inner(&args[0], span, budget)?
+            }
+            Ty::Adt(n, args)
+                if crate::concurrency::builtin_concurrency_adt(self, n) == Some("RefCell")
+                    && args.len() == 1 =>
+            {
+                let inner = self.layout_inner(&args[0], span, budget)?;
+                let align = inner.align.max(8);
+                let offset = 8u64
+                    .checked_next_multiple_of(inner.align)
+                    .ok_or_else(overflow)?;
+                Layout {
+                    size: offset.checked_add(inner.size).ok_or_else(overflow)?,
+                    align,
+                    offsets: vec![0, offset],
+                }
+            }
+            Ty::Adt(n, _) if matches!(n.as_str(), "SliceIterMut") => Layout {
+                size: 24,
+                align: 8,
+                offsets: vec![0, 8, 16],
+            },
             Ty::Adt(n, _) if n == "VecIntoIter" => Layout {
                 size: 32,
                 align: 8,

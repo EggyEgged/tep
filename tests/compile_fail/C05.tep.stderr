@@ -1,0 +1,4 @@
+error[E0301] cannot dereference 'MutexGuard[i32]'
+    --> C05.tep:5:5
+  5 |     *g = 2
+    |     ^^

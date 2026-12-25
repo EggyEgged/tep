@@ -75,7 +75,94 @@ impl Emitter<'_> {
         }
     }
     fn drop_contents(&mut self, t: &Ty) {
+        if self.drop_sync_contents(t) {
+            return;
+        }
+        if self.drop_channel_contents(t) {
+            return;
+        }
+        if self.drop_async_contents(t) {
+            return;
+        }
+        if tep_compiler::async_lower::is_future_ty(&self.program.world, t) {
+            self.drop_future_contents(t);
+            return;
+        }
         let world = &self.program.world;
+        if let Ty::Adt(name, _) = t
+            && let Some(kind) = tep_compiler::concurrency::builtin_concurrency_adt(world, name)
+        {
+            match kind {
+                "JoinHandle" => {
+                    let box_ptr = self.reg("load ptr, ptr %self");
+                    let id = self.id();
+                    let non_null = self.reg(format!("icmp ne ptr {box_ptr}, null"));
+                    self.line(format!(
+                        "  br i1 {non_null}, label %jh_drop{id}, label %jh_done{id}"
+                    ));
+                    self.line(format!("jh_drop{id}:"));
+                    let kind_ptr = self.reg(format!(
+                        "getelementptr {{ i64, ptr }}, ptr {box_ptr}, i32 0, i32 0"
+                    ));
+                    let tag = self.reg(format!("load i64, ptr {kind_ptr}"));
+                    let raw_ptr = self.reg(format!(
+                        "getelementptr {{ i64, ptr }}, ptr {box_ptr}, i32 0, i32 1"
+                    ));
+                    let raw = self.reg(format!("load ptr, ptr {raw_ptr}"));
+                    self.declare("void @tep_rt_free(ptr)");
+                    self.line(format!("  call void @tep_rt_free(ptr {box_ptr})"));
+                    let is_os = self.reg(format!("icmp eq i64 {tag}, 0"));
+                    self.line(format!(
+                        "  br i1 {is_os}, label %jh_os{id}, label %jh_pool{id}"
+                    ));
+                    self.line(format!("jh_os{id}:"));
+                    self.declare("void @tep_rt_thread_detach_or_drop(ptr)");
+                    self.line(format!(
+                        "  call void @tep_rt_thread_detach_or_drop(ptr {raw})"
+                    ));
+                    self.line(format!("  br label %jh_done{id}"));
+                    self.line(format!("jh_pool{id}:"));
+                    self.declare("void @tep_rt_pool_task_drop(ptr)");
+                    self.line(format!("  call void @tep_rt_pool_task_drop(ptr {raw})"));
+                    self.line(format!("  br label %jh_done{id}"));
+                    self.line(format!("jh_done{id}:"));
+                    return;
+                }
+                "ScopedJoinHandle" => {
+                    let raw = self.reg("load ptr, ptr %self");
+                    self.declare("void @tep_rt_scope_join(ptr, ptr)");
+                    self.line(format!(
+                        "  call void @tep_rt_scope_join(ptr {raw}, ptr null)"
+                    ));
+                    return;
+                }
+                "Scope" => {
+                    let ptr = self.reg("load ptr, ptr %self");
+                    self.declare("void @tep_rt_scope_finish(ptr)");
+                    self.line(format!("  call void @tep_rt_scope_finish(ptr {ptr})"));
+                    return;
+                }
+                "ThreadPool" => {
+                    let ptr = self.reg("load ptr, ptr %self");
+                    self.declare("void @tep_rt_pool_drop(ptr)");
+                    self.line(format!("  call void @tep_rt_pool_drop(ptr {ptr})"));
+                    return;
+                }
+                "ParPool" => {
+                    let ptr = self.reg("load ptr, ptr %self");
+                    self.declare("void @tep_rt_par_pool_drop(ptr)");
+                    self.line(format!("  call void @tep_rt_par_pool_drop(ptr {ptr})"));
+                    return;
+                }
+                "LocalKey" => {
+                    let ptr = self.reg("load ptr, ptr %self");
+                    self.declare("void @tep_rt_tls_destroy(ptr)");
+                    self.line(format!("  call void @tep_rt_tls_destroy(ptr {ptr})"));
+                    return;
+                }
+                _ => {}
+            }
+        }
         let ty = self.ty(t);
         if let Ty::Adt(name, args) = t
             && name == "Box"

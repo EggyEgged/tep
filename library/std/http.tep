@@ -105,6 +105,12 @@ impl Limits:
             timeout_ms=10000,
         )
 
+    ## Return a copy of these limits with `timeout_ms` updated (0 disables timeouts).
+    pub fn with_timeout(self, millis: u64) -> Limits:
+        var next = self
+        next.timeout_ms = millis
+        return next
+
 fn is_tchar(b: u8) -> bool:
     if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122):
         return true
@@ -1050,13 +1056,29 @@ fn write_response_generic[S: ChunkIo](stream: &mut S, response: &Response, timeo
         stream.write_all_bytes(&response.body, remaining_ms(deadline)?)?
     return Ok(())
 
-## Write a validated HTTP/1.1 response over a TCP stream.
-pub fn write_response(stream: &mut net.TcpStream, response: &Response) -> Result[(), HttpError]:
-    return write_response_generic(stream, response, 10000)
+## Write a validated HTTP/1.1 response over a TCP stream with an explicit write timeout (0 disables timeouts).
+pub fn write_response_timeout(stream: &mut net.TcpStream, response: &Response, timeout_ms: u64) -> Result[(), HttpError]:
+    return write_response_generic(stream, response, timeout_ms)
 
-## Write a validated HTTP/1.1 response over a TLS stream.
+## Write a validated HTTP/1.1 response over a TCP stream using `limits.timeout_ms`.
+pub fn write_response_with_limits(stream: &mut net.TcpStream, response: &Response, limits: &Limits) -> Result[(), HttpError]:
+    return write_response_generic(stream, response, limits.timeout_ms)
+
+## Write a validated HTTP/1.1 response over a TCP stream using the default 10 second write timeout.
+pub fn write_response(stream: &mut net.TcpStream, response: &Response) -> Result[(), HttpError]:
+    return write_response_timeout(stream, response, 10000)
+
+## Write a validated HTTP/1.1 response over a TLS stream with an explicit write timeout (0 disables timeouts).
+pub fn write_response_tls_timeout(stream: &mut tls.TlsStream, response: &Response, timeout_ms: u64) -> Result[(), HttpError]:
+    return write_response_generic(stream, response, timeout_ms)
+
+## Write a validated HTTP/1.1 response over a TLS stream using `limits.timeout_ms`.
+pub fn write_response_tls_with_limits(stream: &mut tls.TlsStream, response: &Response, limits: &Limits) -> Result[(), HttpError]:
+    return write_response_generic(stream, response, limits.timeout_ms)
+
+## Write a validated HTTP/1.1 response over a TLS stream using the default 10 second write timeout.
 pub fn write_response_tls(stream: &mut tls.TlsStream, response: &Response) -> Result[(), HttpError]:
-    return write_response_generic(stream, response, 10000)
+    return write_response_tls_timeout(stream, response, 10000)
 
 fn read_response_tcp_inner(stream: &mut net.TcpStream, limits: &Limits, skip_body: bool) -> Result[Response, HttpError]:
     let deadline = compute_deadline(limits.timeout_ms)?
@@ -1488,3 +1510,950 @@ impl Client:
     pub fn delete(&self, url: &str) -> Result[Response, HttpError]:
         let headers = Headers.new()
         return self.request("DELETE", url, &headers, "".bytes())
+
+# ---------------------------------------------------------------------------
+# Async HTTP/1.1 keep-alive ConnectionPool, AsyncClient, and AsyncServer
+# ---------------------------------------------------------------------------
+
+## Reusable non-blocking TCP or verified TLS stream stored in a `ConnectionPool`.
+pub enum PooledStream:
+    Tcp(net.AsyncTcpStream)
+    Tls(tls.AsyncTlsStream)
+
+struct PoolEntry:
+    scheme: String
+    host: String
+    port: u64
+    stream: PooledStream
+
+struct PoolInner:
+    max_idle_per_host: usize
+    max_total: usize
+    idle: Vec[PoolEntry]
+
+## Thread-safe bounded pool of idle keep-alive HTTP/HTTPS connections keyed by `(scheme, host, port)`.
+pub struct ConnectionPool:
+    inner: sync.Arc[sync.Mutex[PoolInner]]
+
+impl Clone for ConnectionPool:
+    fn clone(&self) -> ConnectionPool:
+        return ConnectionPool(inner=self.inner.clone())
+
+impl ConnectionPool:
+    ## Create a new bounded connection pool.
+    pub fn new(max_idle_per_host: usize, max_total: usize) -> ConnectionPool:
+        let state = PoolInner(
+            max_idle_per_host=max_idle_per_host,
+            max_total=max_total,
+            idle=[],
+        )
+        return ConnectionPool(inner=sync.Arc.new(sync.Mutex.new(state)))
+
+    ## Create a pool with default bounds: 8 idle per host, 64 idle total.
+    pub fn default() -> ConnectionPool:
+        return ConnectionPool.new(8, 64)
+
+    ## Return the number of idle connections currently cached in this pool.
+    pub fn idle_count(&self) -> usize:
+        let guard = (*self.inner).lock()
+        let count = (*guard).idle.len()
+        drop(guard)
+        return count
+
+    ## Return the configured maximum idle connections per `(scheme, host, port)`.
+    pub fn max_idle_per_host(&self) -> usize:
+        let guard = (*self.inner).lock()
+        let lim = (*guard).max_idle_per_host
+        drop(guard)
+        return lim
+
+    ## Return the configured total maximum idle connections across all hosts.
+    pub fn max_total(&self) -> usize:
+        let guard = (*self.inner).lock()
+        let lim = (*guard).max_total
+        drop(guard)
+        return lim
+
+    ## Close and discard all idle connections currently stored in this pool.
+    pub fn clear(&self):
+        var guard = (*self.inner).lock()
+        (*guard).idle.clear()
+        drop(guard)
+
+    fn take(&self, scheme: &str, host: &str, port: u64) -> Option[PooledStream]:
+        var guard = (*self.inner).lock()
+        var i = (*guard).idle.len()
+        while i > 0:
+            i -= 1
+            let entry = &(*guard).idle[i]
+            if entry.port == port and entry.scheme.as_str() == scheme and eq_ignore_ascii_case(entry.host.as_str(), host):
+                let popped = (*guard).idle.swap_remove(i)
+                drop(guard)
+                return Some(popped.stream)
+        drop(guard)
+        return None
+
+    fn put(&self, scheme: &str, host: &str, port: u64, stream: PooledStream):
+        var guard = (*self.inner).lock()
+        let max_host = (*guard).max_idle_per_host
+        let max_all = (*guard).max_total
+        if max_host == 0 or max_all == 0:
+            drop(guard)
+            drop(stream)
+            return
+        var host_count: usize = 0
+        var first_host_idx: Option[usize] = None
+        for i in 0..(*guard).idle.len():
+            let entry = &(*guard).idle[i]
+            if entry.port == port and entry.scheme.as_str() == scheme and eq_ignore_ascii_case(entry.host.as_str(), host):
+                if first_host_idx.is_none():
+                    first_host_idx = Some(i)
+                host_count += 1
+        if host_count >= max_host:
+            match first_host_idx:
+                case Some(idx):
+                    let evicted = (*guard).idle.swap_remove(idx)
+                    drop(evicted)
+                case None:
+                    pass
+        if (*guard).idle.len() >= max_all:
+            let evicted = (*guard).idle.swap_remove(0)
+            drop(evicted)
+        (*guard).idle.push(PoolEntry(
+            scheme=String.from(scheme),
+            host=String.from(host),
+            port=port,
+            stream=stream,
+        ))
+        drop(guard)
+
+fn async_deadline(timeout_ms: u64) -> Result[u64, HttpError]:
+    return compute_deadline(timeout_ms)
+
+fn async_remaining(deadline: u64) -> Result[u64, HttpError]:
+    return remaining_ms(deadline)
+
+fn header_has_token(headers: &Headers, name: &str, token: &str) -> bool:
+    for raw in headers.get_all(name):
+        for part in raw.split(","):
+            if eq_ignore_ascii_case(trim_ows(part), token):
+                return true
+    return false
+
+fn req_allows_keepalive(req: &Request) -> bool:
+    if req.version.as_str() == "HTTP/1.1":
+        return not header_has_token(&req.headers, "Connection", "close")
+    return header_has_token(&req.headers, "Connection", "keep-alive")
+
+fn resp_allows_keepalive(resp_version: &str, req_headers: &Headers, resp_headers: &Headers, framing: &BodyFraming) -> bool:
+    match framing:
+        case BodyFraming.UntilEof:
+            return false
+        case _:
+            pass
+    if header_has_token(req_headers, "Connection", "close"):
+        return false
+    if header_has_token(resp_headers, "Connection", "close"):
+        return false
+    if resp_version == "HTTP/1.1":
+        return true
+    return header_has_token(resp_headers, "Connection", "keep-alive")
+
+fn is_retryable_pool_error(err: &HttpError) -> bool:
+    match err:
+        case HttpError.Io(io):
+            let c = io.code()
+            return c == 32 or c == 104 or c == 107 or c == 103
+        case HttpError.InvalidResponse(_):
+            return true
+        case _:
+            return false
+
+async fn read_stream_timed(stream: &mut PooledStream, limit: usize, deadline: u64) -> Result[Vec[u8], HttpError]:
+    let rem = async_remaining(deadline)?
+    match stream:
+        case PooledStream.Tcp(tcp):
+            if rem == 0:
+                return (await tcp.read(limit)).map_err(|e| map_io(e))
+            match await task.timeout_ms(rem, tcp.read(limit)):
+                case Ok(res):
+                    return res.map_err(|e| map_io(e))
+                case Err(_):
+                    return Err(HttpError.Timeout)
+        case PooledStream.Tls(tls_s):
+            if rem == 0:
+                return (await tls_s.read(limit)).map_err(|e| map_io(e))
+            match await task.timeout_ms(rem, tls_s.read(limit)):
+                case Ok(res):
+                    return res.map_err(|e| map_io(e))
+                case Err(_):
+                    return Err(HttpError.Timeout)
+
+async fn write_stream_timed(stream: &mut PooledStream, data: &[u8], deadline: u64) -> Result[(), HttpError]:
+    let rem = async_remaining(deadline)?
+    match stream:
+        case PooledStream.Tcp(tcp):
+            if rem == 0:
+                return (await tcp.write_all(data)).map_err(|e| map_io(e))
+            match await task.timeout_ms(rem, tcp.write_all(data)):
+                case Ok(res):
+                    return res.map_err(|e| map_io(e))
+                case Err(_):
+                    return Err(HttpError.Timeout)
+        case PooledStream.Tls(tls_s):
+            if rem == 0:
+                return (await tls_s.write_all(data)).map_err(|e| map_io(e))
+            match await task.timeout_ms(rem, tls_s.write_all(data)):
+                case Ok(res):
+                    return res.map_err(|e| map_io(e))
+                case Err(_):
+                    return Err(HttpError.Timeout)
+
+async fn shutdown_stream_quiet(stream: &mut PooledStream):
+    match stream:
+        case PooledStream.Tcp(tcp):
+            match await tcp.shutdown():
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+        case PooledStream.Tls(tls_s):
+            match await tls_s.shutdown():
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+
+async fn read_tcp_headers_async(tcp: &mut net.AsyncTcpStream, limit: usize, deadline: u64, is_request: bool) -> Result[String, HttpError]:
+    if limit > 1048576:
+        return Err(HttpError.HeaderTooLarge)
+    let rem = async_remaining(deadline)?
+    if rem == 0:
+        match await tcp.read_headers(limit):
+            case Ok(head):
+                return Ok(head)
+            case Err(err):
+                return Err(map_header_io(err, is_request))
+    match await task.timeout_ms(rem, tcp.read_headers(limit)):
+        case Ok(res):
+            match res:
+                case Ok(head):
+                    return Ok(head)
+                case Err(err):
+                    return Err(map_header_io(err, is_request))
+        case Err(_):
+            return Err(HttpError.Timeout)
+
+async fn read_headers_async_buffered(stream: &mut PooledStream, limit: usize, deadline: u64, is_request: bool) -> Result[(String, Vec[u8], usize), HttpError]:
+    var acc: Vec[u8] = []
+    while true:
+        let chunk = (await read_stream_timed(stream, 8192, deadline))?
+        if chunk.is_empty():
+            let msg = String.from("unexpected EOF while reading headers")
+            if is_request:
+                return Err(HttpError.InvalidRequest(msg))
+            return Err(HttpError.InvalidResponse(msg))
+        for b in &chunk:
+            acc.push(*b)
+        match find_header_end(&acc):
+            case Some(end):
+                if end > limit:
+                    return Err(HttpError.HeaderTooLarge)
+                var head_bytes: Vec[u8] = Vec.with_capacity(end)
+                for i in 0..end:
+                    head_bytes.push(acc[i])
+                match String.from_utf8(head_bytes):
+                    case Err(_):
+                        let msg = String.from("invalid UTF-8 in headers")
+                        if is_request:
+                            return Err(HttpError.InvalidRequest(msg))
+                        return Err(HttpError.InvalidResponse(msg))
+                    case Ok(head):
+                        return Ok((head, acc, end))
+            case None:
+                if acc.len() >= limit:
+                    return Err(HttpError.HeaderTooLarge)
+    return Err(HttpError.HeaderTooLarge)
+
+struct AsyncByteReader:
+    buf: Vec[u8]
+    pos: usize
+    deadline: u64
+
+impl AsyncByteReader:
+    fn new(buf: Vec[u8], pos: usize, deadline: u64) -> AsyncByteReader:
+        return AsyncByteReader(buf=buf, pos=pos, deadline=deadline)
+
+    async fn fill(&mut self, stream: &mut PooledStream, limit: usize) -> Result[usize, HttpError]:
+        var want = limit
+        if want < 8192:
+            want = 8192
+        let chunk = (await read_stream_timed(stream, want, self.deadline))?
+        let n = chunk.len()
+        self.buf = chunk
+        self.pos = 0
+        return Ok(n)
+
+    async fn read_byte(&mut self, stream: &mut PooledStream) -> Result[Option[u8], HttpError]:
+        if self.pos == self.buf.len():
+            if (await self.fill(stream, 8192))? == 0:
+                return Ok(None)
+        let b = self.buf[self.pos]
+        self.pos += 1
+        return Ok(Some(b))
+
+    async fn read_crlf_line(&mut self, stream: &mut PooledStream, max_bytes: usize, is_request: bool) -> Result[String, HttpError]:
+        var line: Vec[u8] = []
+        while true:
+            match (await self.read_byte(stream))?:
+                case None:
+                    return Err(make_eof_error(is_request))
+                case Some(b):
+                    if b == 13:
+                        match (await self.read_byte(stream))?:
+                            case Some(10):
+                                break
+                            case _:
+                                let msg = String.from("bare CR in chunked body")
+                                if is_request:
+                                    return Err(HttpError.InvalidRequest(msg))
+                                return Err(HttpError.InvalidResponse(msg))
+                    if b == 10 or b == 0:
+                        let msg = String.from("bare LF or NUL in chunked body")
+                        if is_request:
+                            return Err(HttpError.InvalidRequest(msg))
+                        return Err(HttpError.InvalidResponse(msg))
+                    if line.len() >= max_bytes:
+                        return Err(HttpError.HeaderTooLarge)
+                    line.push(b)
+        match String.from_utf8(line):
+            case Ok(s):
+                return Ok(s)
+            case Err(_):
+                let msg = String.from("invalid UTF-8 in chunked framing")
+                if is_request:
+                    return Err(HttpError.InvalidRequest(msg))
+                return Err(HttpError.InvalidResponse(msg))
+
+    async fn read_exact(&mut self, stream: &mut PooledStream, count: usize, out: &mut Vec[u8], is_request: bool) -> Result[(), HttpError]:
+        var left = count
+        while left > 0:
+            if self.pos == self.buf.len():
+                if (await self.fill(stream, 8192))? == 0:
+                    return Err(make_eof_error(is_request))
+            let avail = self.buf.len() - self.pos
+            var take = left
+            if avail < take:
+                take = avail
+            let part = self.buf.get_range(self.pos..self.pos + take).expect("buffered slice")
+            for b in part:
+                out.push(*b)
+            self.pos += take
+            left -= take
+        return Ok(())
+
+    async fn read_until_eof(&mut self, stream: &mut PooledStream, max_bytes: usize) -> Result[Vec[u8], HttpError]:
+        var out: Vec[u8] = []
+        while true:
+            if self.pos == self.buf.len():
+                if (await self.fill(stream, 8192))? == 0:
+                    break
+            let avail = self.buf.len() - self.pos
+            if avail > max_bytes - out.len():
+                return Err(HttpError.BodyTooLarge)
+            let part = self.buf.get_range(self.pos..self.buf.len()).expect("buffered tail")
+            for b in part:
+                out.push(*b)
+            self.pos = self.buf.len()
+        return Ok(out)
+
+    async fn read_chunked(&mut self, stream: &mut PooledStream, limits: &Limits, is_request: bool) -> Result[Vec[u8], HttpError]:
+        var out: Vec[u8] = []
+        var trailer_bytes: usize = 0
+        var trailer_count: usize = 0
+        while true:
+            let line = (await self.read_crlf_line(stream, limits.max_header_bytes, is_request))?
+            let size = parse_chunk_size(line.as_str(), is_request)?
+            if size == 0:
+                while true:
+                    let trailer = (await self.read_crlf_line(stream, limits.max_header_bytes, is_request))?
+                    if trailer.is_empty():
+                        return Ok(out)
+                    trailer_count += 1
+                    trailer_bytes += trailer.len() + 2
+                    if trailer_count > limits.max_headers:
+                        return Err(HttpError.TooManyHeaders)
+                    if trailer_bytes > limits.max_header_bytes:
+                        return Err(HttpError.HeaderTooLarge)
+                    match trailer.split_once(":"):
+                        case None:
+                            return Err(HttpError.InvalidHeader(String.from("malformed chunk trailer")))
+                        case Some(kv):
+                            validate_header_name(kv.0)?
+                            validate_header_value(trim_ows(kv.1))?
+            if size > limits.max_body_bytes - out.len():
+                return Err(HttpError.BodyTooLarge)
+            (await self.read_exact(stream, size, &mut out, is_request))?
+            let end_line = (await self.read_crlf_line(stream, 2, is_request))?
+            if not end_line.is_empty():
+                let msg = String.from("missing CRLF after chunk data")
+                if is_request:
+                    return Err(HttpError.InvalidRequest(msg))
+                return Err(HttpError.InvalidResponse(msg))
+        return Ok(out)
+
+    async fn read_body(&mut self, stream: &mut PooledStream, framing: &BodyFraming, limits: &Limits, is_request: bool) -> Result[Vec[u8], HttpError]:
+        match framing:
+            case BodyFraming.None:
+                return Ok([])
+            case BodyFraming.Length(n):
+                var out: Vec[u8] = Vec.with_capacity(*n)
+                (await self.read_exact(stream, *n, &mut out, is_request))?
+                return Ok(out)
+            case BodyFraming.Chunked:
+                return await self.read_chunked(stream, limits, is_request)
+            case BodyFraming.UntilEof:
+                return await self.read_until_eof(stream, limits.max_body_bytes)
+
+fn parse_response_head_version(raw: &str, limits: &Limits) -> Result[(Response, String), HttpError]:
+    let resp = parse_response_head(raw, limits)?
+    var version = String.from("HTTP/1.1")
+    match raw.split_once(" "):
+        case Some(parts):
+            version = String.from(parts.0)
+        case None:
+            pass
+    return Ok((resp, version))
+
+async fn read_response_async_inner(stream: &mut PooledStream, req_headers: &Headers, limits: &Limits, skip_body: bool, deadline: u64) -> Result[(Response, bool), HttpError]:
+    let head_limit = limits.max_header_bytes + 4
+    var raw_head = String.new()
+    var buf: Vec[u8] = []
+    var pos: usize = 0
+    var is_tls = false
+    match &mut *stream:
+        case PooledStream.Tcp(tcp):
+            raw_head = (await read_tcp_headers_async(tcp, head_limit, deadline, false))?
+        case PooledStream.Tls(_):
+            is_tls = true
+    if is_tls:
+        let (h, b, p) = (await read_headers_async_buffered(stream, head_limit, deadline, false))?
+        raw_head = h
+        buf = b
+        pos = p
+    let (parsed, resp_version) = parse_response_head_version(raw_head.as_str(), limits)?
+    var resp = parsed
+    let no_body = skip_body or status_has_no_body(resp.status)
+    let framing = determine_framing(&resp.headers, false, no_body, limits.max_body_bytes)?
+    let keep = resp_allows_keepalive(resp_version.as_str(), req_headers, &resp.headers, &framing)
+    var reader = AsyncByteReader.new(buf, pos, deadline)
+    resp.body = (await reader.read_body(stream, &framing, limits, false))?
+    return Ok((resp, keep))
+
+fn build_async_request_wire(method: &str, url: &Url, headers: &Headers, body: &[u8]) -> Result[String, HttpError]:
+    validate_token(method, "method")?
+    headers.validate_all()?
+    # The request body is sent verbatim, with no chunk encoding.
+    if headers.contains("Transfer-Encoding"):
+        return Err(HttpError.InvalidRequest(String.from("request transfer coding is unsupported")))
+    if headers.contains("Content-Length"):
+        match determine_framing(headers, true, false, body.len())?:
+            case BodyFraming.Length(size):
+                if size != body.len():
+                    return Err(HttpError.InvalidRequest(String.from("Content-Length does not match body")))
+            case _:
+                return Err(HttpError.InvalidRequest(String.from("invalid request framing")))
+    let target = url.target()
+    let host = url.host_header()
+    var wire = f"{method} {target} HTTP/1.1\r\n"
+    if not headers.contains("Host"):
+        let host_line = f"Host: {host}\r\n"
+        wire.push_str(host_line.as_str())
+    let entries = headers.entries()
+    for i in 0..entries.len():
+        wire.push_str(entries[i].0.as_str())
+        wire.push_str(": ")
+        wire.push_str(entries[i].1.as_str())
+        wire.push_str("\r\n")
+    let upper = method.to_ascii_uppercase()
+    let needs_cl = not body.is_empty() or upper.as_str() == "POST" or upper.as_str() == "PUT" or upper.as_str() == "PATCH"
+    if needs_cl and not headers.contains("Content-Length") and not headers.contains("Transfer-Encoding"):
+        let body_len = body.len()
+        let cl_line = f"Content-Length: {body_len}\r\n"
+        wire.push_str(cl_line.as_str())
+    if not headers.contains("Connection"):
+        wire.push_str("Connection: keep-alive\r\n")
+    wire.push_str("\r\n")
+    return Ok(wire)
+
+async fn write_response_async_inner(stream: &mut PooledStream, response: &Response, timeout_ms: u64) -> Result[(), HttpError]:
+    if response.status < 100 or response.status > 599:
+        return Err(HttpError.InvalidResponse(String.from("status code out of range")))
+    validate_header_value(response.reason.as_str())?
+    response.headers.validate_all()?
+    let has_te = response.headers.contains("Transfer-Encoding")
+    let has_cl = response.headers.contains("Content-Length")
+    if has_te and has_cl:
+        return Err(HttpError.Smuggling(String.from("both Transfer-Encoding and Content-Length present")))
+    let no_body = status_has_no_body(response.status)
+    var head = f"HTTP/1.1 {response.status} {response.reason}\r\n"
+    let entries = response.headers.entries()
+    for i in 0..entries.len():
+        head.push_str(entries[i].0.as_str())
+        head.push_str(": ")
+        head.push_str(entries[i].1.as_str())
+        head.push_str("\r\n")
+    if not no_body and not has_te and not has_cl:
+        let body_len = response.body.len()
+        let cl_line = f"Content-Length: {body_len}\r\n"
+        head.push_str(cl_line.as_str())
+    if not response.headers.contains("Connection"):
+        head.push_str("Connection: close\r\n")
+    head.push_str("\r\n")
+    let deadline = async_deadline(timeout_ms)?
+    (await write_stream_timed(stream, head.bytes(), deadline))?
+    if not no_body and not response.body.is_empty():
+        (await write_stream_timed(stream, &response.body, deadline))?
+    return Ok(())
+
+## Non-blocking HTTP/1.1 and strictly verified HTTPS client with keep-alive pooling.
+pub struct AsyncClient:
+    limits: Limits
+    ca_path: Option[String]
+    max_redirects: u32
+    pool: ConnectionPool
+
+impl AsyncClient:
+    ## Create an async HTTP/HTTPS client with default limits, system trust roots, and pooling.
+    pub fn new() -> AsyncClient:
+        return AsyncClient(
+            limits=Limits.default(),
+            ca_path=None,
+            max_redirects=5,
+            pool=ConnectionPool.default(),
+        )
+
+    ## Return a copy configured with `limits`.
+    pub fn with_limits(self, limits: Limits) -> AsyncClient:
+        var c = self
+        c.limits = limits
+        return c
+
+    ## Return a copy configured with request timeout `millis` (0 disables timeouts).
+    pub fn with_timeout(self, millis: u64) -> AsyncClient:
+        var c = self
+        c.limits.timeout_ms = millis
+        return c
+
+    ## Return a copy configured with maximum response body size in bytes.
+    pub fn with_max_body_bytes(self, max_bytes: usize) -> AsyncClient:
+        var c = self
+        c.limits.max_body_bytes = max_bytes
+        return c
+
+    ## Trust a custom PEM CA bundle for strict HTTPS certificate verification.
+    pub fn with_ca_file(self, ca_path: &str) -> AsyncClient:
+        var c = self
+        c.ca_path = Some(String.from(ca_path))
+        return c
+
+    ## Configure the maximum number of HTTP redirects to follow (0 disables redirects).
+    pub fn with_max_redirects(self, max_redirects: u32) -> AsyncClient:
+        var c = self
+        c.max_redirects = max_redirects
+        return c
+
+    ## Replace this client's connection pool with a shared pool instance.
+    pub fn with_pool(self, pool: ConnectionPool) -> AsyncClient:
+        var c = self
+        c.pool = pool
+        return c
+
+    ## Clone a handle to this client's underlying connection pool.
+    pub fn pool(&self) -> ConnectionPool:
+        return self.pool.clone()
+
+    ## Return the number of idle connections currently cached in this client's pool.
+    pub fn idle_connections(&self) -> usize:
+        return self.pool.idle_count()
+
+    async fn connect_fresh(&self, url: &Url, deadline: u64) -> Result[PooledStream, HttpError]:
+        let rem = async_remaining(deadline)?
+        if url.scheme.as_str() == "https":
+            match &self.ca_path:
+                case Some(ca):
+                    if rem == 0:
+                        return Ok(PooledStream.Tls((await tls.AsyncTlsStream.connect_with_ca(url.host.as_str(), url.port, ca.as_str())).map_err(|e| map_io(e))?))
+                    match await task.timeout_ms(rem, tls.AsyncTlsStream.connect_with_ca(url.host.as_str(), url.port, ca.as_str())):
+                        case Ok(res):
+                            return Ok(PooledStream.Tls(res.map_err(|e| map_io(e))?))
+                        case Err(_):
+                            return Err(HttpError.Timeout)
+                case None:
+                    if rem == 0:
+                        return Ok(PooledStream.Tls((await tls.AsyncTlsStream.connect(url.host.as_str(), url.port)).map_err(|e| map_io(e))?))
+                    match await task.timeout_ms(rem, tls.AsyncTlsStream.connect(url.host.as_str(), url.port)):
+                        case Ok(res):
+                            return Ok(PooledStream.Tls(res.map_err(|e| map_io(e))?))
+                        case Err(_):
+                            return Err(HttpError.Timeout)
+        var tcp_opt: Option[net.AsyncTcpStream] = None
+        if rem == 0:
+            tcp_opt = Some((await net.AsyncTcpStream.connect(url.host.as_str(), url.port)).map_err(|e| map_io(e))?)
+        else:
+            match await task.timeout_ms(rem, net.AsyncTcpStream.connect(url.host.as_str(), url.port)):
+                case Ok(res):
+                    tcp_opt = Some(res.map_err(|e| map_io(e))?)
+                case Err(_):
+                    return Err(HttpError.Timeout)
+        let tcp = tcp_opt.expect("connected tcp stream")
+        match tcp.set_nodelay(true):
+            case Ok(_):
+                pass
+            case Err(_):
+                pass
+        return Ok(PooledStream.Tcp(tcp))
+
+    async fn send_on_stream(&self, stream: &mut PooledStream, wire: &str, body: &[u8], req_headers: &Headers, is_head: bool, deadline: u64) -> Result[(Response, bool), HttpError]:
+        (await write_stream_timed(stream, wire.bytes(), deadline))?
+        if not body.is_empty():
+            (await write_stream_timed(stream, body, deadline))?
+        return await read_response_async_inner(stream, req_headers, &self.limits, is_head, deadline)
+
+    async fn send_once(&self, method: &str, url: &Url, headers: &Headers, body: &[u8]) -> Result[Response, HttpError]:
+        let wire = build_async_request_wire(method, url, headers, body)?
+        let is_head = method.to_ascii_uppercase().as_str() == "HEAD"
+        let deadline = async_deadline(self.limits.timeout_ms)?
+        # A shared pool must never lend a connection authenticated by a
+        # private CA to a client using the system roots or a different CA.
+        let poolable = url.scheme.as_str() != "https" or self.ca_path.is_none()
+        var cached: Option[PooledStream] = None
+        if poolable:
+            cached = self.pool.take(url.scheme.as_str(), url.host.as_str(), url.port)
+        var reused = false
+        var stream = match cached:
+            case Some(s):
+                reused = true
+                s
+            case None:
+                (await self.connect_fresh(url, deadline))?
+        match await self.send_on_stream(&mut stream, wire.as_str(), body, headers, is_head, deadline):
+            case Ok(res):
+                let (resp, keep) = res
+                if keep and poolable:
+                    self.pool.put(url.scheme.as_str(), url.host.as_str(), url.port, stream)
+                else:
+                    await shutdown_stream_quiet(&mut stream)
+                return Ok(resp)
+            case Err(err):
+                if reused and (method == "GET" or method == "HEAD") and is_retryable_pool_error(&err):
+                    drop(stream)
+                    var fresh = (await self.connect_fresh(url, deadline))?
+                    let (resp, keep) = (await self.send_on_stream(&mut fresh, wire.as_str(), body, headers, is_head, deadline))?
+                    if keep and poolable:
+                        self.pool.put(url.scheme.as_str(), url.host.as_str(), url.port, fresh)
+                    else:
+                        await shutdown_stream_quiet(&mut fresh)
+                    return Ok(resp)
+                return Err(err)
+
+    ## Send an async HTTP or strictly verified HTTPS request with pooling and bounded redirects.
+    pub async fn request(&self, method: &str, url: &str, headers: &Headers, body: &[u8]) -> Result[Response, HttpError]:
+        var current_url = Url.parse(url)?
+        var current_method = String.from(method)
+        var current_headers = headers.clone_headers()
+        var current_body = copy_bytes(body)
+        var redirects: u32 = 0
+        while true:
+            let resp = (await self.send_once(current_method.as_str(), &current_url, &current_headers, &current_body))?
+            let st = resp.status
+            let is_redirect = st == 301 or st == 302 or st == 303 or st == 307 or st == 308
+            if not is_redirect:
+                return Ok(resp)
+            match resp.header("Location"):
+                case None:
+                    return Ok(resp)
+                case Some(loc):
+                    if redirects >= self.max_redirects:
+                        return Err(HttpError.TooManyRedirects)
+                    let next_url = current_url.resolve_location(loc)?
+                    if not current_url.origin_matches(&next_url):
+                        current_headers.remove("Authorization")
+                        current_headers.remove("Cookie")
+                    current_headers.remove("Host")
+                    let upper = current_method.to_ascii_uppercase()
+                    if st == 303 or ((st == 301 or st == 302) and upper.as_str() == "POST"):
+                        current_method = String.from("GET")
+                        current_body = []
+                        current_headers.remove("Content-Type")
+                        current_headers.remove("Content-Length")
+                    current_url = next_url
+                    redirects += 1
+
+    ## Send an async HTTP/HTTPS `GET` request.
+    pub async fn get(&self, url: &str) -> Result[Response, HttpError]:
+        let headers = Headers.new()
+        return await self.request("GET", url, &headers, "".bytes())
+
+    ## Send an async HTTP/HTTPS `POST` request with raw body and `Content-Type`.
+    pub async fn post(&self, url: &str, body: &[u8], content_type: &str) -> Result[Response, HttpError]:
+        var headers = Headers.new()
+        headers.set("Content-Type", content_type)?
+        return await self.request("POST", url, &headers, body)
+
+    ## Send an async HTTP/HTTPS `PUT` request with raw body and `Content-Type`.
+    pub async fn put(&self, url: &str, body: &[u8], content_type: &str) -> Result[Response, HttpError]:
+        var headers = Headers.new()
+        headers.set("Content-Type", content_type)?
+        return await self.request("PUT", url, &headers, body)
+
+    ## Send an async HTTP/HTTPS `PATCH` request with raw body and `Content-Type`.
+    pub async fn patch(&self, url: &str, body: &[u8], content_type: &str) -> Result[Response, HttpError]:
+        var headers = Headers.new()
+        headers.set("Content-Type", content_type)?
+        return await self.request("PATCH", url, &headers, body)
+
+    ## Send an async HTTP/HTTPS `DELETE` request.
+    pub async fn delete(&self, url: &str) -> Result[Response, HttpError]:
+        let headers = Headers.new()
+        return await self.request("DELETE", url, &headers, "".bytes())
+
+## Concurrent HTTP/1.1 server with task-per-connection dispatch, keep-alive,
+## bounded concurrency backpressure, resource limits, and graceful shutdown.
+pub struct AsyncServer:
+    listener: net.AsyncTcpListener
+    limits: Limits
+    max_connections: usize
+
+async fn read_next_request_or_shutdown(stream: &mut PooledStream, limits: &Limits, shutdown: &task.CancellationToken) -> Option[Result[Request, HttpError]]:
+    let head_limit = limits.max_header_bytes + 4
+    if head_limit > 1048576:
+        return Some(Err(HttpError.HeaderTooLarge))
+    var raw_head_res: Result[String, HttpError] = Err(HttpError.Timeout)
+    match &mut *stream:
+        case PooledStream.Tcp(tcp):
+            if limits.timeout_ms == 0:
+                match await task.select(tcp.read_headers(head_limit), shutdown.cancelled()):
+                    case task.Either.First(r):
+                        raw_head_res = r.map_err(|e| map_header_io(e, true))
+                    case task.Either.Second(_):
+                        return None
+            else:
+                match await task.select(task.timeout_ms(limits.timeout_ms, tcp.read_headers(head_limit)), shutdown.cancelled()):
+                    case task.Either.First(tr):
+                        match tr:
+                            case Ok(r):
+                                raw_head_res = r.map_err(|e| map_header_io(e, true))
+                            case Err(_):
+                                raw_head_res = Err(HttpError.Timeout)
+                    case task.Either.Second(_):
+                        return None
+        case PooledStream.Tls(_):
+            return Some(Err(HttpError.InvalidRequest(String.from("TLS server loop requires TCP stream"))))
+    let raw_head = match raw_head_res:
+        case Ok(h):
+            h
+        case Err(err):
+            return Some(Err(err))
+    let deadline = match async_deadline(limits.timeout_ms):
+        case Ok(d):
+            d
+        case Err(err):
+            return Some(Err(err))
+    var req = match parse_request_head(raw_head.as_str(), limits):
+        case Ok(r):
+            r
+        case Err(err):
+            return Some(Err(err))
+    let framing = match determine_framing(&req.headers, true, false, limits.max_body_bytes):
+        case Ok(f):
+            f
+        case Err(err):
+            return Some(Err(err))
+    var reader = AsyncByteReader.new([], 0, deadline)
+    match await reader.read_body(stream, &framing, limits, true):
+        case Ok(body):
+            req.body = body
+            return Some(Ok(req))
+        case Err(err):
+            return Some(Err(err))
+
+async fn handle_async_conn[F: Fn[Request, Response] + Send + Sync + 'static](
+    tcp: net.AsyncTcpStream,
+    limits: Limits,
+    handler: sync.Arc[F],
+    shutdown: task.CancellationToken,
+    perm_tx: task.AsyncSender[()],
+    active: sync.Arc[sync.AtomicUsize],
+    shutting_down: sync.Arc[sync.AtomicBool],
+    drain_tx: task.AsyncSender[()],
+):
+    var stream = PooledStream.Tcp(tcp)
+    while true:
+        if shutdown.is_cancelled():
+            break
+        match await read_next_request_or_shutdown(&mut stream, &limits, &shutdown):
+            case None:
+                break
+            case Some(res):
+                match res:
+                    case Err(err):
+                        let code: u32 = match &err:
+                            case HttpError.HeaderTooLarge:
+                                431
+                            case HttpError.BodyTooLarge:
+                                413
+                            case HttpError.Timeout:
+                                408
+                            case _:
+                                400
+                        var bad = Response.text(code, err.message().as_str())
+                        match bad.headers.set("Connection", "close"):
+                            case Ok(_):
+                                pass
+                            case Err(_):
+                                pass
+                        match err:
+                            case HttpError.Io(_):
+                                pass
+                            case _:
+                                match await write_response_async_inner(&mut stream, &bad, limits.timeout_ms):
+                                    case Ok(_):
+                                        pass
+                                    case Err(_):
+                                        pass
+                        break
+                    case Ok(req):
+                        let keep = (not shutdown.is_cancelled()) and req_allows_keepalive(&req)
+                        var resp = (*handler)(req)
+                        if not resp.headers.contains("Connection"):
+                            var conn_val = "close"
+                            if keep:
+                                conn_val = "keep-alive"
+                            match resp.headers.set("Connection", conn_val):
+                                case Ok(_):
+                                    pass
+                                case Err(_):
+                                    pass
+                        match await write_response_async_inner(&mut stream, &resp, limits.timeout_ms):
+                            case Ok(_):
+                                pass
+                            case Err(_):
+                                break
+                        if not keep:
+                            break
+    await shutdown_stream_quiet(&mut stream)
+    drop(stream)
+    let prev = (*active).fetch_sub(1, sync.Ordering.SeqCst)
+    if prev == 1 and (*shutting_down).load(sync.Ordering.SeqCst):
+        match drain_tx.try_send(()):
+            case Ok(_):
+                pass
+            case Err(_):
+                pass
+    match perm_tx.try_send(()):
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+
+impl AsyncServer:
+    ## Bind an async HTTP/1.1 server with default limits and `max_connections = 128`.
+    pub async fn bind(host: &str, port: u64) -> Result[AsyncServer, HttpError]:
+        return await AsyncServer.with_limits(host, port, Limits.default(), 128)
+
+    ## Bind an async HTTP/1.1 server with explicit resource limits and connection bound.
+    pub async fn with_limits(host: &str, port: u64, limits: Limits, max_connections: usize) -> Result[AsyncServer, HttpError]:
+        let listener = (await net.AsyncTcpListener.bind(host, port)).map_err(|e| map_io(e))?
+        var cap = max_connections
+        if cap == 0:
+            cap = 1
+        return Ok(AsyncServer(listener=listener, limits=limits, max_connections=cap))
+
+    ## Return the bound local TCP port.
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return self.listener.local_port()
+
+    ## Return the bound local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return self.listener.local_addr()
+
+    ## Accept connections concurrently until `shutdown` is cancelled, then wait for active tasks to drain.
+    pub async fn serve[F: Fn[Request, Response] + Send + Sync + 'static](self, shutdown: task.CancellationToken, handler: F) -> Result[(), HttpError]:
+        let shared_handler: sync.Arc[F] = sync.Arc.new(handler)
+        let active: sync.Arc[sync.AtomicUsize] = sync.Arc.new(sync.AtomicUsize.new(0))
+        let shutting_down: sync.Arc[sync.AtomicBool] = sync.Arc.new(sync.AtomicBool.new(false))
+        let (drain_tx, drain_rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(1)
+        let (perm_tx, perm_rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(self.max_connections)
+        for _ in 0..self.max_connections:
+            match perm_tx.try_send(()):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+        while true:
+            if shutdown.is_cancelled():
+                break
+            match await task.select(perm_rx.recv(), shutdown.cancelled()):
+                case task.Either.Second(_):
+                    break
+                case task.Either.First(perm_res):
+                    match perm_res:
+                        case Err(_):
+                            break
+                        case Ok(_):
+                            pass
+            match await task.select(self.listener.accept(), shutdown.cancelled()):
+                case task.Either.Second(_):
+                    match perm_tx.try_send(()):
+                        case Ok(_):
+                            pass
+                        case Err(_):
+                            pass
+                    break
+                case task.Either.First(acc_res):
+                    match acc_res:
+                        case Err(_):
+                            match perm_tx.try_send(()):
+                                case Ok(_):
+                                    pass
+                                case Err(_):
+                                    pass
+                            if shutdown.is_cancelled():
+                                break
+                            continue
+                        case Ok(conn):
+                            match conn.set_nodelay(true):
+                                case Ok(_):
+                                    pass
+                                case Err(_):
+                                    pass
+                            let limits_copy = Limits(
+                                max_header_bytes=self.limits.max_header_bytes,
+                                max_headers=self.limits.max_headers,
+                                max_body_bytes=self.limits.max_body_bytes,
+                                timeout_ms=self.limits.timeout_ms,
+                            )
+                            let _ = (*active).fetch_add(1, sync.Ordering.SeqCst)
+                            let _task = task.spawn(handle_async_conn(
+                                conn,
+                                limits_copy,
+                                shared_handler.clone(),
+                                shutdown.child(),
+                                perm_tx.clone(),
+                                active.clone(),
+                                shutting_down.clone(),
+                                drain_tx.clone(),
+                            ))
+        (*shutting_down).store(true, sync.Ordering.SeqCst)
+        if (*active).load(sync.Ordering.SeqCst) > 0:
+            match await drain_rx.recv():
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+        return Ok(())
+
+    ## Close the underlying listening socket explicitly.
+    pub fn close(self) -> Result[(), IoError]:
+        return self.listener.close()

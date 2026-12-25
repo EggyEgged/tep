@@ -1,0 +1,883 @@
+import std.env
+import std.io
+import std.net
+import std.sync
+import std.task
+import std.thread
+import package.protocol
+
+const OUTBOUND_QUEUE_CAP: usize = 64
+
+const READ_CHUNK_BYTES: usize = 1024
+
+const MAX_PORT: u64 = 65535
+
+struct ServerConfig:
+    host: String
+    port: u64
+    max_clients: usize
+
+struct ClientConfig:
+    host: String
+    port: u64
+    name: String
+    messages: Vec[String]
+
+enum CliMode:
+    Server(ServerConfig)
+    Client(ClientConfig)
+    Demo
+
+fn parse_strict_u64(text: &str) -> Option[u64]:
+    let trimmed = text.trim()
+    if trimmed.is_empty():
+        return None
+    var acc: u64 = 0
+    for b in trimmed.bytes():
+        let c = *b
+        if c < 48 or c > 57:
+            return None
+        let digit = u64.from(c - 48)
+        if acc > (u64.MAX - digit) / 10:
+            return None
+        acc = acc * 10 + digit
+    return Some(acc)
+
+fn next_arg(args: &[String], index: usize, flag: &str) -> Result[String, String]:
+    if index >= args.len():
+        return Err(f"missing value for {flag}")
+    return Ok(String.from(args[index].as_str()))
+
+fn parse_cli(args: &[String]) -> Result[CliMode, String]:
+    if args.len() < 2:
+        return Err(String.from("usage: chat <server|client|demo> [options]"))
+    let sub = args[1].as_str()
+    if sub == "demo":
+        if args.len() != 2:
+            return Err(String.from("usage: chat demo"))
+        return Ok(CliMode.Demo)
+    if sub == "server":
+        var host = String.from("127.0.0.1")
+        var port: u64 = 0
+        var max_clients: usize = 0
+        var i: usize = 2
+        while i < args.len():
+            let flag = args[i].as_str()
+            if flag == "--host":
+                host = next_arg(args, i + 1, flag)?
+                i += 2
+            elif flag == "--port":
+                let raw = next_arg(args, i + 1, flag)?
+                match parse_strict_u64(raw.as_str()):
+                    case Some(p):
+                        if p > MAX_PORT:
+                            return Err(f"--port must be between 0 and {MAX_PORT}")
+                        port = p
+                    case None:
+                        return Err(f"invalid integer for --port: {raw}")
+                i += 2
+            elif flag == "--max-clients":
+                let raw = next_arg(args, i + 1, flag)?
+                match parse_strict_u64(raw.as_str()):
+                    case Some(n):
+                        match usize.try_from(n):
+                            case Ok(v):
+                                max_clients = v
+                            case Err(_):
+                                return Err(f"value out of range for --max-clients: {raw}")
+                    case None:
+                        return Err(f"invalid integer for --max-clients: {raw}")
+                i += 2
+            else:
+                return Err(f"unknown argument '{flag}' (usage: chat server [--host ADDR] [--port PORT] [--max-clients N])")
+        if host.trim().is_empty():
+            return Err(String.from("--host must not be empty"))
+        return Ok(CliMode.Server(ServerConfig(host=host, port=port, max_clients=max_clients)))
+    if sub == "client":
+        var host = String.from("127.0.0.1")
+        var port: Option[u64] = None
+        var name: Option[String] = None
+        var messages: Vec[String] = []
+        var i: usize = 2
+        while i < args.len():
+            let flag = args[i].as_str()
+            if flag == "--host":
+                host = next_arg(args, i + 1, flag)?
+                i += 2
+            elif flag == "--port":
+                let raw = next_arg(args, i + 1, flag)?
+                match parse_strict_u64(raw.as_str()):
+                    case Some(p):
+                        if p == 0 or p > MAX_PORT:
+                            return Err(f"--port must be between 1 and {MAX_PORT}")
+                        port = Some(p)
+                    case None:
+                        return Err(f"invalid integer for --port: {raw}")
+                i += 2
+            elif flag == "--name":
+                let raw = next_arg(args, i + 1, flag)?
+                let valid = protocol.validate_nick(raw.as_str())?
+                name = Some(valid)
+                i += 2
+            elif flag == "--send":
+                messages.push(next_arg(args, i + 1, flag)?)
+                i += 2
+            else:
+                return Err(f"unknown argument '{flag}' (usage: chat client --host ADDR --port PORT --name NICK [--send MSG])")
+        let resolved_port = match port:
+            case Some(p):
+                p
+            case None:
+                return Err(String.from("chat client requires --port"))
+        let resolved_name = match name:
+            case Some(n):
+                n
+            case None:
+                return Err(String.from("chat client requires --name"))
+        return Ok(CliMode.Client(ClientConfig(host=host, port=resolved_port, name=resolved_name, messages=messages)))
+    return Err(f"unknown subcommand '{sub}' (expected server, client, or demo)")
+
+struct ClientEntry:
+    id: usize
+    queue: sync.Arc[sync.Mutex[Vec[String]]]
+    notify_tx: task.AsyncSender[()]
+
+impl ClientEntry:
+    fn enqueue(&self, line: &str) -> bool:
+        var queue = (*self.queue).lock()
+        if (*queue).len() >= OUTBOUND_QUEUE_CAP:
+            return false
+        (*queue).push(String.from(line))
+        drop(queue)
+        # A full signal channel already has a wakeup pending.
+        let _already_pending = self.notify_tx.try_send(()).is_err()
+        return true
+
+struct ClientInbox:
+    queue: sync.Arc[sync.Mutex[Vec[String]]]
+    notify_rx: task.AsyncReceiver[()]
+
+impl ClientInbox:
+    fn drain(&self) -> Vec[String]:
+        # Clear any prior wake signal before draining the queue so no concurrent
+        # push between drain and the next recv can lose its wakeup.
+        match self.notify_rx.try_recv():
+            case Ok(_):
+                pass
+            case Err(_):
+                pass
+        var guard = (*self.queue).lock()
+        let batch = core.mem.take(&mut * guard)
+        drop(guard)
+        return batch
+
+struct ServerHub:
+    clients: task.AsyncMutex[Vec[ClientEntry]]
+    next_id: sync.AtomicUsize
+    active: sync.AtomicUsize
+    dropped: sync.AtomicUsize
+    shutting_down: sync.AtomicBool
+    drain_tx: task.AsyncSender[()]
+    shutdown: task.CancellationToken
+
+impl ServerHub:
+    fn new(shutdown: task.CancellationToken, drain_tx: task.AsyncSender[()]) -> ServerHub:
+        return ServerHub(
+            clients=task.AsyncMutex.new([]),
+            next_id=sync.AtomicUsize.new(1),
+            active=sync.AtomicUsize.new(0),
+            dropped=sync.AtomicUsize.new(0),
+            shutting_down=sync.AtomicBool.new(false),
+            drain_tx=drain_tx,
+            shutdown=shutdown,
+        )
+
+    async fn register(&self, id: usize) -> ClientInbox:
+        let queue: sync.Arc[sync.Mutex[Vec[String]]] = sync.Arc.new(sync.Mutex.new([]))
+        let (tx, rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(1)
+        var guard = await self.clients.lock()
+        (*guard).push(ClientEntry(id=id, queue=queue.clone(), notify_tx=tx))
+        drop(guard)
+        return ClientInbox(queue=queue, notify_rx=rx)
+
+    async fn unregister(&self, id: usize):
+        var guard = await self.clients.lock()
+        var kept: Vec[ClientEntry] = []
+        let old = core.mem.take(&mut * guard)
+        for entry in old:
+            if entry.id != id:
+                kept.push(entry)
+        *guard = kept
+        drop(guard)
+
+    async fn broadcast(&self, line: &str):
+        let guard = await self.clients.lock()
+        for entry in &*guard:
+            if not entry.enqueue(line):
+                let _prev = self.dropped.fetch_add(1, sync.Ordering.Relaxed)
+        drop(guard)
+
+async fn flush_pending_outbound(stream: &mut net.AsyncTcpStream, inbox: &ClientInbox) -> bool:
+    let batch = inbox.drain()
+    for msg in &batch:
+        match await stream.write_all(msg.bytes()):
+            case Ok(_):
+                pass
+            case Err(_):
+                return false
+    return true
+
+async fn write_err_quiet(stream: &mut net.AsyncTcpStream, reason: &str):
+    let line = protocol.format_err(reason)
+    match await stream.write_all(line.bytes()):
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+
+async fn handle_client(mut_stream: net.AsyncTcpStream, hub: sync.Arc[ServerHub]):
+    var stream = mut_stream
+    let id = (*hub).next_id.fetch_add(1, sync.Ordering.SeqCst)
+    let inbox = await (*hub).register(id)
+    var lines = protocol.LineBuffer.new()
+    var nick = f"anon-{id}"
+    var joined = false
+    var running = true
+    let shutdown = (*hub).shutdown.child()
+
+    while running:
+        if shutdown.is_cancelled():
+            break
+        if not (await flush_pending_outbound(&mut stream, &inbox)):
+            break
+        match lines.pop_line(protocol.MAX_LINE_BYTES):
+            case Err(err):
+                await write_err_quiet(&mut stream, err.as_str())
+                break
+            case Ok(Some(line)):
+                match protocol.parse_client_line(line.as_str()):
+                    case Err(err):
+                        await write_err_quiet(&mut stream, err.as_str())
+                    case Ok(protocol.ClientCmd.Join(new_nick)):
+                        nick = new_nick
+                        if not joined:
+                            joined = true
+                            let notice = protocol.format_join(nick.as_str())
+                            await (*hub).broadcast(notice.as_str())
+                    case Ok(protocol.ClientCmd.Msg(text)):
+                        if not joined:
+                            joined = true
+                            let notice = protocol.format_join(nick.as_str())
+                            await (*hub).broadcast(notice.as_str())
+                        let notice = protocol.format_chat(nick.as_str(), text.as_str())
+                        await (*hub).broadcast(notice.as_str())
+                    case Ok(protocol.ClientCmd.Quit):
+                        running = false
+                    case Ok(protocol.ClientCmd.Shutdown):
+                        (*hub).shutdown.cancel()
+                        running = false
+                continue
+            case Ok(None):
+                pass
+        match await task.select(
+            task.select(stream.read(READ_CHUNK_BYTES), inbox.notify_rx.recv()),
+            shutdown.cancelled()
+        ):
+            case task.Either.Second(_):
+                break
+            case task.Either.First(inner):
+                match inner:
+                    case task.Either.Second(_):
+                        # Next iteration drains inbox completely.
+                        pass
+                    case task.Either.First(read_res):
+                        match read_res:
+                            case Ok(chunk):
+                                if chunk.is_empty():
+                                    break
+                                lines.push_bytes(&chunk)
+                            case Err(_):
+                                break
+
+    await (*hub).unregister(id)
+    if joined:
+        let leave = protocol.format_leave(nick.as_str())
+        await (*hub).broadcast(leave.as_str())
+    match await stream.shutdown():
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+    drop(stream)
+    let prev = (*hub).active.fetch_sub(1, sync.Ordering.SeqCst)
+    if prev == 1 and (*hub).shutting_down.load(sync.Ordering.SeqCst):
+        match (*hub).drain_tx.try_send(()):
+            case Ok(_):
+                pass
+            case Err(_):
+                pass
+
+async fn serve_chat_with_drain(
+    listener: net.AsyncTcpListener,
+    max_clients: usize,
+    hub: sync.Arc[ServerHub],
+    drain_rx: task.AsyncReceiver[()]
+) -> usize:
+    var accepted: usize = 0
+    while max_clients == 0 or accepted < max_clients:
+        if (*hub).shutdown.is_cancelled():
+            break
+        match await task.select(listener.accept(), (*hub).shutdown.cancelled()):
+            case task.Either.Second(_):
+                break
+            case task.Either.First(res):
+                match res:
+                    case Err(_):
+                        if (*hub).shutdown.is_cancelled():
+                            break
+                        continue
+                    case Ok(conn):
+                        match conn.set_nodelay(true):
+                            case Ok(_):
+                                pass
+                            case Err(_):
+                                pass
+                        accepted += 1
+                        let _prev = (*hub).active.fetch_add(1, sync.Ordering.SeqCst)
+                        let _t = task.spawn(handle_client(conn, hub.clone()))
+    (*hub).shutting_down.store(true, sync.Ordering.SeqCst)
+    if (*hub).active.load(sync.Ordering.SeqCst) > 0:
+        match await drain_rx.recv():
+            case Ok(_):
+                pass
+            case Err(_):
+                pass
+    match listener.close():
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+    return accepted
+
+async fn run_server(cfg: ServerConfig, announce: bool) -> Result[usize, String]:
+    let listener = match await net.AsyncTcpListener.bind(cfg.host.as_str(), cfg.port):
+        case Ok(l):
+            l
+        case Err(err):
+            return Err(f"failed to bind {cfg.host}:{cfg.port}: {err}")
+    let port = match listener.local_port():
+        case Ok(p):
+            p
+        case Err(err):
+            return Err(f"failed to query local port: {err}")
+    if announce:
+        print(f"listening {cfg.host}:{port}")
+        match io.flush():
+            case Ok(_):
+                pass
+            case Err(_):
+                pass
+    let shutdown = task.CancellationToken.new()
+    let (drain_tx, drain_rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(1)
+    let hub = sync.Arc.new(ServerHub.new(shutdown, drain_tx))
+    let accepted = await serve_chat_with_drain(listener, cfg.max_clients, hub, drain_rx)
+    return Ok(accepted)
+
+async fn drain_incoming(
+    stream: &mut net.AsyncTcpStream,
+    lines: &mut protocol.LineBuffer,
+    timeout_ms: u64,
+    print_lines: bool
+) -> Vec[
+    String
+]:
+    var collected: Vec[String] = []
+    while true:
+        match lines.pop_line(protocol.MAX_LINE_BYTES):
+            case Ok(Some(line)):
+                if print_lines:
+                    print(line)
+                collected.push(line)
+                continue
+            case Ok(None):
+                pass
+            case Err(_):
+                return collected
+        match await task.timeout_ms(timeout_ms, stream.read(READ_CHUNK_BYTES)):
+            case Err(_):
+                return collected
+            case Ok(res):
+                match res:
+                    case Ok(chunk):
+                        if chunk.is_empty():
+                            match lines.take_tail(protocol.MAX_LINE_BYTES):
+                                case Ok(Some(tail)):
+                                    if print_lines:
+                                        print(tail)
+                                    collected.push(tail)
+                                case _:
+                                    pass
+                            return collected
+                        lines.push_bytes(&chunk)
+                    case Err(_):
+                        return collected
+    return collected
+
+async fn run_client_oneshot(cfg: ClientConfig) -> Result[usize, String]:
+    var stream = match await net.AsyncTcpStream.connect(cfg.host.as_str(), cfg.port):
+        case Ok(s):
+            s
+        case Err(err):
+            return Err(f"failed to connect to {cfg.host}:{cfg.port}: {err}")
+    match stream.set_nodelay(true):
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+    let join_line = f"JOIN {cfg.name}\n"
+    match await stream.write_all(join_line.bytes()):
+        case Ok(_):
+            pass
+        case Err(err):
+            return Err(f"failed to send JOIN: {err}")
+    for msg in &cfg.messages:
+        let wire = f"MSG {msg}\n"
+        match await stream.write_all(wire.bytes()):
+            case Ok(_):
+                pass
+            case Err(err):
+                return Err(f"failed to send MSG: {err}")
+    var lines = protocol.LineBuffer.new()
+    let got_before = await drain_incoming(&mut stream, &mut lines, 150, true)
+    match await stream.write_all("/quit\n".bytes()):
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+    let got_after = await drain_incoming(&mut stream, &mut lines, 150, true)
+    match await stream.shutdown():
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+    return Ok(got_before.len() + got_after.len())
+
+fn stdin_reader_loop(
+    in_queue: sync.Arc[sync.Mutex[Vec[String]]],
+    in_tx: task.AsyncSender[()],
+    in_done: sync.Arc[sync.AtomicBool]
+) -> usize:
+    var count: usize = 0
+    while true:
+        match io.read_line_limited(protocol.MAX_LINE_BYTES):
+            case Ok(line):
+                let trimmed = line.trim_end()
+                if trimmed.is_empty():
+                    continue
+                var wire = f"MSG {trimmed}\n"
+                if trimmed == "/quit" or trimmed == "/shutdown":
+                    wire = f"{trimmed}\n"
+                var qg = (*in_queue).lock()
+                (*qg).push(wire)
+                drop(qg)
+                match in_tx.try_send(()):
+                    case Ok(_):
+                        pass
+                    case Err(_):
+                        pass
+                count += 1
+                if trimmed == "/quit" or trimmed == "/shutdown":
+                    break
+            case Err(_):
+                break
+    (*in_done).store(true, sync.Ordering.SeqCst)
+    in_tx.close()
+    return count
+
+async fn run_client_interactive(cfg: ClientConfig) -> Result[usize, String]:
+    var stream = match await net.AsyncTcpStream.connect(cfg.host.as_str(), cfg.port):
+        case Ok(s):
+            s
+        case Err(err):
+            return Err(f"failed to connect to {cfg.host}:{cfg.port}: {err}")
+    match stream.set_nodelay(true):
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+    let join_line = f"JOIN {cfg.name}\n"
+    match await stream.write_all(join_line.bytes()):
+        case Ok(_):
+            pass
+        case Err(err):
+            return Err(f"failed to send JOIN: {err}")
+    let in_queue: sync.Arc[sync.Mutex[Vec[String]]] = sync.Arc.new(sync.Mutex.new([]))
+    let in_done: sync.Arc[sync.AtomicBool] = sync.Arc.new(sync.AtomicBool.new(false))
+    let (in_tx, in_rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(1)
+    let in_queue_bg = in_queue.clone()
+    let in_done_bg = in_done.clone()
+    let reader_handle = thread.spawn(
+        move || stdin_reader_loop(in_queue_bg, in_tx, in_done_bg)
+    ).expect(
+        "spawn stdin reader"
+    )
+    let inbox = ClientInbox(queue=in_queue, notify_rx=in_rx)
+    var lines = protocol.LineBuffer.new()
+    var received: usize = 0
+    var running = true
+    while running:
+        # Observe completion before draining so the last line is never lost.
+        let finished = (*in_done).load(sync.Ordering.SeqCst)
+        let out_batch = inbox.drain()
+        for wire in &out_batch:
+            match await stream.write_all(wire.bytes()):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    running = false
+                    break
+            if wire.as_str() == "/quit\n":
+                running = false
+                break
+        if not running:
+            break
+        if finished:
+            match await stream.write_all("/quit\n".bytes()):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+            break
+        match lines.pop_line(protocol.MAX_LINE_BYTES):
+            case Ok(Some(line)):
+                print(line)
+                received += 1
+                continue
+            case Ok(None):
+                pass
+            case Err(_):
+                break
+        match await task.select(stream.read(READ_CHUNK_BYTES), inbox.notify_rx.recv()):
+            case task.Either.First(read_res):
+                match read_res:
+                    case Ok(chunk):
+                        if chunk.is_empty():
+                            break
+                        lines.push_bytes(&chunk)
+                    case Err(_):
+                        break
+            case task.Either.Second(_):
+                # Next iteration drains in_queue completely.
+                pass
+    match await stream.shutdown():
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+    drop(reader_handle)
+    return Ok(received)
+
+async fn demo_client_task(
+    port: u64,
+    nick: String,
+    outbound: String,
+    expect_from: String,
+    ready_tx: task.AsyncSender[()],
+    peer_ready_rx: task.AsyncReceiver[()],
+    done_tx: task.AsyncSender[()],
+    peer_done_rx: task.AsyncReceiver[()],
+) -> Vec[String]:
+    var stream = (
+        await net.AsyncTcpStream.connect("127.0.0.1", port)
+    ).expect(
+        "demo client connect"
+    )
+    stream.set_nodelay(true).expect("nodelay")
+    let join_wire = f"JOIN {nick}\n"
+    (await stream.write_all(join_wire.bytes())).expect("send JOIN")
+    var lines = protocol.LineBuffer.new()
+    var seen: Vec[String] = []
+    var saw_own_join = false
+    while not saw_own_join:
+        match lines.pop_line(protocol.MAX_LINE_BYTES).expect("line"):
+            case Some(line):
+                let expected = f"JOIN {nick}"
+                if line.as_str() == expected.as_str():
+                    saw_own_join = true
+                seen.push(line)
+            case None:
+                let chunk = (
+                    await task.timeout_ms(2000, stream.read(READ_CHUNK_BYTES))
+                ).expect(
+                    "join read timeout"
+                ).expect(
+                    "join read"
+                )
+                assert(not chunk.is_empty())
+                lines.push_bytes(&chunk)
+    (await ready_tx.send(())).expect("signal ready")
+    (await peer_ready_rx.recv()).expect("wait peer ready")
+    let msg_wire = f"MSG {outbound}\n"
+    (await stream.write_all(msg_wire.bytes())).expect("send MSG")
+    var saw_peer_msg = false
+    while not saw_peer_msg:
+        match lines.pop_line(protocol.MAX_LINE_BYTES).expect("line"):
+            case Some(line):
+                if line.as_str() == expect_from.as_str():
+                    saw_peer_msg = true
+                seen.push(line)
+            case None:
+                let chunk = (
+                    await task.timeout_ms(2000, stream.read(READ_CHUNK_BYTES))
+                ).expect(
+                    "msg read timeout"
+                ).expect(
+                    "msg read"
+                )
+                assert(not chunk.is_empty())
+                lines.push_bytes(&chunk)
+    (await done_tx.send(())).expect("signal done")
+    (await peer_done_rx.recv()).expect("wait peer done")
+    (await stream.write_all("/quit\n".bytes())).expect("send quit")
+    (await stream.shutdown()).expect("shutdown")
+    return seen
+
+async fn run_demo(announce: bool) -> (usize, bool):
+    let listener = (await net.AsyncTcpListener.bind("127.0.0.1", 0)).expect("demo bind")
+    let port = listener.local_port().expect("demo port")
+    if announce:
+        print(f"listening 127.0.0.1:{port}")
+    let shutdown = task.CancellationToken.new()
+    let (drain_tx, drain_rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(1)
+    let hub = sync.Arc.new(ServerHub.new(shutdown, drain_tx))
+    let server_task = task.spawn(serve_chat_with_drain(listener, 2, hub, drain_rx))
+
+    let (
+        a_ready_tx,
+        a_ready_rx
+    ): (
+        task.AsyncSender[()],
+        task.AsyncReceiver[()]
+    ) = task.bounded(
+        1
+    )
+    let (
+        b_ready_tx,
+        b_ready_rx
+    ): (
+        task.AsyncSender[()],
+        task.AsyncReceiver[()]
+    ) = task.bounded(
+        1
+    )
+    let (a_done_tx, a_done_rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(1)
+    let (b_done_tx, b_done_rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(1)
+
+    let alice_task = task.spawn(demo_client_task(
+            port,
+            String.from("alice"),
+            String.from("hello bob"),
+            String.from("bob: hi alice"),
+            a_ready_tx,
+            b_ready_rx,
+            a_done_tx,
+            b_done_rx,
+        ))
+    let bob_task = task.spawn(demo_client_task(
+            port,
+            String.from("bob"),
+            String.from("hi alice"),
+            String.from("alice: hello bob"),
+            b_ready_tx,
+            a_ready_rx,
+            b_done_tx,
+            a_done_rx,
+        ))
+
+    let alice_seen = await alice_task.join()
+    let bob_seen = await bob_task.join()
+    let accepted = await server_task.join()
+    assert(accepted == 2)
+
+    if announce:
+        for line in &alice_seen:
+            print(f"[alice] {line}")
+        for line in &bob_seen:
+            print(f"[bob] {line}")
+        print("chat demo ok: clients=2 broadcasts_verified=true")
+    return (accepted, true)
+
+async fn run_abrupt_disconnect_and_shutdown():
+    let listener = (await net.AsyncTcpListener.bind("127.0.0.1", 0)).expect("bind")
+    let port = listener.local_port().expect("port")
+    let shutdown = task.CancellationToken.new()
+    let (drain_tx, drain_rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(1)
+    let hub = sync.Arc.new(ServerHub.new(shutdown.child(), drain_tx))
+    let server_task = task.spawn(serve_chat_with_drain(listener, 0, hub, drain_rx))
+
+    var observer = (
+        await net.AsyncTcpStream.connect("127.0.0.1", port)
+    ).expect(
+        "observer connect"
+    )
+    observer.set_nodelay(true).expect("nodelay")
+    (await observer.write_all("JOIN observer\n".bytes())).expect("observer join")
+    var lines = protocol.LineBuffer.new()
+    var saw_observer = false
+    while not saw_observer:
+        match lines.pop_line(protocol.MAX_LINE_BYTES).expect("line"):
+            case Some(line):
+                if line.as_str() == "JOIN observer":
+                    saw_observer = true
+            case None:
+                let chunk = (
+                    await task.timeout_ms(2000, observer.read(READ_CHUNK_BYTES))
+                ).expect(
+                    "timeout"
+                ).expect(
+                    "read"
+                )
+                assert(not chunk.is_empty())
+                lines.push_bytes(&chunk)
+
+                # Connect a second client and drop it abruptly without /quit.
+    var dropper = (
+        await net.AsyncTcpStream.connect("127.0.0.1", port)
+    ).expect(
+        "dropper connect"
+    )
+    dropper.set_nodelay(true).expect("nodelay")
+    (await dropper.write_all("JOIN ghost\n".bytes())).expect("ghost join")
+    var saw_ghost_join = false
+    while not saw_ghost_join:
+        match lines.pop_line(protocol.MAX_LINE_BYTES).expect("line"):
+            case Some(line):
+                if line.as_str() == "JOIN ghost":
+                    saw_ghost_join = true
+            case None:
+                let chunk = (
+                    await task.timeout_ms(2000, observer.read(READ_CHUNK_BYTES))
+                ).expect(
+                    "timeout"
+                ).expect(
+                    "read"
+                )
+                assert(not chunk.is_empty())
+                lines.push_bytes(&chunk)
+    dropper.close().expect("abrupt close")
+
+    var saw_ghost_leave = false
+    while not saw_ghost_leave:
+        match lines.pop_line(protocol.MAX_LINE_BYTES).expect("line"):
+            case Some(line):
+                if line.as_str() == "LEAVE ghost":
+                    saw_ghost_leave = true
+            case None:
+                let chunk = (
+                    await task.timeout_ms(2000, observer.read(READ_CHUNK_BYTES))
+                ).expect(
+                    "timeout"
+                ).expect(
+                    "read"
+                )
+                assert(not chunk.is_empty())
+                lines.push_bytes(&chunk)
+
+                # Trigger clean server shutdown via /shutdown command.
+    (await observer.write_all("/shutdown\n".bytes())).expect("shutdown cmd")
+    (await observer.shutdown()).expect("observer shutdown")
+    let accepted = await server_task.join()
+    assert(accepted == 2)
+
+fn main() -> i32:
+    let args = match env.args():
+        case Ok(a):
+            a
+        case Err(err):
+            eprint(f"failed to read arguments: {err}")
+            return 2
+    let mode = match parse_cli(&args):
+        case Ok(m):
+            m
+        case Err(msg):
+            eprint(f"argument error: {msg}")
+            return 2
+    let rt = task.Runtime.multi_thread(2)
+    var code: i32 = 0
+    match mode:
+        case CliMode.Server(cfg):
+            match rt.block_on(run_server(cfg, true)):
+                case Ok(_):
+                    code = 0
+                case Err(msg):
+                    eprint(f"server error: {msg}")
+                    code = 1
+        case CliMode.Client(cfg):
+            if cfg.messages.is_empty():
+                match rt.block_on(run_client_interactive(cfg)):
+                    case Ok(_):
+                        code = 0
+                    case Err(msg):
+                        eprint(f"client error: {msg}")
+                        code = 1
+            else:
+                match rt.block_on(run_client_oneshot(cfg)):
+                    case Ok(_):
+                        code = 0
+                    case Err(msg):
+                        eprint(f"client error: {msg}")
+                        code = 1
+        case CliMode.Demo:
+            let _res = rt.block_on(run_demo(true))
+            code = 0
+    rt.shutdown()
+    return code
+
+test "protocol parsing formatting and line framing":
+    match protocol.parse_client_line("JOIN alice").expect("join"):
+        case protocol.ClientCmd.Join(n):
+            assert(n.as_str() == "alice")
+        case _:
+            panic("expected Join")
+    match protocol.parse_client_line("MSG hello world").expect("msg"):
+        case protocol.ClientCmd.Msg(t):
+            assert(t.as_str() == "hello world")
+        case _:
+            panic("expected Msg")
+    match protocol.parse_client_line("/quit").expect("quit"):
+        case protocol.ClientCmd.Quit:
+            pass
+        case _:
+            panic("expected Quit")
+    match protocol.parse_client_line("/shutdown").expect("shutdown"):
+        case protocol.ClientCmd.Shutdown:
+            pass
+        case _:
+            panic("expected Shutdown")
+    assert(protocol.parse_client_line("JOIN bad name").is_err())
+    assert(protocol.parse_client_line("MSG ").is_err())
+    assert(protocol.parse_client_line("WAT nope").is_err())
+
+    assert(protocol.format_join("alice").as_str() == "JOIN alice\n")
+    assert(protocol.format_chat("alice", "hi").as_str() == "alice: hi\n")
+    assert(protocol.format_leave("alice").as_str() == "LEAVE alice\n")
+
+    var buf = protocol.LineBuffer.new()
+    buf.push_bytes("JOIN alice\r\nMSG hi".bytes())
+    assert(buf.pop_line(64).expect("l1").expect("some").as_str() == "JOIN alice")
+    assert(buf.pop_line(64).expect("l2").is_none())
+    buf.push_bytes(" there\n".bytes())
+    assert(buf.pop_line(64).expect("l3").expect("some").as_str() == "MSG hi there")
+    assert(buf.pop_line(64).expect("l4").is_none())
+
+test "multi-client loopback join broadcast and clean max-clients exit":
+    let rt = task.Runtime.multi_thread(2)
+    let (accepted, ok) = rt.block_on(run_demo(false))
+    rt.shutdown()
+    assert(accepted == 2)
+    assert(ok)
+
+test "abrupt disconnect LEAVE broadcast and /shutdown command":
+    let rt = task.Runtime.multi_thread(2)
+    rt.block_on(run_abrupt_disconnect_and_shutdown())
+    rt.shutdown()

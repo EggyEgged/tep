@@ -1,0 +1,77 @@
+import alloc.collections.Deque
+import alloc.collections.HashSet
+import alloc.collections.TreeMap
+import alloc.collections.TreeSet
+
+fn accumulate(st: &mut i32, x: i32) -> Option[i32]:
+    *st += x
+    return Some(*st)
+
+fn double_under_four(x: i32) -> Option[i32]:
+    if x < 4:
+        return Some(x * 2)
+    return None
+
+fn main():
+    var xs = [1, 2, 3, 4]
+    for r in xs.iter_mut():
+        *r = *r * 10
+    print(xs[0] + xs[1] + xs[2] + xs[3])
+
+    var p = (1..4).into_iter().peekable()
+    match p.peek():
+        case Some(v):
+            print(*v)
+        case None:
+            print(-1)
+    print(p.sum())
+
+    let raw = [1, 2, 3]
+    print(raw.iter().cloned().sum())
+
+    let cycled: Vec[i32] = (1..3).into_iter().cycle().take(5).collect()
+    print(cycled.len())
+    print(cycled[4])
+
+    var fused = (7..9).into_iter().fuse()
+    print(fused.next().unwrap_or(0))
+    print(fused.next().unwrap_or(0))
+    print(fused.next().unwrap_or(-1))
+    print(fused.next().unwrap_or(-1))
+
+    let spaced: Vec[i32] = (1..4).into_iter().intersperse(0).collect()
+    print(spaced.len())
+    print(spaced[1])
+
+    let mapped: Vec[i32] = (1..10).into_iter().map_while(double_under_four).collect()
+    print(mapped.len())
+    print(mapped[2])
+
+    let running: Vec[i32] = (1..5).into_iter().scan(0, accumulate).collect()
+    print(running[3])
+
+    print(xs.chunks(2).count())
+    print(xs.windows(2).count())
+
+    var dq: Deque[i32] = Deque.new()
+    dq.push_back(1)
+    dq.push_back(2)
+    dq.push_back(3)
+    print(dq.iter_lazy().cloned().sum())
+    var dq_rev = dq.iter_lazy()
+    print(*dq_rev.next_back().unwrap_or(&0))
+
+    var hs: HashSet[i32] = HashSet.new()
+    let _ = hs.insert(5)
+    let _ = hs.insert(9)
+    print(hs.iter_lazy().cloned().sum())
+
+    var tm: TreeMap[i32, i32] = TreeMap.new()
+    let _ = tm.insert(2, 20)
+    let _ = tm.insert(1, 10)
+    print(tm.iter_lazy().map(|pair| *pair.1).sum())
+
+    var ts: TreeSet[i32] = TreeSet.new()
+    let _ = ts.insert(3)
+    let _ = ts.insert(4)
+    print(ts.iter_lazy().cloned().sum())

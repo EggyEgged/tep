@@ -4,7 +4,7 @@
 
 The library is part of the language plan. This chapter sets the minimum intended contracts for common operations. Signatures in tables abbreviate receivers. `T` denotes an element, `E` an error and `n` a collection length. Costs exclude user callbacks, comparison, formatting and destruction unless stated.
 
-## Implemented modules in 0.3.0-dev.1
+## Implemented modules in 0.4.0-dev.1
 
 All interfaces are experimental. The tables later in this chapter include
 design targets. The following guides describe the running code and examples.
@@ -14,6 +14,9 @@ design targets. The following guides describe the running code and examples.
 | core | Scalar and outcome operations, borrowed [text](text.md), raw pointer and slice primitives. No required heap or OS. A freestanding link may supply panic and primitive helpers |
 | alloc | Box, String, Vec and [alloc.collections](collections.md) require buffer allocation and release. Import Eq, Hash and Ord explicitly from alloc.collections |
 | std with numeric or allocation helpers | [std.math and std.random](numerics.md), [std.json and std.csv](structured.md), decimal parsing. Native math uses libm where needed |
+| Native concurrency | [std.thread, std.sync, std.channel, std.par](concurrency.md) for OS threads, locks, atomics, message transfer and parallel algorithms |
+| Native async | [std.task](async.md), async files, processes, sockets, TLS and HTTP/1.1 |
+| C interop | [core.ffi.CStr and std.ffi.CString](c-interop.md) for borrowed and owned NUL-terminated bytes |
 | Native std on Linux | [std.io, std.fs, std.path, std.env and std.process](hosted.md), [std.time](numerics.md), [std.net and std.http](networking.md) |
 
 The driver embeds library sources and resolves selected modules with the
@@ -21,6 +24,12 @@ same checker and native backend as application code. Public wrappers own
 resources. The C runtime handles platform calls. Higher layers are rejected
 when a lower runtime profile is requested. The checked interpreter cannot
 execute OS services. See [the implementation notes](../../IMPLEMENTATION.md).
+
+### Iteration and text additions
+
+[Mutable iteration and adapters](../../examples/iter_mut_adapters.tep) demonstrate `iter_mut`, `peekable`, `cloned`, `cycle`, `fuse`, `intersperse`, `map_while`, `scan`, `chunks`, `windows` and lazy collection traversal. Bound a cycling iterator with `take` before collecting it. The mutable iterator yields disjoint element borrows.
+
+[String operations](../../examples/string_ops.tep) include `String.with_capacity(n)`, `clear`, `pop` and `truncate`. Use `reserve` to grow an existing string. Capacity and truncation use byte counts. Pop removes one Unicode scalar and returns an option. Clear keeps the buffer for reuse.
 
 ## Three layers
 

@@ -331,6 +331,13 @@ impl Machine<'_> {
                 let Ty::Ref(_, buffer) = ty else {
                     return Err(unsupported());
                 };
+                if buffer.is_adt("String") {
+                    let V::Scalar(C::Text(text)) = self.slot(&at, span)? else {
+                        return Err(failure(span, "expected a string buffer"));
+                    };
+                    text.clear();
+                    return Ok(unit);
+                }
                 let elem = buffer.sequence_item().unwrap();
                 let (_, _, len) = self.sequence(at.clone(), span)?;
                 for i in 0..len {
@@ -338,6 +345,72 @@ impl Machine<'_> {
                 }
                 *self.slot(&at, span)? = V::Fields(vec![]);
                 unit
+            }
+            Builtin::StringPop => {
+                need_arg(0)?;
+                let at = self.follow(arg(0), span)?;
+                self.access(&at, true, None, span)?;
+                let V::Scalar(C::Text(text)) = self.slot(&at, span)? else {
+                    return Err(failure(span, "expected a string buffer"));
+                };
+                match text.pop() {
+                    Some(c) => V::variant(1, vec![V::Scalar(C::Char(c))]),
+                    None => V::variant(0, vec![]),
+                }
+            }
+            Builtin::StringTruncate => {
+                need_arg(0)?;
+                need_arg(1)?;
+                let at = self.follow(arg(0), span)?;
+                self.access(&at, true, None, span)?;
+                let new_len = number(self, 1)?;
+                let V::Scalar(C::Text(text)) = self.slot(&at, span)? else {
+                    return Err(failure(span, "expected a string buffer"));
+                };
+                if new_len < text.len() {
+                    if !text.is_char_boundary(new_len) {
+                        return Err(failure(span, "truncate index is not a UTF-8 boundary"));
+                    }
+                    text.truncate(new_len);
+                }
+                unit
+            }
+            Builtin::SliceIterMutNew => {
+                need_arg(0)?;
+                let V::Slice(base, start, len) = self.read(&arg(0), ty, span)? else {
+                    return Err(failure(span, "expected mutable slice"));
+                };
+                V::Fields(vec![
+                    V::Slice(base, start, len),
+                    V::Scalar(C::Int(0)),
+                    V::Scalar(C::Int(len as u128)),
+                ])
+            }
+            Builtin::SliceIterMutNext | Builtin::SliceIterMutNextBack => {
+                need_arg(0)?;
+                let at = self.follow(arg(0), span)?;
+                self.access(&at, true, None, span)?;
+                let (base, start, index, end) = match self.get(&at, span)? {
+                    V::Fields(fs) if fs.len() == 3 => {
+                        let V::Slice(b, s, _) = &fs[0] else {
+                            return Err(failure(span, "expected SliceIterMut slice"));
+                        };
+                        (b.clone(), *s, fs[1].number(span)?, fs[2].number(span)?)
+                    }
+                    _ => return Err(failure(span, "expected SliceIterMut")),
+                };
+                if index >= end {
+                    return Ok(V::variant(0, vec![]));
+                }
+                let (item_idx, next_idx, next_end) = if *op == Builtin::SliceIterMutNext {
+                    (index, index + 1, end)
+                } else {
+                    (end - 1, index, end - 1)
+                };
+                let elem_ref = self.loan(base.field(start + item_idx), true, None, span)?;
+                *self.slot(&at.clone().field(1), span)? = V::Scalar(C::Int(next_idx as u128));
+                *self.slot(&at.field(2), span)? = V::Scalar(C::Int(next_end as u128));
+                V::variant(1, vec![V::Ref(elem_ref)])
             }
             Builtin::TryPush | Builtin::Insert => {
                 let at = self.follow(arg(0), span)?;

@@ -2,19 +2,25 @@
 //! may cross into ownership checking and native lowering.
 mod aggregate;
 mod alloc;
+mod async_rt;
 mod callable;
 mod calls;
+mod channel;
 mod closure;
 mod expr;
 mod flow;
 mod host;
+mod host_async_io;
 mod host_net;
 mod iterate;
 mod matching;
 mod outcome;
+mod parallel;
 mod pattern;
 mod place;
 mod specialize;
+mod sync;
+mod thread;
 use crate::{infer::*, mir::*, resolve::*, types::*};
 use std::collections::BTreeMap;
 use tep_frontend::{
@@ -86,11 +92,13 @@ pub fn check(module: Module, config: Config) -> Result<Program, Vec<Diagnostic>>
         }
     }
     functions.retain(|name, _| needed.contains(name));
-    Ok(Program {
+    let mut program = Program {
         world,
         functions,
         warnings,
-    })
+    };
+    crate::async_lower::lower_async_functions(&mut program).map_err(|e| vec![e])?;
+    Ok(program)
 }
 
 #[derive(Default)]
@@ -284,25 +292,57 @@ impl<'a> Checker<'a> {
             let span = self.body.locals[dst].span;
             for (key, t) in subs {
                 *t = self.inf.resolve(t);
+                let bounds = self.world.traits.bounds.get(key);
+                let has_static = bounds.is_some_and(|b| b.contains("'static"));
                 if self.world.has_ref(t)
                     && !matches!(t, Ty::Ref(..) | Ty::Tuple(_) | Ty::Adt(..) | Ty::Array(..))
                     && !(matches!(t, Ty::Closure(_))
                         && self.world.traits.callables.contains_key(key))
+                    && !(matches!(t, Ty::Closure(_) | Ty::Future(_)) && has_static)
                 {
                     return Err(Diagnostic::unsupported(
                         span,
                         "type argument containing a borrow",
                     ));
                 }
-                if let Some(bounds) = self.world.traits.bounds.get(key) {
-                    for bound in bounds {
-                        if !self.world.satisfies(t, bound) {
-                            return Err(Diagnostic::new(
-                                "E0501",
-                                span,
-                                format!("'{t}' does not satisfy '{bound}'"),
-                            ));
+                if let Some(bounds) = bounds {
+                    for bound in bounds.iter().filter(|b| b.as_str() != "'static") {
+                        match bound.as_str() {
+                            "Send" => {
+                                if !self.world.satisfies(t, "Send") {
+                                    return Err(Diagnostic::new(
+                                        "E0505",
+                                        span,
+                                        format!("'{t}' cannot be sent across threads"),
+                                    ));
+                                }
+                            }
+                            "Sync" => {
+                                if !self.world.satisfies(t, "Sync") {
+                                    return Err(Diagnostic::new(
+                                        "E0505",
+                                        span,
+                                        format!("'{t}' cannot be shared across threads"),
+                                    ));
+                                }
+                            }
+                            _ => {
+                                if !self.world.satisfies(t, bound) {
+                                    return Err(Diagnostic::new(
+                                        "E0501",
+                                        span,
+                                        format!("'{t}' does not satisfy '{bound}'"),
+                                    ));
+                                }
+                            }
                         }
+                    }
+                    if has_static && (!self.world.is_static_ty(t) || self.world.has_ref(t)) {
+                        return Err(Diagnostic::new(
+                            "E0411",
+                            span,
+                            format!("'{t}' does not satisfy the 'static bound"),
+                        ));
                     }
                 }
             }

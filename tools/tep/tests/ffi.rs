@@ -120,3 +120,116 @@ fn relink_after_native_library_changes() {
         );
     }
 }
+
+#[test]
+fn c_callback_function_pointers() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+
+    // 1. Tep -> C callback and C -> Tep callback pointer invocation.
+    let cb_c = d.join("cb.c");
+    std::fs::write(
+        &cb_c,
+        r#"
+#include <stdint.h>
+static int32_t add_ten(int32_t x) { return x + 10; }
+int32_t apply_twice(int32_t (*cb)(int32_t), int32_t x) {
+    return cb(cb(x));
+}
+int32_t (*get_adder(void))(int32_t) {
+    return add_ten;
+}
+"#,
+    )
+    .unwrap();
+    success(
+        Command::new("gcc")
+            .args(["-std=c17", "-Wall", "-Wextra", "-Werror", "-c"])
+            .arg(&cb_c)
+            .arg("-o")
+            .arg(d.join("cb.o")),
+    );
+    success(
+        Command::new("ar")
+            .arg("rcs")
+            .arg(d.join("libcb.a"))
+            .arg(d.join("cb.o")),
+    );
+    let app = d.join("app.tep");
+    std::fs::write(
+        &app,
+        r#"
+@link("cb")
+extern "C" fn apply_twice(cb: fn(i32) -> i32, x: i32) -> i32
+
+@link("cb")
+extern "C" fn get_adder() -> fn(i32) -> i32
+
+fn step(x: i32) -> i32:
+    return x * 2 + 1
+
+fn main():
+    unsafe:
+        print(apply_twice(step, 3))
+        let adder = get_adder()
+        print(adder(32))
+"#,
+    )
+    .unwrap();
+    let out = success(
+        Command::new(env!("CARGO_BIN_EXE_tep"))
+            .env("LIBRARY_PATH", d)
+            .arg("run")
+            .arg(&app),
+    );
+    assert_eq!(out, b"15\n42\n");
+
+    // 2. Generated C header with callback parameters & return type compiles cleanly with GCC.
+    let lib_src = d.join("export_cb.tep");
+    std::fs::write(
+        &lib_src,
+        r#"
+@export("run_cb")
+pub extern "C" fn run_cb(cb: fn(i32) -> i32, x: i32) -> i32:
+    return cb(x)
+
+@export("select_cb")
+pub extern "C" fn select_cb(cb: fn(i32) -> i32) -> fn(i32) -> i32:
+    return cb
+"#,
+    )
+    .unwrap();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_tep"))
+            .args(["build", "--release", "--emit", "staticlib", "--out-dir"])
+            .arg(d)
+            .arg(&lib_src),
+    );
+    let driver = d.join("cb_driver.c");
+    std::fs::write(
+        &driver,
+        r#"
+#include <assert.h>
+#include <stdint.h>
+#include "export_cb.h"
+static int32_t triple(int32_t x) { return x * 3; }
+int main(void) {
+    assert(run_cb(triple, 7) == 21);
+    int32_t (*fn)(int32_t) = select_cb(triple);
+    assert(fn(9) == 27);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    success(
+        Command::new("gcc")
+            .args(["-std=c17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-I"])
+            .arg(d)
+            .arg(&driver)
+            .arg(d.join("export_cb.a"))
+            .arg("-o")
+            .arg(d.join("cb_probe")),
+    );
+    success(&mut Command::new(d.join("cb_probe")));
+}

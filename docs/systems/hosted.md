@@ -101,3 +101,9 @@ limits and timeouts without temporary files. `spawn()` returns an owned
 `Child` handle supporting `id()`, `try_wait()`, `wait()`, `wait_timeout(ms)`,
 and `kill()`. `Output` provides `stdout_text()` and `stderr_text()`. The
 runtime uses direct argv with no shell.
+
+## Asynchronous operations in 0.4.0-dev.1
+
+For whole files use `fs.read_bytes_async`, `read_text_async`, `write_bytes_async` or `write_text_async`. For incremental work use `fs.AsyncFile.open`, `create`, `read`, `write_all`, `flush` and `close`. Await close when its error matters.
+
+`process.Command` adds `status_async`, `output_async` and `spawn_async`. A managed `AsyncChild` has `id`, `wait` and `kill`. Dropping an unawaited child can kill and reap it synchronously. See [the runnable example](../../examples/concurrency/async_fs_proc.tep) and [cancellation semantics](async.md).

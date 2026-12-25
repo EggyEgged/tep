@@ -1,0 +1,412 @@
+import std.csv
+import std.env
+import std.fs
+import std.io
+import std.math
+import std.par
+
+enum Delimiter:
+    Comma
+    Tab
+
+struct Config:
+    column: usize
+    workers: usize
+    delimiter: Delimiter
+    skip_header: bool
+    file: Option[String]
+
+struct Stats:
+    count: usize
+    sum: f64
+    mean: f64
+    variance: f64
+    stddev: f64
+    min: f64
+    max: f64
+    median: f64
+    p95: f64
+    workers: usize
+
+fn parse_tsv(text: &str) -> Vec[Vec[String]]:
+    var rows: Vec[Vec[String]] = []
+    if text.is_empty():
+        return rows
+    var line_buf = String.new()
+    var fields: Vec[String] = []
+    var cr = false
+    var saw_any = false
+    for c in text.chars():
+        if cr:
+            cr = false
+            if c == '\n':
+                rows.push(core.mem.take(&mut fields))
+                saw_any = false
+                continue
+            rows.push(core.mem.take(&mut fields))
+            saw_any = false
+        if c == '\t':
+            fields.push(core.mem.take(&mut line_buf))
+            saw_any = true
+        elif c == '\r':
+            fields.push(core.mem.take(&mut line_buf))
+            saw_any = true
+            cr = true
+        elif c == '\n':
+            fields.push(core.mem.take(&mut line_buf))
+            rows.push(core.mem.take(&mut fields))
+            saw_any = false
+        else:
+            line_buf.push(c)
+            saw_any = true
+    if cr:
+        rows.push(core.mem.take(&mut fields))
+    elif saw_any or not line_buf.is_empty() or not fields.is_empty():
+        fields.push(line_buf)
+        rows.push(fields)
+    return rows
+
+fn extract_column(
+    text: &str,
+    delimiter: Delimiter,
+    column: usize,
+    skip_header: bool
+) -> Result[
+    Vec[f64],
+    String
+]:
+    let rows = match delimiter:
+        case Delimiter.Comma:
+            match csv.parse(text):
+                case Ok(r):
+                    r
+                case Err(err):
+                    return Err(f"malformed CSV: {err}")
+        case Delimiter.Tab:
+            parse_tsv(text)
+    if rows.is_empty():
+        return Err(String.from("input contains no data"))
+    var start: usize = 0
+    if skip_header:
+        start = 1
+    if start >= rows.len():
+        return Err(String.from("input contains no numeric data rows"))
+    var values: Vec[f64] = Vec.with_capacity(rows.len() - start)
+    for i in start..rows.len():
+        let row = &rows[i]
+        let row_num = i + 1
+        if column >= row.len():
+            return Err(f"column {column} out of range at row {row_num} (width {row.len()})")
+        let raw = row[column].trim()
+        if raw.is_empty():
+            return Err(f"empty value at row {row_num}, column {column}")
+        match raw.parse_f64():
+            case Some(v):
+                if not math.is_finite(v):
+                    return Err(f"non-finite number '{raw}' at row {row_num}, column {column}")
+                values.push(v)
+            case None:
+                return Err(f"invalid number '{raw}' at row {row_num}, column {column}")
+    if values.is_empty():
+        return Err(String.from("input contains no numeric data rows"))
+    return Ok(values)
+
+fn slice_sum(values: &[f64]) -> f64:
+    return values.par_iter().sum()
+
+fn slice_min(values: &[f64]) -> f64:
+    return *values.par_iter().min().expect("non-empty values")
+
+fn slice_max(values: &[f64]) -> f64:
+    return *values.par_iter().max().expect("non-empty values")
+
+fn slice_sq_diff_sum(values: &[f64], mean: f64) -> f64:
+    return values.par_iter().map(|x| (*x - mean) * (*x - mean)).sum()
+
+fn sort_f64_par(items: Vec[f64]) -> Vec[f64]:
+    var copy = items
+    par.sort_by(&mut copy, |a, b| *a < *b)
+    return copy
+
+fn p95_index(n: usize) -> usize:
+    let q = n / 100
+    let r = n % 100
+    let rank = q * 95 + (r * 95 + 99) / 100
+    if rank == 0:
+        return 0
+    if rank > n:
+        return n - 1
+    return rank - 1
+
+fn compute_in_pool(data: &[f64], sorted_seed: Vec[f64], active_workers: usize) -> Stats:
+    let (total, bounds) = par.join(
+        move || slice_sum(data),
+        move || par.join(move || slice_min(data), move || slice_max(data)),
+    )
+    let (lo, hi) = bounds
+    let n = data.len()
+    let mean = total / n.to_f64()
+    let (sq_sum, sorted) = par.join(
+        move || slice_sq_diff_sum(data, mean),
+        move || sort_f64_par(sorted_seed),
+    )
+    let variance = sq_sum / n.to_f64()
+    let stddev = math.sqrt(variance)
+    var median = 0.0
+    if n % 2 == 1:
+        median = sorted[n / 2]
+    else:
+        median = (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    let p95 = sorted[p95_index(n)]
+    return Stats(
+        count=n,
+        sum=total,
+        mean=mean,
+        variance=variance,
+        stddev=stddev,
+        min=lo,
+        max=hi,
+        median=median,
+        p95=p95,
+        workers=active_workers,
+    )
+
+fn compute_stats(values: &Vec[f64], workers: usize) -> Result[Stats, String]:
+    if values.is_empty():
+        return Err(String.from("cannot compute statistics on empty dataset"))
+    let pool = match par.ParPool.new(workers):
+        case Ok(p):
+            p
+        case Err(err):
+            return Err(f"failed to create parallel pool: {err.message()}")
+    let active_workers = pool.threads()
+    let data = &values[0..values.len()]
+    var sorted_seed: Vec[f64] = Vec.with_capacity(values.len())
+    for v in values:
+        sorted_seed.push(*v)
+
+    let stats = pool.install(move || compute_in_pool(data, sorted_seed, active_workers))
+    pool.shutdown()
+    return Ok(stats)
+
+fn parse_usize_flag(raw: &str, flag: &str) -> Result[usize, String]:
+    match raw.parse_usize():
+        case Ok(n):
+            return Ok(n)
+        case Err(_):
+            return Err(f"invalid value for {flag}: {raw}")
+
+fn parse_delimiter(raw: &str) -> Result[Delimiter, String]:
+    if raw == "comma":
+        return Ok(Delimiter.Comma)
+    if raw == "tab":
+        return Ok(Delimiter.Tab)
+    return Err(f"invalid delimiter '{raw}' (expected 'comma' or 'tab')")
+
+fn parse_args(args: &Vec[String]) -> Result[Option[Config], String]:
+    var column: usize = 0
+    var workers: usize = 0
+    var delimiter = Delimiter.Comma
+    var skip_header = false
+    var file: Option[String] = None
+    var positional_only = false
+    var i: usize = 1
+    while i < args.len():
+        let arg = args[i].as_str()
+        if positional_only:
+            if file.is_some():
+                return Err(String.from("expected at most one input file"))
+            file = Some(args[i].clone())
+            i += 1
+            continue
+        if arg == "--":
+            positional_only = true
+            i += 1
+            continue
+        if arg == "-h" or arg == "--help":
+            return Ok(None)
+        if arg == "--skip-header":
+            skip_header = true
+            i += 1
+            continue
+        if arg == "--column":
+            if i + 1 >= args.len():
+                return Err(String.from("missing value for --column"))
+            column = parse_usize_flag(args[i + 1].as_str(), "--column")?
+            i += 2
+            continue
+        if arg.starts_with("--column="):
+            let val = arg.get_range(9..arg.len()).expect("column suffix")
+            column = parse_usize_flag(val, "--column")?
+            i += 1
+            continue
+        if arg == "--workers":
+            if i + 1 >= args.len():
+                return Err(String.from("missing value for --workers"))
+            workers = parse_usize_flag(args[i + 1].as_str(), "--workers")?
+            i += 2
+            continue
+        if arg.starts_with("--workers="):
+            let val = arg.get_range(10..arg.len()).expect("workers suffix")
+            workers = parse_usize_flag(val, "--workers")?
+            i += 1
+            continue
+        if arg == "--delimiter":
+            if i + 1 >= args.len():
+                return Err(String.from("missing value for --delimiter"))
+            delimiter = parse_delimiter(args[i + 1].as_str())?
+            i += 2
+            continue
+        if arg.starts_with("--delimiter="):
+            let val = arg.get_range(12..arg.len()).expect("delimiter suffix")
+            delimiter = parse_delimiter(val)?
+            i += 1
+            continue
+        if arg.starts_with("-") and arg != "-":
+            return Err(f"unknown option: {arg}")
+        if file.is_some():
+            return Err(String.from("expected at most one input file"))
+        file = Some(args[i].clone())
+        i += 1
+    return Ok(Some(Config(
+                column=column,
+                workers=workers,
+                delimiter=delimiter,
+                skip_header=skip_header,
+                file=file,
+            )))
+
+fn write_usage():
+    print("usage: parstats [--column N] [--workers N] [--delimiter comma|tab] [--skip-header] [file]")
+
+fn print_stats(s: &Stats):
+    print(f"count={s.count}")
+    print(f"sum={s.sum}")
+    print(f"mean={s.mean}")
+    print(f"variance={s.variance}")
+    print(f"stddev={s.stddev}")
+    print(f"min={s.min}")
+    print(f"max={s.max}")
+    print(f"median={s.median}")
+    print(f"p95={s.p95}")
+    print(f"workers={s.workers}")
+
+fn main() -> i32:
+    let args = match env.args():
+        case Ok(a):
+            a
+        case Err(err):
+            eprint(f"error: {err}")
+            return 1
+    let cfg = match parse_args(&args):
+        case Ok(Some(c)):
+            c
+        case Ok(None):
+            write_usage()
+            return 0
+        case Err(msg):
+            eprint(f"error: {msg}")
+            return 1
+    let text = match &cfg.file:
+        case Some(path):
+            match fs.read_text(path):
+                case Ok(t):
+                    t
+                case Err(err):
+                    eprint(f"error: {path}: {err}")
+                    return 1
+        case None:
+            match io.read_to_string():
+                case Ok(t):
+                    t
+                case Err(err):
+                    eprint(f"error: stdin: {err}")
+                    return 1
+    let values = match extract_column(&text, cfg.delimiter, cfg.column, cfg.skip_header):
+        case Ok(v):
+            v
+        case Err(msg):
+            eprint(f"error: {msg}")
+            return 1
+    let stats = match compute_stats(&values, cfg.workers):
+        case Ok(s):
+            s
+        case Err(msg):
+            eprint(f"error: {msg}")
+            return 1
+    print_stats(&stats)
+    return 0
+
+test "exact statistics on known dataset":
+    let values = extract_column("1\n2\n3\n4\n5\n", Delimiter.Comma, 0, false).expect("parse")
+    let s = compute_stats(&values, 2).expect("stats")
+    assert(s.count == 5)
+    assert(math.approx_eq(s.sum, 15.0, 1e-12))
+    assert(math.approx_eq(s.mean, 3.0, 1e-12))
+    assert(math.approx_eq(s.variance, 2.0, 1e-12))
+    assert(math.approx_eq(s.stddev, math.sqrt(2.0), 1e-12))
+    assert(math.approx_eq(s.min, 1.0, 1e-12))
+    assert(math.approx_eq(s.max, 5.0, 1e-12))
+    assert(math.approx_eq(s.median, 3.0, 1e-12))
+    assert(math.approx_eq(s.p95, 5.0, 1e-12))
+    assert(s.workers == 2)
+
+test "even and odd median and p95":
+    let single = extract_column("42", Delimiter.Comma, 0, false).expect("single")
+    let s1 = compute_stats(&single, 1).expect("single stats")
+    assert(math.approx_eq(s1.median, 42.0, 1e-12))
+    assert(math.approx_eq(s1.p95, 42.0, 1e-12))
+    assert(math.approx_eq(s1.variance, 0.0, 1e-12))
+
+    let even = extract_column("40\n10\n30\n20\n", Delimiter.Comma, 0, false).expect("even")
+    let s2 = compute_stats(&even, 2).expect("even stats")
+    assert(math.approx_eq(s2.median, 25.0, 1e-12))
+    assert(math.approx_eq(s2.p95, 40.0, 1e-12))
+
+    var buf = String.new()
+    for i in 1..21:
+        let line = f"{i}\n"
+        buf.push_str(line.as_str())
+    let twenty = extract_column(&buf, Delimiter.Comma, 0, false).expect("twenty")
+    let s3 = compute_stats(&twenty, 2).expect("twenty stats")
+    assert(s3.count == 20)
+    assert(math.approx_eq(s3.median, 10.5, 1e-12))
+    assert(math.approx_eq(s3.p95, 19.0, 1e-12))
+
+test "tsv delimiter and skip header":
+    let tsv = "name\tscore\r\nalpha\t12.5\r\nbeta\t7.5\r\ngamma\t10.0\r\n"
+    let values = extract_column(tsv, Delimiter.Tab, 1, true).expect("tsv parse")
+    let s = compute_stats(&values, 2).expect("tsv stats")
+    assert(s.count == 3)
+    assert(math.approx_eq(s.sum, 30.0, 1e-12))
+    assert(math.approx_eq(s.mean, 10.0, 1e-12))
+    assert(math.approx_eq(s.median, 10.0, 1e-12))
+
+test "ParPool 1 vs ParPool 4 equivalence":
+    var values: Vec[f64] = []
+    for i in 0..120:
+        let x = ((i * 37 + 13) % 120).to_f64() * 0.5 - 10.0
+        values.push(x)
+    let s1 = compute_stats(&values, 1).expect("pool 1")
+    let s4 = compute_stats(&values, 4).expect("pool 4")
+    assert(s1.workers == 1 and s4.workers == 4)
+    assert(s1.count == s4.count)
+    assert(math.approx_eq(s1.sum, s4.sum, 1e-10))
+    assert(math.approx_eq(s1.mean, s4.mean, 1e-10))
+    assert(math.approx_eq(s1.variance, s4.variance, 1e-10))
+    assert(math.approx_eq(s1.stddev, s4.stddev, 1e-10))
+    assert(s1.min == s4.min)
+    assert(s1.max == s4.max)
+    assert(s1.median == s4.median)
+    assert(s1.p95 == s4.p95)
+
+test "malformed input empty input and out-of-range column errors":
+    assert(extract_column("", Delimiter.Comma, 0, false).is_err())
+    assert(extract_column("value\n", Delimiter.Comma, 0, true).is_err())
+    assert(extract_column("1\nabc\n3\n", Delimiter.Comma, 0, false).is_err())
+    assert(extract_column("1\nNaN\n3\n", Delimiter.Comma, 0, false).is_err())
+    assert(extract_column("1\ninf\n3\n", Delimiter.Comma, 0, false).is_err())
+    assert(extract_column("1,2\n3,4\n", Delimiter.Comma, 2, false).is_err())
+    assert(extract_column("1,2\n3,\"unclosed", Delimiter.Comma, 0, false).is_err())
+    let empty: Vec[f64] = []
+    assert(compute_stats(&empty, 1).is_err())

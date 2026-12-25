@@ -1,7 +1,6 @@
 //! Checked interfaces to the owned-buffer intrinsics. Acquire receiver loans before
 //! evaluating any other argument, including expressions that could resize a vector.
 use super::{expr::arity, place::Storage, *};
-use tep_frontend::lexer::FormatPart;
 
 impl Checker<'_> {
     pub(super) fn alloc_fn(
@@ -97,7 +96,7 @@ impl Checker<'_> {
                 } else {
                     self.expr(&args[0].1, Some(&Ty::USIZE))?
                 };
-                let ty = if name == "String.new" {
+                let ty = if matches!(name, "String.new" | "String.with_capacity") {
                     Ty::string()
                 } else if let Some(t) = expected
                     && t.is_adt("Vec")
@@ -191,11 +190,13 @@ impl Checker<'_> {
                 Some(elem.clone()),
                 Ty::result(Ty::Unit, Ty::Tuple(vec![error, elem])),
             ),
-            "clear" if !string => (Builtin::Clear, true, None, Ty::Unit),
+            "clear" => (Builtin::Clear, true, None, Ty::Unit),
             "push" if string => (Builtin::PushChar, true, Some(Ty::Char), Ty::Unit),
             "push_str" if string => (Builtin::PushStr, true, Some(Ty::text()), Ty::Unit),
             "push" => (Builtin::Push, true, Some(elem), Ty::Unit),
-            "pop" if !string => (Builtin::Pop, true, None, Ty::option(elem)),
+            "pop" if string => (Builtin::StringPop, true, None, Ty::option(Ty::Char)),
+            "pop" => (Builtin::Pop, true, None, Ty::option(elem)),
+            "truncate" if string => (Builtin::StringTruncate, true, Some(Ty::USIZE), Ty::Unit),
             "remove" | "swap_remove" if !string => (
                 Builtin::Remove(name == "swap_remove"),
                 true,
@@ -218,21 +219,13 @@ impl Checker<'_> {
             span,
         )))
     }
-    pub(super) fn format_text(&mut self, parts: &[FormatPart], span: Span) -> DResult<Local> {
+    pub(super) fn format_text(&mut self, parts: &[FormatItem], span: Span) -> DResult<Local> {
         let buffer = self.alloc_fn("String.new", &[], None, span)?;
         for part in parts {
             let arg = match part {
-                FormatPart::Text(s) => self.constant(Ty::text(), Constant::Text(s.clone()), span),
-                FormatPart::Field(names) => {
-                    let mut e = Expr::new(ExprKind::Name(names[0].clone()), span);
-                    for n in &names[1..] {
-                        e = Expr::new(
-                            ExprKind::Field(Box::new(e), Name::new(n.clone(), span)),
-                            span,
-                        );
-                    }
-                    self.print_arg(&e)?
-                }
+                FormatItem::Text(s) if s.is_empty() => continue,
+                FormatItem::Text(s) => self.constant(Ty::text(), Constant::Text(s.clone()), span),
+                FormatItem::Expr(e) => self.print_arg(e)?,
             };
             let recv = self.value(
                 Ty::string().reference(true),

@@ -1,0 +1,7 @@
+import std.ffi
+
+fn main():
+    let a = ffi.CString.new("hello").expect("cstring")
+    let view = a.as_c_str()
+    let b = ffi.CString.from_c_str(&view)
+    print(b.into_string().expect("text"))

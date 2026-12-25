@@ -1,0 +1,17 @@
+import std.par
+
+fn main():
+    var values: Vec[i32] = Vec.new()
+    var i: i32 = 512
+    while i > 0:
+        values.push(i)
+        i -= 1
+
+    par.sort(&mut values)
+    print(values[0])
+    print(values[255])
+    print(values[511])
+
+    par.sort_by(&mut values, |a, b| *b < *a)
+    print(values[0])
+    print(values[511])

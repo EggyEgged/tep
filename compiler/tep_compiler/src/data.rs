@@ -260,7 +260,23 @@ impl World {
         match projection {
             Projection::Deref => match base {
                 Ty::Ref(_, t) | Ty::Raw(_, t) => (**t).clone(),
-                Ty::Adt(n, args) if n == "Box" => args[0].clone(),
+                Ty::Adt(n, args) if n == "Box" && !args.is_empty() => args[0].clone(),
+                Ty::Adt(n, args)
+                    if !args.is_empty()
+                        && matches!(
+                            crate::concurrency::builtin_concurrency_adt(self, n),
+                            Some(
+                                "Arc"
+                                    | "Rc"
+                                    | "MutexGuard"
+                                    | "RwLockReadGuard"
+                                    | "RwLockWriteGuard"
+                                    | "AsyncMutexGuard"
+                            )
+                        ) =>
+                {
+                    args[0].clone()
+                }
                 _ => unreachable!("invalid dereference {base}"),
             },
             Projection::Field(i) => self.fields(base)[*i].clone(),
@@ -282,7 +298,7 @@ impl World {
             Ty::Array(t, _) => self.copy(t),
             Ty::Adt(n, _) => self.defs.get(n).is_some_and(|d| d.copy),
             Ty::Param(_) => self.satisfies(t, "Copy"),
-            Ty::Slice(_) | Ty::Str | Ty::Closure(_) | Ty::Dyn(_) => false,
+            Ty::Slice(_) | Ty::Str | Ty::Closure(_) | Ty::Future(_) | Ty::Dyn(_) => false,
             _ => true,
         }
     }
@@ -290,6 +306,14 @@ impl World {
         match t {
             Ty::Ref(..) => true,
             Ty::Raw(..) | Ty::Fn(..) => false,
+            Ty::Future(info) => !info.static_ || self.has_ref(&info.output),
+            Ty::Adt(n, _)
+                if crate::concurrency::builtin_concurrency_adt(self, n)
+                    == Some("ScopedJoinHandle") =>
+            {
+                true
+            }
+            Ty::Adt(n, _) if n == "SliceIterMut" => true,
             Ty::Adt(_, _) => {
                 if let Some((def, params)) = self.def(t) {
                     def.fields
@@ -320,6 +344,12 @@ impl World {
             return false;
         }
         match t {
+            Ty::Adt(n, _)
+                if crate::concurrency::builtin_concurrency_adt(self, n)
+                    == Some("ScopedJoinHandle") =>
+            {
+                true
+            }
             Ty::Adt(name, args) if name == "Box" || name == "Vec" || name == "VecIntoIter" => {
                 args.iter().any(|t| self.observes_borrows(t))
             }
@@ -332,6 +362,7 @@ impl World {
                         .any(|field| self.observes_borrows(&field.substitute(&params)))
             }),
             Ty::Closure(env) => env.fields.iter().any(|t| self.observes_borrows(t)),
+            Ty::Future(info) => !info.static_ || self.observes_borrows(&info.output),
             Ty::Tuple(ts) => ts.iter().any(|t| self.observes_borrows(t)),
             Ty::Array(t, _) => self.observes_borrows(t),
             _ => false,

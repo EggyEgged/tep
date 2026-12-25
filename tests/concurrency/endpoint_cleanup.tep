@@ -1,0 +1,31 @@
+import std.channel
+import std.thread
+
+fn send_reply(tx: channel.OneshotSender[String]):
+    drop(tx.send(String.from("unread")))
+
+fn main():
+    let (tx, rx): (channel.Sender[String], channel.Receiver[String]) = channel.bounded(1)
+    var sel = channel.Select.new()
+    let idx = sel.recv(&rx)
+    let second = sel.recv(&rx)
+    assert(idx != second)
+    drop(rx)
+    assert(tx.try_send(String.from("recover")).is_err())
+    drop(tx)
+    assert(sel.try_ready().is_some())
+    drop(sel)
+
+    for _ in 0..64:
+        let (
+            sender,
+            receiver
+        ): (
+            channel.OneshotSender[String],
+            channel.OneshotReceiver[String]
+        ) = channel.oneshot(
+        )
+        let worker = thread.spawn(move || send_reply(sender)).expect("spawn")
+        thread.yield_now()
+        drop(receiver)
+        worker.join()

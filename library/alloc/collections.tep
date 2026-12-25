@@ -467,6 +467,24 @@ impl[K: Eq + Hash, V] HashMap[K, V]:
 pub struct HashSet[T]:
     table: HashMap[T, ()]
 
+pub struct HashSetIter['a, T]:
+    slots: &'a [Slot[T, ()]]
+    index: usize
+
+impl['a, T] Iterator for HashSetIter['a, T]:
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T]:
+        let s = self.slots
+        while self.index < s.len():
+            let i = self.index
+            self.index += 1
+            match &s[i]:
+                case Slot.Occupied(_, k, _):
+                    return Some(k)
+                case Slot.Empty:
+                    pass
+        return None
+
 impl[T: Eq + Hash] HashSet[T]:
     pub fn new() -> HashSet[T]:
         return HashSet(table=HashMap.new())
@@ -513,6 +531,10 @@ impl[T: Eq + Hash] HashSet[T]:
 
     pub fn iter(&self) -> Vec[&T]:
         return self.table.keys()
+
+    pub fn iter_lazy['a](&'a self) -> HashSetIter['a, T]:
+        let n = self.table.slots.len()
+        return HashSetIter(slots=&self.table.slots[0..n], index=0)
 
     pub fn union(self, other: HashSet[T]) -> HashSet[T]:
         var result = self
@@ -563,6 +585,42 @@ pub struct Deque[T]:
     slots: Vec[Option[T]]
     head: usize
     size: usize
+
+pub struct DequeIter['a, T]:
+    slots: &'a [Option[T]]
+    head: usize
+    index: usize
+    end: usize
+
+impl['a, T] Iterator for DequeIter['a, T]:
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T]:
+        let s = self.slots
+        if self.index >= self.end:
+            return None
+        let mask = s.len() - 1
+        let idx = (self.head + self.index) & mask
+        self.index += 1
+        match &s[idx]:
+            case Some(v):
+                return Some(v)
+            case None:
+                return None
+
+impl['a, T] DoubleEndedIterator for DequeIter['a, T]:
+    type Item = &'a T
+    fn next_back(&mut self) -> Option[&'a T]:
+        let s = self.slots
+        if self.index >= self.end:
+            return None
+        self.end -= 1
+        let mask = s.len() - 1
+        let idx = (self.head + self.end) & mask
+        match &s[idx]:
+            case Some(v):
+                return Some(v)
+            case None:
+                return None
 
 pub struct DequeIntoIter[T]:
     inner: Deque[T]
@@ -723,6 +781,10 @@ impl[T] Deque[T]:
             out.push(self.get(i).expect("occupied slot"))
         return out
 
+    pub fn iter_lazy['a](&'a self) -> DequeIter['a, T]:
+        let n = self.slots.len()
+        return DequeIter(slots=&self.slots[0..n], head=self.head, index=0, end=self.size)
+
     pub fn clear(&mut self):
         while self.size > 0:
             core.mem.drop(self.pop_front())
@@ -809,6 +871,26 @@ pub struct TreeMap[K, V]:
     root: usize
     free: usize
     size: usize
+
+pub struct TreeMapIter['a, K, V]:
+    nodes: &'a [Node[K, V]]
+    stack: Vec[usize]
+    cur: usize
+
+impl['a, K, V] Iterator for TreeMapIter['a, K, V]:
+    type Item = (&'a K, &'a V)
+    fn next(&mut self) -> Option[(&'a K, &'a V)]:
+        let nodes = self.nodes
+        while self.cur != usize.MAX:
+            self.stack.push(self.cur)
+            self.cur = nodes[self.cur].left
+        match self.stack.pop():
+            case None:
+                return None
+            case Some(i):
+                self.cur = nodes[i].right
+                let pair = nodes[i].item.as_ref().expect("live tree node")
+                return Some((&pair.key, &pair.value))
 
 impl[K: Ord, V] TreeMap[K, V]:
     pub fn new() -> TreeMap[K, V]:
@@ -1138,11 +1220,27 @@ impl[K: Ord, V] TreeMap[K, V]:
     pub fn iter(&self) -> Vec[(&K, &V)]:
         return self.walk(None, None)
 
+    pub fn iter_lazy['a](&'a self) -> TreeMapIter['a, K, V]:
+        let n = self.nodes.len()
+        return TreeMapIter(nodes=&self.nodes[0..n], stack=Vec.with_capacity(self.height(self.root)), cur=self.root)
+
     pub fn range(&self, low: &K, high: &K) -> Vec[(&K, &V)]:
         return self.walk(Some(low), Some(high))
 
 pub struct TreeSet[K]:
     tree: TreeMap[K, ()]
+
+pub struct TreeSetIter['a, K]:
+    inner: TreeMapIter['a, K, ()]
+
+impl['a, K] Iterator for TreeSetIter['a, K]:
+    type Item = &'a K
+    fn next(&mut self) -> Option[&'a K]:
+        match self.inner.next():
+            case Some(entry):
+                return Some(entry.0)
+            case None:
+                return None
 
 impl[K: Ord] TreeSet[K]:
     pub fn new() -> TreeSet[K]:
@@ -1174,6 +1272,9 @@ impl[K: Ord] TreeSet[K]:
 
     pub fn iter(&self) -> Vec[&K]:
         return self.tree.keys()
+
+    pub fn iter_lazy['a](&'a self) -> TreeSetIter['a, K]:
+        return TreeSetIter(inner=self.tree.iter_lazy())
 
     pub fn range(&self, low: &K, high: &K) -> Vec[&K]:
         var stack: Vec[usize] = Vec.with_capacity(self.tree.height(self.tree.root))

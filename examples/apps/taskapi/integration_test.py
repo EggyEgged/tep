@@ -2,13 +2,16 @@
 """End-to-end integration test suite for the taskapi REST API server."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import tempfile
+from threading import Barrier
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -20,7 +23,7 @@ SANITIZER_ENV = {
 
 
 def check_no_sanitizer_errors(stderr_text: str, label: str) -> None:
-    for marker in ("AddressSanitizer", "LeakSanitizer", "UndefinedBehaviorSanitizer", "runtime error:"):
+    for marker in ("ThreadSanitizer", "AddressSanitizer", "LeakSanitizer", "UndefinedBehaviorSanitizer", "runtime error:"):
         if marker in stderr_text:
             raise AssertionError(f"{label}: sanitizer error detected:\n{stderr_text}")
 
@@ -488,6 +491,67 @@ def run_suite(binary: Path, work: Path) -> None:
     verify_logs(stderr2)
 
 
+def run_concurrent(binary: Path, work: Path) -> None:
+    path = work / "concurrent.db"
+    proc, host, port = start_server(
+        binary, ["--db", str(path), "--port", "0", "--max-requests", "20"], {}, work
+    )
+    try:
+        # Force an error *after* a row is inserted. RAISE(FAIL) leaves that
+        # change in place until the request transaction is rolled back.
+        db = sqlite3.connect(path)
+        try:
+            db.execute("""
+                CREATE TRIGGER reject_task AFTER INSERT ON tasks
+                WHEN NEW.title = 'rollback'
+                BEGIN SELECT RAISE(FAIL, 'test failure'); END
+            """)
+        finally:
+            db.close()
+
+        # The first client cannot finish until all the others have received
+        # their responses. A sequential server would deadlock here.
+        with socket.create_connection((host, port), timeout=5) as slow:
+            slow.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+            start = Barrier(12, timeout=5)
+
+            def insert(i):
+                start.wait()
+                status, headers, row, _ = http_json(host, port, "POST", "/tasks", {"title": f"task {i}"})
+                assert status == 201 and row["title"] == f"task {i}", row
+                assert headers["location"] == f"/tasks/{row['id']}"
+                return row["id"]
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                ids = list(pool.map(insert, range(12)))
+                assert len(set(ids)) == 12
+                target = f"/tasks/{ids[0]}"
+                updates = {"status": "done", "priority": "high", "description": "new", "due_date": "2028-02-29"}
+                patch_start = Barrier(len(updates), timeout=5)
+
+                def patch(field):
+                    patch_start.wait()
+                    status, _, row, _ = http_json(host, port, "PATCH", target, {field: updates[field]})
+                    assert status == 200 and row[field] == updates[field], row
+
+                list(pool.map(patch, updates))
+
+            status, _, row, _ = http_json(host, port, "GET", target)
+            assert status == 200 and updates.items() <= row.items(), row
+            assert http_json(host, port, "POST", "/tasks", {"title": "rollback"})[0] == 500
+            status, _, rows, _ = http_json(host, port, "GET", "/tasks")
+            assert status == 200 and {r["id"] for r in rows} == set(ids), rows
+            slow.sendall(b"\r\n")
+            with slow.makefile("rb") as response:
+                assert response.read().startswith(b"HTTP/1.1 200 ")
+    except Exception:
+        proc.kill()
+        proc.communicate(timeout=5)
+        raise
+    entries = verify_logs(finish_server(proc))
+    assert sum(entry["msg"] == "request" for entry in entries) == 20
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, help="Path to prebuilt taskapi binary (e.g. ASan build)")
@@ -496,7 +560,8 @@ def main() -> None:
         work = Path(tmp)
         binary = args.binary.resolve() if args.binary else build_default_binary(work)
         run_suite(binary, work)
-    print("taskapi integration tests passed (44 HTTP checks + restart persistence + bad config/db + logs)")
+        run_concurrent(binary, work)
+    print("taskapi integration tests passed (64 HTTP checks + concurrent CRUD + rollback + restart persistence + bad config/db + logs)")
 
 
 if __name__ == "__main__":

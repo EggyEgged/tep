@@ -338,3 +338,75 @@ adds submodule docs, source links, trait impl listings, virtual workspace index
 pages, and executable `tep test --doc` examples. The ninth application package,
 `examples/apps/taskapi`, links `libsqlite3` via `@link("sqlite3")` and runs
 through `scripts/apps.py` in both `--release` and `--sanitize` (with `-lsqlite3`).
+
+## 0.4.0-dev.1 implementation notes
+
+### Safety boundaries
+
+The checker infers structural `Send`, `Sync` and `'static` in
+`compiler/tep_compiler/src/concurrency.rs`. Each query has a depth and visit
+budget, an active set for cycles and a memo table. A user declaration with the
+same name as a library handle must use ordinary field layout, drop and marker
+rules. The compiler checks the defining file before assigning runtime behavior.
+
+`check/thread.rs` and the generic bounds checker validate both the callable and
+its output. The borrow checker checks scoped captures at the caller, before a
+library specialization can hide them behind function inputs. Scoped handles
+carry the scope loan and capture origins. Their destructor joins and drops any
+unclaimed result. The scope retains a registry for final cleanup. A failed
+native spawn leaves the environment owned by the caller, including failures
+before the first allocation. The generated error path drops the captures.
+A successful spawn transfers ownership to the trampoline.
+
+Lock guards and semaphore permits retain the native allocation. An async
+lock future acquires a reference before its first poll and transfers it to
+the guard when ready. Cancellation unlinks the waiter or releases an already
+granted lock. The last reference destroys the payload. Select registrations
+retain the channel allocation independently of sender and receiver counts.
+The last one-shot endpoint drops any unread payload outside the channel mutex.
+
+### Futures, scheduling and parallel work
+
+The frontend produces async declarations and prefix await expressions.
+`check/calls.rs` records borrowed argument types before loan analysis. The
+frame keeps all argument origins until it is consumed, including when the
+eventual output contains no references. `async_lower.rs` analyzes reachable
+suspension points and drop liveness and propagates future traits to a fixed
+point after specialization. It checks conversion to a uniform future and task
+spawn against the final metadata.
+
+The LLVM emitter in `emit/async_sm.rs` allocates a fixed-address frame with a
+resume state, parameters, locals and drop flags. The private handle contains
+state and vtable pointers. Slot zero drops initialized state and frees the
+frame. Slot one polls with a context and output address. A pending poll
+returns zero. A ready poll writes its result and returns one. The MIR
+interpreter tracks future ownership and drives pure async bodies sequentially.
+It supplies no race oracle for pthreads, epoll or concurrent scheduling.
+
+The C implementation remains behind the hosted boundary in `runtime/host.c`.
+`thread.inc`, `sync.inc` and `channel.inc` implement POSIX operations, atomics
+and queued transfers. `async.inc` owns ready queues, reference-counted wakers,
+a monotonic timer heap, eventfd and epoll. The runtime handle stays on one
+thread because a current-thread runtime can own non-transferable local tasks.
+The multithreaded executor can schedule transferable tasks on up to 64 workers.
+`async_io.inc` retains descriptors with `F_DUPFD_CLOEXEC` for socket operations
+and blocking file jobs. A pending close owns its original descriptor even if
+cancelled before polling. TLS operations retain registered OpenSSL objects.
+The blocking worker pool also supports DNS and process operations.
+
+`check/parallel.rs` checks pipeline stages and capture requirements, and
+`emit/par.rs` builds native worker callbacks. `par.inc` provides work-stealing
+deques, fork-join, disjoint chunks and parallel merge sort. Hosted objects
+use separate function and data sections. Linker garbage collection keeps
+unused async functions out of synchronous executables. Core-only builds
+do not require any POSIX services. Workspace Rust still forbids unsafe code.
+
+### Integration
+
+The package driver discovers imported submodule tests and checks single-file
+build receipts before running the frontend. See [validation](docs/project/validation.md)
+for the repeatable test commands. The [SQLite service](examples/apps/taskapi/README.md)
+uses one acceptor, four HTTP workers and an owner thread for all database work.
+A bounded channel and one-shot replies keep SQLite pointers and transactions
+on that thread. The model also works with an in-memory database. Serialization
+of routing and database work limits request throughput.

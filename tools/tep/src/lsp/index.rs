@@ -98,6 +98,7 @@ pub(super) fn pretty_ty(ty: &Ty) -> String {
             format!("fn({}) -> {}", inner.join(", "), pretty_ty(r))
         }
         Ty::Closure(env) => format!("{} closure", env.capability()),
+        Ty::Future(info) => format!("Future[{}]", pretty_ty(&info.output)),
         Ty::Param(n) => n.rsplit("::").next().unwrap_or(n).to_owned(),
         Ty::Var(_) => "_".into(),
     }

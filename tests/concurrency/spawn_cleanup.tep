@@ -1,0 +1,12 @@
+import std.thread
+
+fn discard_result(scope: &thread.Scope):
+    let result = String.from("unclaimed result")
+    let worker = scope.spawn(move || result).expect("worker")
+    drop(worker)
+
+fn main():
+    let s = String.from("failed spawn")
+    let failed = thread.Builder.new().stack_size(1).spawn(move || s)
+    assert(failed.is_err())
+    thread.scope(|s| discard_result(s))

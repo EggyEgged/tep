@@ -262,3 +262,108 @@ fn test_harness_links_native_libraries() {
     );
     assert_eq!(out.stdout, b"1 passed, 0 failed\n");
 }
+
+#[test]
+fn hosted_ownership_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("boundary.tep");
+    for (code, program) in [
+        (
+            "E0505",
+            r#"import std.sync
+import std.task
+async fn bad() -> i32:
+    let m = sync.Mutex.new(5)
+    let g = m.lock()
+    await task.yield_now()
+    return *g
+async fn main():
+    let t = task.spawn(bad())
+    print(await t.join())
+"#,
+        ),
+        (
+            "E0410",
+            r#"async fn view(a: &String) -> usize:
+    return a.len()
+
+async fn main():
+    let a = String.from("abc")
+    let f = view(&a)
+    drop(a)
+    print(await f)
+"#,
+        ),
+        (
+            "E0505",
+            r#"import std.sync
+import std.thread
+
+fn main():
+    let rc = sync.Rc.new(7)
+    let h = thread.spawn(move || *rc).expect("spawn")
+    print(h.join())
+"#,
+        ),
+        (
+            "E0411",
+            r#"import std.thread
+fn escape(s: &thread.Scope) -> thread.ScopedJoinHandle[i32]:
+    return s.spawn(move || 7).expect("spawn")
+fn main():
+    let h = thread.scope(|s| escape(s))
+    print(h.join())
+"#,
+        ),
+        (
+            "E0411",
+            r#"import std.channel
+fn main():
+    let (tx, rx): (channel.Sender[&i32], channel.Receiver[&i32]) = channel.bounded(1)
+    let x = 1
+    tx.send(&x).expect("send")
+"#,
+        ),
+        (
+            "E0411",
+            r#"import std.thread
+
+fn run(s: &thread.Scope):
+    let x = String.from("hello")
+    let h = s.spawn(|| print(x)).expect("spawn")
+
+fn main():
+    thread.scope(|s| run(s))
+"#,
+        ),
+        (
+            "E0410",
+            r#"import std.sync
+
+fn main():
+    let a = sync.Mutex.new(7)
+    let g = a.lock()
+    let r = &*g
+    drop(g)
+    print(*r)
+"#,
+        ),
+        (
+            "E0410",
+            r#"import std.ffi
+fn main():
+    let a = ffi.CString.new("hello").expect("cstring")
+    let view = a.as_c_str()
+    drop(a)
+    let b = ffi.CString.from_c_str(&view)
+    print(b.into_string().expect("text"))
+"#,
+        ),
+    ] {
+        fs::write(&path, program).unwrap();
+        let result = tep().arg("check").arg(&path).output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{program}\n{stderr}");
+        assert!(stderr.contains(code), "{program}\n{stderr}");
+    }
+}

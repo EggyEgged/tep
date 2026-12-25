@@ -1,0 +1,359 @@
+import std.env
+import std.http
+import std.io
+import std.sync
+import std.task
+import package.config
+
+const SERVER_NAME: &str = "tep-httpserver"
+
+const REQUEST_TIMEOUT_MS: u64 = 10000
+
+struct ServerState:
+    requests: sync.Arc[sync.AtomicUsize]
+    shutdown: sync.Arc[task.CancellationToken]
+    workers: usize
+    max_connections: usize
+    max_requests: u64
+
+fn format_listen_url(host: &str, port: u64) -> String:
+    if host.contains(":"):
+        return f"http://[{host}]:{port}/"
+    return f"http://{host}:{port}/"
+
+fn route_request(
+    req: http.Request,
+    request_count: usize,
+    workers: usize,
+    max_connections: usize
+) -> http.Response:
+    let method = req.method.as_str()
+    let path = req.path.as_str()
+    if path == "/":
+        if method != "GET":
+            return http.Response.json(405, "{\"error\":\"method not allowed\"}\n")
+        return http.Response.text(200, "Hello from tep async server!\n")
+    if path == "/health":
+        if method != "GET":
+            return http.Response.json(405, "{\"error\":\"method not allowed\"}\n")
+        return http.Response.json(200, "{\"ok\":true}\n")
+    if path == "/metrics":
+        if method != "GET":
+            return http.Response.json(405, "{\"error\":\"method not allowed\"}\n")
+        let body = f"{{\"requests\":{request_count}}}\n"
+        return http.Response.json(200, body.as_str())
+    if path == "/echo":
+        if method != "POST":
+            return http.Response.json(405, "{\"error\":\"method not allowed\"}\n")
+        var content_type = String.from("application/octet-stream")
+        match req.header("Content-Type"):
+            case Some(ct):
+                if not ct.is_empty():
+                    content_type = String.from(ct)
+            case None:
+                pass
+        return http.Response.bytes(200, content_type.as_str(), req.body)
+    if path == "/info":
+        if method != "GET":
+            return http.Response.json(405, "{\"error\":\"method not allowed\"}\n")
+        let body = f"{{\"server\":\"{SERVER_NAME}\",\"workers\":{workers},\"max_connections\":{max_connections}}}\n"
+        return http.Response.json(200, body.as_str())
+    return http.Response.json(404, "{\"error\":\"not found\"}\n")
+
+fn handle_with_state(req: http.Request, state: &ServerState) -> http.Response:
+    let count = (*state.requests).fetch_add(1, sync.Ordering.SeqCst) + 1
+    var resp = route_request(req, count, state.workers, state.max_connections)
+    if state.max_requests > 0 and u64.from(count) >= state.max_requests:
+        match resp.headers.set("Connection", "close"):
+            case Ok(_):
+                pass
+            case Err(_):
+                pass
+        (*state.shutdown).cancel()
+    return resp
+
+async fn run_server(cfg: config.Config, announce: bool) -> Result[usize, String]:
+    let limits = http.Limits.default().with_timeout(REQUEST_TIMEOUT_MS)
+    let server = match await http.AsyncServer.with_limits(
+        cfg.host.as_str(),
+        cfg.port,
+        limits,
+        cfg.max_connections
+    ):
+        case Ok(s):
+            s
+        case Err(err):
+            return Err(err.message())
+    let port = match server.local_port():
+        case Ok(p):
+            p
+        case Err(err):
+            return Err(f"failed to query bound port: {err}")
+    if announce:
+        let url = format_listen_url(cfg.host.as_str(), port)
+        print(url)
+        match io.flush():
+            case Ok(_):
+                pass
+            case Err(_):
+                pass
+    let requests: sync.Arc[sync.AtomicUsize] = sync.Arc.new(sync.AtomicUsize.new(0))
+    let shutdown: sync.Arc[task.CancellationToken] = sync.Arc.new(task.CancellationToken.new())
+    let server_shutdown = (*shutdown).child()
+    let handler_state = ServerState(
+        requests=requests.clone(),
+        shutdown=shutdown.clone(),
+        workers=cfg.workers,
+        max_connections=cfg.max_connections,
+        max_requests=cfg.max_requests,
+    )
+    let serve_res = await server.serve(
+        server_shutdown,
+        move |req| handle_with_state(req, &handler_state)
+    )
+    match serve_res:
+        case Ok(_):
+            return Ok((*requests).load(sync.Ordering.SeqCst))
+        case Err(err):
+            return Err(err.message())
+
+fn create_runtime(workers: usize) -> task.Runtime:
+    if workers == 1:
+        return task.Runtime.current_thread()
+    return task.Runtime.multi_thread(workers)
+
+fn main() -> i32:
+    let args = match env.args():
+        case Ok(a):
+            a
+        case Err(err):
+            eprint(f"failed to read arguments: {err}")
+            return 2
+    let cfg = match config.parse_args(&args):
+        case Ok(c):
+            c
+        case Err(msg):
+            eprint(f"configuration error: {msg}")
+            return 2
+    let workers = cfg.workers
+    let rt = create_runtime(workers)
+    let res = rt.block_on(run_server(cfg, true))
+    rt.shutdown()
+    match res:
+        case Ok(_):
+            return 0
+        case Err(msg):
+            eprint(f"server error: {msg}")
+            return 1
+
+fn make_request(
+    method: &str,
+    path: &str,
+    content_type: Option[&str],
+    body: Vec[u8]
+) -> http.Request:
+    var headers = http.Headers.new()
+    headers.set("Host", "127.0.0.1").expect("set Host")
+    match content_type:
+        case Some(ct):
+            headers.set("Content-Type", ct).expect("set Content-Type")
+        case None:
+            pass
+    return http.Request(
+        method=String.from(method),
+        target=String.from(path),
+        path=String.from(path),
+        query=String.new(),
+        version=String.from("HTTP/1.1"),
+        headers=headers,
+        body=body,
+    )
+
+async fn fetch_text(client: http.AsyncClient, url: String) -> (u32, String):
+    let resp = (await client.get(url.as_str())).expect("GET request")
+    let status = resp.status
+    let text = resp.body_text().expect("UTF-8 body")
+    return (status, text)
+
+async fn run_loopback_integration():
+    let limits = http.Limits.default().with_timeout(5000)
+    let server = (
+        await http.AsyncServer.with_limits("127.0.0.1", 0, limits, 16)
+    ).expect(
+        "bind server"
+    )
+    let port = server.local_port().expect("local port")
+    let requests: sync.Arc[sync.AtomicUsize] = sync.Arc.new(sync.AtomicUsize.new(0))
+    let shutdown: sync.Arc[task.CancellationToken] = sync.Arc.new(task.CancellationToken.new())
+    let server_shutdown = (*shutdown).child()
+    let state = ServerState(
+        requests=requests.clone(),
+        shutdown=shutdown.clone(),
+        workers=2,
+        max_connections=16,
+        max_requests=0,
+    )
+    let server_task = task.spawn(server.serve(server_shutdown, move |req| handle_with_state(req, &state)))
+    let pool = http.ConnectionPool.new(4, 16)
+    let client = http.AsyncClient.new().with_pool(pool.clone()).with_timeout(5000)
+
+    let root_url = f"http://127.0.0.1:{port}/"
+    let health_url = f"http://127.0.0.1:{port}/health"
+    let metrics_url = f"http://127.0.0.1:{port}/metrics"
+    let echo_url = f"http://127.0.0.1:{port}/echo"
+    let info_url = f"http://127.0.0.1:{port}/info"
+    let missing_url = f"http://127.0.0.1:{port}/nope"
+
+    # Sequential keep-alive requests reuse one pooled connection.
+    let r_root = (await client.get(root_url.as_str())).expect("GET /")
+    assert(r_root.status == 200)
+    assert(r_root.body_text().expect("root text").as_str() == "Hello from tep async server!\n")
+    assert(pool.idle_count() >= 1)
+
+    let r_health = (await client.get(health_url.as_str())).expect("GET /health")
+    assert(r_health.status == 200)
+    assert(r_health.header("Content-Type").expect("ct") == "application/json")
+    assert(r_health.body_text().expect("health text").as_str() == "{\"ok\":true}\n")
+
+    let r_echo = (
+        await client.post(echo_url.as_str(), "echo-payload".bytes(), "text/plain")
+    ).expect(
+        "POST /echo"
+    )
+    assert(r_echo.status == 200)
+    assert(r_echo.header("Content-Type").expect("echo ct") == "text/plain")
+    assert(r_echo.body_text().expect("echo text").as_str() == "echo-payload")
+
+    let r_info = (await client.get(info_url.as_str())).expect("GET /info")
+    assert(r_info.status == 200)
+    assert(r_info.body_text().expect("info text").as_str() == "{\"server\":\"tep-httpserver\",\"workers\":2,\"max_connections\":16}\n")
+
+    let r_miss = (await client.get(missing_url.as_str())).expect("GET /nope")
+    assert(r_miss.status == 404)
+    assert(r_miss.body_text().expect("404 text").as_str() == "{\"error\":\"not found\"}\n")
+
+    # Concurrent requests safely update atomic metrics.
+    var tasks: Vec[task.Task[(u32, String)]] = []
+    for _ in 0..4:
+        let c = http.AsyncClient.new().with_pool(pool.clone()).with_timeout(5000)
+        tasks.push(task.spawn(fetch_text(c, health_url.clone())))
+    for t in tasks:
+        let (status, body) = await t.join()
+        assert(status == 200)
+        assert(body.as_str() == "{\"ok\":true}\n")
+
+    let r_metrics = (await client.get(metrics_url.as_str())).expect("GET /metrics")
+    assert(r_metrics.status == 200)
+    assert(r_metrics.body_text().expect("metrics text").as_str() == "{\"requests\":10}\n")
+
+    pool.clear()
+    (*shutdown).cancel()
+    (await server_task.join()).expect("graceful shutdown")
+    assert((*requests).load(sync.Ordering.SeqCst) == 10)
+
+async fn run_max_requests_shutdown():
+    let limits = http.Limits.default().with_timeout(5000)
+    let server = (
+        await http.AsyncServer.with_limits("127.0.0.1", 0, limits, 8)
+    ).expect(
+        "bind server"
+    )
+    let port = server.local_port().expect("local port")
+    let requests: sync.Arc[sync.AtomicUsize] = sync.Arc.new(sync.AtomicUsize.new(0))
+    let shutdown: sync.Arc[task.CancellationToken] = sync.Arc.new(task.CancellationToken.new())
+    let server_shutdown = (*shutdown).child()
+    let state = ServerState(
+        requests=requests.clone(),
+        shutdown=shutdown.clone(),
+        workers=1,
+        max_connections=8,
+        max_requests=2,
+    )
+    let server_task = task.spawn(server.serve(server_shutdown, move |req| handle_with_state(req, &state)))
+    let client = http.AsyncClient.new().with_timeout(5000)
+    let url = f"http://127.0.0.1:{port}/metrics"
+    let r1 = (await client.get(url.as_str())).expect("req 1")
+    assert(r1.status == 200)
+    assert(r1.body_text().expect("r1").as_str() == "{\"requests\":1}\n")
+    let r2 = (await client.get(url.as_str())).expect("req 2")
+    assert(r2.status == 200)
+    assert(r2.body_text().expect("r2").as_str() == "{\"requests\":2}\n")
+    (await server_task.join()).expect("auto shutdown after max_requests")
+    assert((*shutdown).is_cancelled())
+
+test "config parsing and validation":
+    let args = [
+        String.from("httpserver"),
+        String.from("--host"),
+        String.from("127.0.0.1"),
+        String.from("--port"),
+        String.from("8081"),
+        String.from("--workers"),
+        String.from("4"),
+        String.from("--max-connections"),
+        String.from("32"),
+        String.from("--max-requests"),
+        String.from("5"),
+    ]
+    let cfg = config.parse_args(&args).expect("parse ok")
+    assert(cfg.host.as_str() == "127.0.0.1")
+    assert(cfg.port == 8081)
+    assert(cfg.workers == 4)
+    assert(cfg.max_connections == 32)
+    assert(cfg.max_requests == 5)
+
+    let bad = [String.from("httpserver"), String.from("--port"), String.from("70000")]
+    assert(config.parse_args(&bad).is_err())
+    let zero_conn = [
+        String.from("httpserver"),
+        String.from("--max-connections"),
+        String.from("0")
+    ]
+    assert(config.parse_args(&zero_conn).is_err())
+
+test "route handling JSON echo and 404":
+    let root = route_request(make_request("GET", "/", None, []), 1, 2, 64)
+    assert(root.status == 200)
+    assert(root.body_text().expect("root").as_str() == "Hello from tep async server!\n")
+
+    let health = route_request(make_request("GET", "/health", None, []), 2, 2, 64)
+    assert(health.status == 200)
+    assert(health.header("Content-Type").expect("ct") == "application/json")
+    assert(health.body_text().expect("health").as_str() == "{\"ok\":true}\n")
+
+    let metrics = route_request(make_request("GET", "/metrics", None, []), 7, 2, 64)
+    assert(metrics.status == 200)
+    assert(metrics.body_text().expect("metrics").as_str() == "{\"requests\":7}\n")
+
+    let raw_bytes: Vec[u8] = [0, 1, 2, 255]
+    let echo = route_request(
+        make_request("POST", "/echo", Some("application/octet-stream"), raw_bytes),
+        8,
+        2,
+        64
+    )
+    assert(echo.status == 200)
+    assert(echo.header("Content-Type").expect("ct") == "application/octet-stream")
+    assert(echo.body.len() == 4 and echo.body[0] == 0 and echo.body[3] == 255)
+
+    let info = route_request(make_request("GET", "/info", None, []), 9, 4, 32)
+    assert(info.status == 200)
+    assert(info.body_text().expect("info").as_str() == "{\"server\":\"tep-httpserver\",\"workers\":4,\"max_connections\":32}\n")
+
+    let miss = route_request(make_request("GET", "/missing", None, []), 10, 2, 64)
+    assert(miss.status == 404)
+    assert(miss.header("Content-Type").expect("ct") == "application/json")
+    assert(miss.body_text().expect("miss").as_str() == "{\"error\":\"not found\"}\n")
+
+    let wrong_method = route_request(make_request("GET", "/echo", None, []), 11, 2, 64)
+    assert(wrong_method.status == 405)
+
+test "loopback AsyncServer keep-alive concurrent requests and cancellation":
+    let rt = task.Runtime.multi_thread(2)
+    rt.block_on(run_loopback_integration())
+    rt.shutdown()
+
+test "loopback AsyncServer max-requests graceful shutdown":
+    let rt = task.Runtime.current_thread()
+    rt.block_on(run_max_requests_shutdown())
+    rt.shutdown()

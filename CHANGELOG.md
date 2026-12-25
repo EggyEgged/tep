@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### 0.4.0-dev.1 · native concurrency development checkpoint
+
+- Added structural `Send`, `Sync` and `'static` checks, owned and scoped threads,
+  thread pools and thread-local keys. User types cannot acquire runtime
+  destructors by reusing a handle name.
+- Added shared owners, lock guards, condition variables, barriers, permits,
+  one-time initialization, atomic ordering, concurrent collections and
+  bounded, unbounded, one-shot and broadcast messaging with receive selection.
+- Added `async fn`, `await`, pinned native future frames, cancellation cleanup,
+  single-threaded and multithreaded executors, timers, async channels and locks.
+  Added epoll sockets, TLS, pooled HTTP/1.1, file and process operations.
+- Added parallel iterator pipelines, disjoint mutable chunks, sorting,
+  reductions, fork-join and configurable work-stealing pools.
+- Added value-producing matches, expression interpolation, mutable slice
+  iteration, lazy adapters, string buffer methods, C callback signatures,
+  C strings, submodule tests, single-file caching and HTTP write timeouts.
+- Added six [application packages](examples/apps/README.md) and concurrent
+  HTTP handling with a single SQLite owner in the task API. Added sanitizer,
+  stress, interleaving and compile-fail regressions.
+- The initial host remains x86-64 Linux. New keywords `async` and `await`
+  are reserved. See [status and limitations](PROGRESS.md) before use.
+
 ### 0.3.0-dev.2 · compiler hardening and feature completion
 
 - Hardened the interpreter into an independent forward-only dynamic permission

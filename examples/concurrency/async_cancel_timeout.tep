@@ -1,0 +1,53 @@
+import std.task
+
+async fn slow_value(ms: u64, val: i32) -> i32:
+    await task.sleep_ms(ms)
+    return val
+
+async fn wait_for_cancel(tok: task.CancellationToken) -> i32:
+    await tok.cancelled()
+    return 7
+
+async fn run_cancel_timeout():
+    # 1. timeout_ms succeeds when future finishes before deadline.
+    match await task.timeout_ms(100, slow_value(5, 42)):
+        case Ok(v):
+            assert(v == 42)
+        case Err(_):
+            panic("expected timeout_ms Ok")
+
+            # 2. timeout_ms returns Err(TimeoutError.Elapsed) and drops slow future.
+    match await task.timeout_ms(10, slow_value(5000, 99)):
+        case Ok(_):
+            panic("expected timeout_ms Err")
+        case Err(task.TimeoutError.Elapsed):
+            pass
+
+            # 3. select picks the faster future and deterministically drops the loser.
+    match await task.select(slow_value(5000, 1), slow_value(5, 2)):
+        case task.Either.First(_):
+            panic("expected Second to win select")
+        case task.Either.Second(v):
+            assert(v == 2)
+
+            # 4. Hierarchical CancellationToken wakes descendant waiter.
+    let parent = task.CancellationToken.new()
+    let child = parent.child()
+    let waiter = task.spawn(wait_for_cancel(child))
+    await task.sleep_ms(5)
+    assert(not parent.is_cancelled())
+    parent.cancel()
+    assert(parent.is_cancelled())
+    let res = await waiter.join()
+    assert(res == 7)
+
+    # 5. Task.cancel() cancels a pending task cleanly.
+    let long_task = task.spawn(slow_value(5000, 123))
+    await task.yield_now()
+    long_task.cancel()
+    await task.sleep_ms(10)
+    assert(long_task.is_finished())
+
+async fn main():
+    await run_cancel_timeout()
+    print("async_cancel_timeout ok")

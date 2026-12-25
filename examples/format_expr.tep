@@ -1,0 +1,19 @@
+fn square(n: i32) -> i32:
+    return n * n
+
+fn main():
+    let a = 6
+    let b = 7
+    let word = String.from("tep")
+    let opt: Option[i32] = Some(5)
+    let offset = 10
+    let scale = |x| x + offset
+    let label = match opt:
+        case Some(v):
+            f"some={v * 3}"
+        case None:
+            String.from("none")
+    print(f"sum={a + b} prod={a * b}")
+    print(f"sq={square(a)} len={word.len()} upper={word.to_ascii_uppercase()}")
+    print(f"closure={scale(4)} inline={(|x| x + offset)(5)}")
+    print(f"nested={label}")

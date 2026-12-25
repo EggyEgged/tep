@@ -1,0 +1,8 @@
+struct Token:
+    id: i32
+
+impl Send for Token:
+    pass
+
+fn main():
+    pass

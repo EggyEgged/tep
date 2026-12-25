@@ -1,0 +1,4 @@
+error[E0505] 'Rc[i32]' cannot be sent across threads
+    --> C01.tep:8:5
+  8 |     send_it(rc)
+    |     ^^^^^^^^^^^

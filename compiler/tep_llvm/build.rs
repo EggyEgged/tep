@@ -12,6 +12,7 @@ fn main() {
             "-Wextra",
             "-Werror",
             "-O2",
+            "-pthread",
             "-fPIC",
             "-ffunction-sections",
             "-fdata-sections",

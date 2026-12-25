@@ -1,0 +1,89 @@
+## Parallel iterators, reductions, fork-join, sorting, safe mutable partitioning, and configurable worker pools.
+
+## Error returned when creating a parallel worker pool fails.
+pub struct ParError:
+    errno_code: i32
+
+impl Copy for ParError:
+    pass
+
+impl ParError:
+    ## Return the OS errno value reported by the failed pool operation.
+    pub fn code(&self) -> i32:
+        return self.errno_code
+
+    ## Return a human-readable description of the parallel pool error.
+    pub fn message(&self) -> String:
+        if self.errno_code == 11:
+            return String.from("resource temporarily unavailable (EAGAIN)")
+        if self.errno_code == 12:
+            return String.from("out of memory (ENOMEM)")
+        if self.errno_code == 22:
+            return String.from("invalid argument (EINVAL)")
+        return f"parallel pool error (errno {self.errno_code})"
+
+## Configurable work-stealing thread pool used by `std.par` operations.
+## Dropping a `ParPool` joins all worker threads and frees its resources.
+pub struct ParPool:
+    handle: u64
+
+impl ParPool:
+    ## Create a new parallel worker pool with `threads` workers (0 uses available parallelism).
+    pub fn new(threads: usize) -> Result[ParPool, ParError]:
+        return host.pool_new(threads)
+
+    ## Return the number of worker threads owned by this pool.
+    pub fn threads(&self) -> usize:
+        return host.pool_threads(self)
+
+    ## Execute `f` and `g` potentially in parallel on this pool and return `(f(), g())`.
+    pub fn join[
+        A: Send,
+        B: Send,
+        F: FnOnce[A] + Send,
+        G: FnOnce[B] + Send
+    ](
+        &self,
+        f: F,
+        g: G
+    ) -> (
+        A,
+        B
+    ):
+        return host.pool_join(self, f, g)
+
+    ## Run `f` with this pool installed as the calling thread's active pool for nested `.par_*` calls.
+    pub fn install[R, F: FnOnce[R]](&self, f: F) -> R:
+        return host.pool_install(self, f)
+
+    ## Shut down this pool, joining all worker threads and freeing its resources.
+    pub fn shutdown(self):
+        host.pool_shutdown(self)
+
+## Execute `f` and `g` potentially in parallel on the active (or default global) pool.
+pub fn join[A: Send, B: Send, F: FnOnce[A] + Send, G: FnOnce[B] + Send](f: F, g: G) -> (A, B):
+    return host.join(f, g)
+
+## Execute `body(i)` for every index `i` in `start..end` in parallel.
+pub fn for_each_range[F: Fn[usize, ()] + Sync](start: usize, end: usize, body: F):
+    host.for_each_range(start, end, body)
+
+## Partition `items` into disjoint mutable slices of up to `chunk_size` elements and invoke `body` in parallel.
+## Panics if `chunk_size == 0`.
+pub fn chunks_mut[
+    T: Send,
+    F: Fn[&mut [T], ()] + Sync
+](
+    items: &mut [T],
+    chunk_size: usize,
+    body: F
+):
+    host.chunks_mut(items, chunk_size, body)
+
+## Sort `items` in place in ascending order using parallel stable merge sort.
+pub fn sort[T: Ord + Send](items: &mut [T]):
+    host.sort(items)
+
+## Sort `items` in place using parallel stable merge sort and the comparator `less(a, b) -> bool`.
+pub fn sort_by[T: Send, F: Fn[&T, &T, bool] + Sync](items: &mut [T], less: F):
+    host.sort_by(items, less)

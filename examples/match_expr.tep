@@ -1,0 +1,49 @@
+enum Value:
+    Num(i32)
+    Text(String)
+    Empty
+
+fn describe(v: Value) -> String:
+    return match v:
+        case Value.Num(n):
+            let doubled = n * 2
+            f"num={doubled}"
+        case Value.Text(s):
+            let tmp = String.from("prefix:")
+            var out = tmp
+            out.push_str(s.as_str())
+            out
+        case Value.Empty:
+            String.from("empty")
+
+fn must_pos(x: Option[i32]) -> i32:
+    return match x:
+        case Some(v) if v > 0:
+            v
+        case Some(_):
+            0
+        case None:
+            return -1
+
+fn nested(a: Option[i32], b: Option[i32]) -> i32:
+    let base = match a:
+        case Some(x):
+            match b:
+                case Some(y):
+                    x + y
+                case None:
+                    x
+        case None:
+            0
+    return base * 10
+
+fn main():
+    print(describe(Value.Num(21)))
+    print(describe(Value.Text(String.from("ok"))))
+    print(describe(Value.Empty))
+    print(must_pos(Some(7)))
+    print(must_pos(Some(-3)))
+    print(must_pos(None))
+    print(nested(Some(2), Some(5)))
+    print(nested(Some(4), None))
+    print(nested(None, Some(9)))

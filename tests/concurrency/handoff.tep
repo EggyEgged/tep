@@ -1,0 +1,44 @@
+import std.channel
+import std.sync
+import std.thread
+
+# The receiver cannot run until the sender has recovered a timed-out message.
+# Each rendezvous then transfers a single allocation back and forth.
+
+fn worker(
+    gate: sync.Arc[sync.Barrier],
+    rx: channel.Receiver[String],
+    tx: channel.Sender[String]
+):
+    let _ = (*gate).wait()
+    for i in 0..64:
+        var payload = rx.recv_timeout_ms(5000).expect("receive request")
+        assert(payload.len() == i + 1)
+        payload.push_str("x")
+        tx.send(payload).expect("send response")
+
+fn main():
+    let gate = sync.Arc.new(sync.Barrier.new(2))
+    let start = gate.clone()
+    let (requests, rx): (channel.Sender[String], channel.Receiver[String]) = channel.bounded(0)
+    let (tx, responses): (channel.Sender[String], channel.Receiver[String]) = channel.bounded(0)
+    let h = thread.spawn(move || worker(start, rx, tx)).expect("worker")
+    let recovered = match requests.send_timeout_ms(String.from("a"), 5):
+        case Err(channel.SendTimeoutError.Timeout(value)):
+            value
+        case _:
+            panic("blocked receiver must not take the message")
+    assert(recovered.as_str() == "a")
+    let _ = (*gate).wait()
+    requests.send(recovered).expect("send first message")
+    for _ in 1..64:
+        let next = responses.recv_timeout_ms(5000).expect("receive response")
+        requests.send(next).expect("send next message")
+    let last = responses.recv_timeout_ms(5000).expect("final response")
+    assert(last.len() == 65)
+    h.join()
+    match responses.recv():
+        case Err(_):
+            pass
+        case Ok(_):
+            panic("unexpected extra response")

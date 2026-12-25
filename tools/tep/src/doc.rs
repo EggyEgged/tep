@@ -502,10 +502,14 @@ fn unused_imports(src: &Source) -> Vec<Diagnostic> {
             Kind::Format => {
                 if let Some(parts) = format_parts(t.value()) {
                     for part in parts {
-                        if let FormatPart::Field(segments) = part
-                            && let Some(first) = segments.first()
-                        {
-                            used.insert(first.clone());
+                        if let FormatPart::Expr(raw, _) = part {
+                            let sub = Source::new(0, "<fmt>", &raw);
+                            let (sub_tokens, _) = lex(&sub);
+                            for st in sub_tokens {
+                                if st.kind == Kind::Name {
+                                    used.insert(st.raw);
+                                }
+                            }
                         }
                     }
                 }

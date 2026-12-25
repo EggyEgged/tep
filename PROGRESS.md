@@ -1,6 +1,6 @@
 # tep implementation status
 
-**2026-12-25 UTC · 0.3.0-dev.2 · edition 1 · x86-64 Linux**
+**2026-12-25 UTC · 0.4.0-dev.1 · edition 1 · x86-64 Linux**
 
 This is a development checkpoint — **not** a stable release. The language,
 bundled interfaces, and private ABI can still change, and no independent
@@ -8,45 +8,74 @@ memory safety certification is claimed.
 
 Read [the implementation notes](IMPLEMENTATION.md), [the changelog](CHANGELOG.md),
 and [validation guide](docs/project/validation.md). The handbook also includes
-longer-term designs. Commit `a9a693f` is the 0.3.0-dev.1 checkpoint and
+longer-term designs. Commit `eb84842` is the 0.3.0-dev.2 baseline,
+`a9a693f` is the 0.3.0-dev.1 checkpoint and
 `63ea455` is the original 0.1.0-dev baseline.
 
 ## Last verified build
 
 Rust 1.100.1, Clang/LLVM 23.1.7, GCC 16.2.1, GNU binutils 2.47, OpenSSL 4.1.1
 (lazy `dlopen`), and SQLite 3.55.0 (`taskapi`) on x86-64 Linux. Build with
-`cargo build --release --locked`; the driver reports `tep 0.3.0-dev.2`,
+`cargo build --release --locked`; the driver reports `tep 0.4.0-dev.1`,
 `edition 1`, `host x86_64-pc-linux-gnu`, `backend clang version 23.1.7`.
 
-| Check | 0.1.0-dev | 0.3.0-dev.1 | 0.3.0-dev.2 |
-| --- | ---: | ---: | ---: |
-| Cargo workspace tests, debug | 80 | 93 | 118 |
-| Cargo workspace tests, release | 80 | 93 | 118 |
-| Standalone examples matching across VM + dev + release | 31 | 41 | 46 |
-| `scripts/sanitize.sh` checks | 36 | 52 | 54 |
-| Application packages (`scripts/apps.py`) | — | 8 (11 inline tests) | 9 (15 inline tests) |
-| `taskapi` end-to-end checks (release & ASan) | — | — | 44 HTTP + restart/config/DB/logs |
-| Frozen `scores` package tests | 4 | 4 | 4 |
-| Freestanding dev / release (`text` bytes) | pass | pass | pass (2,448 / 94) |
-| C FFI staticlib (`count.a` + `count.h`) | pass | pass | pass |
+| Check | 0.1.0-dev | 0.3.0-dev.1 | 0.3.0-dev.2 | 0.4.0-dev.1 |
+| --- | ---: | ---: | ---: | ---: |
+| Cargo workspace tests, debug | 80 | 93 | 118 | 136 |
+| Cargo workspace tests, release | 80 | 93 | 118 | 136 |
+| Standalone examples matching across VM + dev + release | 31 | 41 | 46 | 51 |
+| `scripts/sanitize.sh` checks | 36 | 52 | 54 | 60 |
+| Application packages (`scripts/apps.py`) | — | 8 (11 inline tests) | 9 (15 inline tests) | 15 (41 inline tests) |
+| `taskapi` end-to-end checks (release & ASan) | — | — | 44 HTTP + restart/config/DB/logs | 64 HTTP + concurrent CRUD/rollback/restart/config/DB/logs |
+| Frozen `scores` package tests | 4 | 4 | 4 | 4 |
+| Freestanding dev / release (`text` bytes) | pass | pass | pass (2,448 / 94) | pass (2,448 / 94) |
+| C FFI staticlib (`count.a` + `count.h`) | pass | pass | pass | pass |
 
-Formatting (`cargo fmt --all --check`), locked Clippy with warnings denied,
-debug and release builds, `scripts/freestanding.sh`, `scripts/differential.py`,
-`examples/scores` (`test`/`run`/`doc`), `examples/apps` (`check`/`test`/`build --release`),
-`scripts/apps.py --release`, `scripts/apps.py --sanitize`, and
-`tests/ffi/count.tep --emit staticlib` all exited 0.
+The locked builds, Rust formatting and Clippy with warnings denied passed.
+All new tep source files passed `tep fmt --check`. The formatter now aligns
+method documentation with its declaration. Five modified existing library
+files still differ from the formatter's default layout (`alloc.collections`,
+`alloc.vec`, `std.http`, `std.net` and `std.tls`). The [validation guide](docs/project/validation.md)
+gives the build and test commands.
 
-The 118 cargo tests span `tep` (checkpoint 4, driver 7, editor 4, ffi 3,
-networking 4, packages 9), `tep_compiler` (unit 5, fixtures 2, oracle 20,
-ownership 18, patterns 12, scalar 3), `tep_frontend` (unit 6, syntax 10), and
-`tep_llvm` (unit 1, native 10). The 54 sanitizer checks cover all 46 standalone
-examples, five runtime fixtures (`drop`, `guard`, `watch`, `failure`,
-`process`), one forced vector growth failure, one flat-table rehash allocation
-failure (`FAIL_AT=2`, replacing the four chained-table slots `4..7`), and the
-isolated hosted fixture. HTTPS/TLS verification with ASan/LSan zero leaks runs
-inside `tools/tep/tests/networking.rs` (`https_tls_verification_and_asan_zero_leaks`).
+- All 51 top-level examples matched across the checked interpreter and both
+  native profiles. The 60 ASan/UBSan checks include these examples, the C
+  string example, five runtime fixtures, two allocation failures and one
+  hosted I/O fixture.
+- The [concurrency suite](scripts/concurrency.py) ran 21 examples and eight
+  regressions in both native profiles, verified LLVM IR and ran ASan/UBSan
+  with leak detection and TSan. The basic async example also appears in the
+  top-level suite. Three symbol checks found no async runtime symbols in
+  the hello, native thread and parallel iterator executables.
+- All 15 packages passed in debug, release and sanitized application runs.
+  The suite runs the inline tests separately from the instrumented binaries.
+  The SQLite service also passed checks for rollback, restart persistence,
+  bad configuration, invalid databases and structured logging.
+- The frozen scores package passed test, run and documentation generation.
+  Independent C drivers linked and ran in both profiles. Workspace tests
+  include C callbacks and local TLS clients with trusted, untrusted and
+  mismatched certificates.
 
-## Scope by subsystem (Agents 1–7)
+## 0.4.0-dev.1 implementation
+
+- [Native concurrency](docs/systems/concurrency.md) covers structural
+  `Send` and `Sync`, scoped captures, threads, pools, local storage,
+  synchronized owners, atomics, channel ownership and parallel iterators.
+- [Async programming](docs/systems/async.md) covers pinned future frames,
+  polling, cancellation, scheduling, async locks and channels, timers,
+  sockets, HTTP, TLS, files and subprocesses. Hosted operations stay out of
+  core-only images.
+- Language and library changes include value-producing matches, richer
+  interpolation, mutable slice iteration, lazy adapters, reusable strings,
+  C string views, callback signatures and configurable HTTP write timeouts.
+  The driver discovers submodule tests and caches single-file builds.
+- [Applications](examples/apps/README.md) include a file processor,
+  parallel statistics and Mandelbrot rendering, a concurrent HTTP server,
+  local chat and a task scheduler. The [SQLite API](examples/apps/taskapi/README.md)
+  separates four HTTP workers from a single connection owner using bounded
+  queues. Mutations run in explicit transactions and reply after commit.
+
+## Historical 0.3.0-dev.2 implementation
 
 | Area | 0.3.0-dev.2 status and entry points |
 | --- | --- |
@@ -100,47 +129,40 @@ benchmarks remain untouched.
 
 ## Remaining limitations
 
-- **Compiler & language (Agents 1–2):** `match` remains statement-only (no
-  `let x = match ...`). `f"..."` interpolation accepts identifiers and direct
-  field accesses, not arbitrary expressions or method calls. Arbitrary
-  specialization, generic trait declarations, generic `Drop`, borrowed closure
-  results, and recursive owners remain restricted. Panic aborts without
-  unwinding. The forward-only oracle still shares AST/type data and MIR
-  lowering with the compiler (not an independent formal proof).
-- **Collections & allocation (Agent 3):** Empty `Vec` growth starts at capacity
-  1 (`0 -> 1 -> 2 -> 4`), causing extra reallocations on small vectors.
-  `HashMap` uses `Slot[K, V]` enum layout (higher constant overhead than
-  SIMD control-byte tables) and lacks SIMD probing; `Vec.sort()` uses in-place
-  SymMerge instead of buffered Timsort/driftsort. Several collection iterators
-  (`keys`, `values`, `TreeMap.iter`, `Deque.iter`, `HashSet.iter`) still
-  return materialized `Vec`s. Hash functions are non-cryptographic (avoid
-  untrusted adversarial keys).
-- **Hosted, networking & FFI (Agents 4–5):** Targets x86-64 Linux/glibc only;
-  TLS relies on runtime `dlopen` of OpenSSL 4.1.1-compatible `libssl.so` /
-  `libcrypto.so`. `http.read_request` still reads headers byte-by-byte via
-  `net.read_headers`, `http.write_response` uses a fixed 10 s write timeout,
-  `http.parse_request` allocates eagerly via `split()`, and there is no HTTP/2,
-  keep-alive pool, or async I/O. No standard `CString`/`CStr` helpers or C
-  function-pointer FFI types exist (`taskapi` passes `ptr.null()` as `*const u8`
-  for `SQLITE_STATIC`). `std.env.get` returns `Result[String, IoError]` rather
-  than `Option[String]`. `std.json` construction still reparses encoded text.
-- **Tooling & apps (Agent 6):** Inline `test` blocks only register in a
-  package's root file (not submodules). Pre-frontend fingerprint caching
-  applies to project builds (not single-file mode). Workspace locks remain
-  per member, with no package registry or feature resolver. `taskapi` is
-  single-threaded blocking HTTP with `Connection: close`.
+- Native concurrency targets x86-64 Linux/glibc. TLS uses dynamically loaded
+  OpenSSL. The Rust workspace keeps its unsafe-code restrictions. Native
+  runtime code in C still needs independent review. The tests cover finite
+  interleavings and cannot prove memory safety, race freedom or progress.
+  The interpreter executes pure async bodies sequentially and shares compiler
+  infrastructure. It cannot validate native scheduling.
+- Owned worker, channel and shared storage payloads have conservative
+  lifetime restrictions. Nested reborrows and scoped helpers need more
+  coverage. A guard retains its allocation. Extracting a value with guards
+  outstanding can panic. Generic trait declarations, generic destructors,
+  recursive ownership and borrowed closure results remain restricted.
+  Panic aborts without unwinding.
+- The runtime handle stays on its owner's thread even when worker tasks run
+  in parallel. Cancellation is cooperative. A blocked worker or CPU-bound
+  task can delay shutdown. Cancelling an I/O future cannot undo side effects
+  already submitted. Joining a cancelled task panics.
+- The HTTP/1.1 pool bounds idle connections. Applications must separately
+  bound active work. Custom trust roots bypass pooling to isolate TLS
+  configurations. HTTP/2 and pipelining are outside this checkpoint.
+  The chat demo trusts local clients to request shutdown and can lose
+  messages under pressure. One slow database operation can delay all API
+  requests.
+- Several collection iterators still materialize vectors. Hashing assumes
+  non-adversarial keys. Workspace lockfiles remain per member. The historical
+  performance measurements above describe earlier builds.
 
 ## Next implementation tasks
 
-1. Raise initial non-zero `Vec` capacity in `runtime/alloc.inc` (e.g. `4` or
-   `8`), and replace eager `split()` allocations and repeated scans in
-   `std.http.parse_request` with single-pass slice parsing; switch
-   `net.read_headers` / `http.read_request` to buffered reads.
-2. Benchmark a buffered Timsort/driftsort for `Vec.sort()` and a compact
-   metadata array for `HashMap` to close the remaining gap against C and Rust.
-3. Add expression-level `match`, submodule `test` discovery, C function-pointer
-   FFI types, and standard `CString`/`CStr` wrappers (removing the workarounds
-   noted in `examples/apps/taskapi/README.md`).
-4. Extend `http.write_response` to accept `Limits`, add optional keep-alive,
-   and replicate the validation suite on a second host/architecture before
-   considering a stable release candidate.
+1. Exercise more controlled interleavings and inject failures during scoped
+   spawn, cancellation, wakeup, disconnection and runtime shutdown.
+2. Extend loan tests for nested helpers, reborrows and future conversion.
+   Review C reference counts, memory orderings and destruction independently.
+3. Test additional TLS server and client combinations, slow peers and
+   shutdown under load. Repeat validation on a second machine before
+   extending platform claims.
+4. Defer comparative benchmarks and collection tuning to the optimization
+   milestone.

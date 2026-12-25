@@ -1,0 +1,51 @@
+import std.sync
+import std.task
+
+async fn hold(
+    lock: sync.Arc[task.AsyncMutex[String]],
+    ready: task.AsyncSender[bool],
+    pending: task.CancellationToken
+):
+    var guard = await (*lock).lock()
+    (*guard).push_str("held")
+    ready.try_send(true).expect("notify owner")
+    await pending.cancelled()
+    panic("cancelled task resumed")
+
+async fn main():
+    let lock = sync.Arc.new(task.AsyncMutex.new(String.new()))
+    let (tx, rx): (task.AsyncSender[bool], task.AsyncReceiver[bool]) = task.bounded(1)
+    let h = task.spawn(hold(lock.clone(), tx, task.CancellationToken.new()))
+    assert((await rx.recv()).expect("lock acquired"))
+    assert((*lock).try_lock().is_none())
+    h.cancel()
+    while not h.is_finished():
+        await task.yield_now()
+    assert(lock.strong_count() == 1)
+    let guard = (*lock).try_lock().expect("cancellation releases guard")
+    assert((*guard).as_str() == "held")
+    drop(guard)
+
+    # A timed-out send must release its payload and unregister its waiter.
+    let (
+        out,
+        input
+    ): (
+        task.AsyncSender[sync.Arc[String]],
+        task.AsyncReceiver[sync.Arc[String]]
+    ) = task.bounded(
+        1
+    )
+    out.try_send(sync.Arc.new(String.from("queued"))).expect("fill channel")
+    let value = sync.Arc.new(String.from("pending"))
+    let witness = value.downgrade()
+    match await task.timeout_ms(5, out.send(value)):
+        case Err(task.TimeoutError.Elapsed):
+            pass
+        case Ok(_):
+            panic("send completed on full channel")
+    assert(witness.upgrade().is_none())
+    assert((*(await input.recv()).expect("queued message")).as_str() == "queued")
+    assert(out.len() == 0)
+    out.try_send(sync.Arc.new(String.from("next"))).expect("stale waiter")
+    assert((*(await input.recv()).expect("next message")).as_str() == "next")

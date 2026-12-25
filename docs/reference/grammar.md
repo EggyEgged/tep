@@ -30,7 +30,7 @@ The normalized token tail is `")" NL DEDENT NAME "(" ")" NL EOF`. No newline is 
 Names begin with an ASCII letter or underscore and continue with ASCII letters, digits or underscores. Case matters. A lone underscore is a discard pattern. Names beginning with two underscores are reserved to the implementation. Unicode is available in text and comments. Broader identifier support is an open design question.
 
 ```text
-and as break case const continue dyn elif else enum extern false fn
+and as async await break case const continue dyn elif else enum extern false fn
 for if impl import in let match move mut or not pass pub return
 self struct test trait true type unsafe var while
 ```
@@ -51,7 +51,7 @@ A digit separator must sit between digits in the same component. A sign is a sep
 
 Text and characters accept `\\`, `\"`, `\'`, `\n`, `\r`, `\t`, `\0` and `\u{hex}` with one to six hexadecimal digits denoting a scalar. Physical newlines in literals are invalid. No implicit concatenation or normalization occurs.
 
-Formatted text uses doubled braces for literal braces. Inside a replacement field accept a name followed by zero or more field selectors, for example `{record.count}`. No calls, nested formatting or arbitrary expressions. Borrow each selected value for `Display`, in textual order. Compute complex values separately. A lone brace outside a replacement is an error.
+Formatted text uses doubled braces for literal braces. A replacement field contains an expression such as `{a + b}`, `{word.len()}` or `{square(n)}`. Fields evaluate in textual order with ordinary borrow and move rules. A lone unmatched brace is an error. See [format_expr.tep](../../examples/format_expr.tep).
 
 ## Files and declarations
 
@@ -68,7 +68,7 @@ record      = "struct", NAME, params?, ":", NL, INDENT, field, { field }, DEDENT
 field       = [ "pub" ], NAME, ":", ty, NL ;
 sum         = "enum", NAME, params?, ":", NL, INDENT, armdecl, { armdecl }, DEDENT ;
 armdecl     = NAME, [ "(", types, ")" ], NL ;
-function    = [ "unsafe" ], signature, suite ;
+function    = [ "unsafe" | "async" ], signature, suite ;
 signature   = "fn", NAME, params?, "(", arguments?, ")", [ "->", ty ] ;
 arguments   = parameter, { ",", parameter }, [ "," ] ;
 parameter   = NAME, ":", ty | [ "&", LIFE?, [ "mut" ] ], "self" ;
@@ -82,7 +82,7 @@ foreign     = [ "unsafe" ], "extern", STRING, signature, ( NL | suite ) ;
 test        = "test", STRING, suite ;
 params      = "[", param, { ",", param }, [ "," ], "]" ;
 param       = LIFE | NAME, [ ":", bound, { "+", bound } ] ;
-bound       = path, typeargs? ;
+bound       = path, typeargs? | "'static" ;
 ```
 
 In the productions, `X?` is also shorthand for `[ X ]`. Literal question marks appear in quotes. A receiver is allowed only as the first parameter of a method. A bare `pass` implementation body is reserved for marker traits. Attributes are a restricted prefix to declarations, one per line. The initial forms are `@repr(C)`, `@repr(u8)`, `@repr(u16)`, `@repr(u32)`, `@repr(u64)`, `@link("name")`, `@export("symbol")` and `@non_exhaustive`. A prefix precedes `pub`. Reject duplicate, unknown or inapplicable attributes. [Layout](../systems/memory.md) and [foreign functions](../systems/c-interop.md) define their use.
@@ -130,12 +130,12 @@ A single unqualified lowercase name binds. A qualified path or uppercase initial
 
 ```text
 expr        = prefix, { binary, prefix } ;
-prefix      = { "-" | "not" | "~" | "*" | "&", [ "mut" ] }, postfix ;
+prefix      = { "await" | "-" | "not" | "~" | "*" | "&", [ "mut" ] }, postfix ;
 postfix     = primary, { ".", ( NAME | INTEGER ) | "(", actuals?, ")"
             | "[", expr, "]" | "?" } ;
 primary     = NAME | "self" | INTEGER | FLOAT | STRING | FORMAT | CHAR
             | "true" | "false" | "(", expressions?, ")"
-            | "[", expressions?, "]" | closure ;
+            | "[", expressions?, "]" | closure | choice ;
 actuals     = actual, { ",", actual }, [ "," ] ;
 actual      = [ NAME, "=" ], expr ;
 expressions = expr, { ",", expr }, [ "," ] ;
@@ -158,6 +158,12 @@ Use maximal munch for punctuation, with nested prefix borrows spelled `& &x`. Po
 | Boolean disjunction | `or` | left |
 
 `binary` denotes the infix rows. Comparisons and ranges cannot chain at their own level. Write `a < b and b < c`. Both endpoints are required. `not a == b` groups as `(not a) == b`. Prefer `a != b`. Assignment is a statement, so `if x = y:` is a syntax error.
+
+## Value matches and async functions
+
+A [match expression](../../examples/match_expr.tep) evaluates its subject once. Each reachable arm supplies a final expression of a common type or diverges, for example by returning from the function. Guard and exhaustiveness rules are the same as for statement matches.
+
+`async fn f() -> T` declares the type produced on completion. The call returns a move-only future. The prefix `await` is valid in an async body and consumes its operand. Calls and member selection in `await worker.join()` belong to the operand. A trailing `?` propagates an error **after** awaiting. Use `(await f()).method()` for a method on the completed value. Async extern functions, unsafe async functions and async trait requirements are unsupported. See [async programming](../systems/async.md).
 
 ## Recovery examples
 

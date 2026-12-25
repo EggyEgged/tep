@@ -1,0 +1,7 @@
+fn spawn_like[T: Send + 'static, F: FnOnce[T] + Send + 'static](f: F) -> T:
+    return f()
+
+fn main():
+    let x: i32 = 7
+    let y = spawn_like(|| x)
+    print(y)

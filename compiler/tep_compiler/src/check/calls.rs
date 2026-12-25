@@ -74,6 +74,24 @@ impl Checker<'_> {
                 span,
             ));
         }
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__thread.")) {
+            return self.thread_host_call(method, args, span);
+        }
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__sync.")) {
+            return self.sync_host_call(method, args, expected, span);
+        }
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__chan.")) {
+            return self.channel_host_call(method, args, expected, span);
+        }
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__task.")) {
+            return self.async_host_call(method, args, expected, span);
+        }
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__async_io.")) {
+            return self.async_io_host_call(method, args, expected, span);
+        }
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__par.")) {
+            return self.par_host_call(method, args, span);
+        }
         if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__time.")) {
             return self.host_call("std.time", method, args, span);
         }
@@ -247,6 +265,7 @@ impl Checker<'_> {
             if matches!(
                 name.as_str(),
                 "String.new"
+                    | "String.with_capacity"
                     | "String.from"
                     | "String.from_utf8"
                     | "Vec.new"
@@ -586,11 +605,20 @@ impl Checker<'_> {
                 values.push(self.expr(e, Some(&expected))?)
             }
         }
-        let result = self.value(
-            sig.output.substitute(&substitutions),
-            Rvalue::Call(name.into(), values),
-            span,
-        );
+        let ret_ty = sig.output.substitute(&substitutions);
+        let result_ty = if sig.async_ {
+            Ty::Future(Box::new(FutureInfo {
+                symbol: name.into(),
+                output: ret_ty,
+                send: true,
+                // Borrow checking precedes the fixed point in async_lower. The
+                // unpolled frame already owns each argument and its loans.
+                static_: values.iter().all(|&arg| !self.world.has_ref(&self.ty(arg))),
+            }))
+        } else {
+            ret_ty
+        };
+        let result = self.value(result_ty, Rvalue::Call(name.into(), values), span);
         if !substitutions.is_empty() {
             self.body.instances.insert(result, substitutions);
         }
@@ -762,6 +790,20 @@ impl Checker<'_> {
                 }
                 _ => {}
             }
+        }
+        if let Ty::Adt(adt, elems) = &ty
+            && adt == "SliceIterMut"
+            && matches!(name, "next" | "next_back")
+        {
+            arity(args.len(), 0, span)?;
+            let recv = self.borrow_storage(obj, true, None, span)?;
+            let op = if name == "next" {
+                Builtin::SliceIterMutNext
+            } else {
+                Builtin::SliceIterMutNextBack
+            };
+            let elem = elems[0].clone().reference(true);
+            return Ok(self.value(Ty::option(elem), Rvalue::Builtin(op, vec![recv]), span));
         }
         if name == "as_ptr"
             && let Some(elem) = ty.sequence_item()

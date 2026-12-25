@@ -234,7 +234,24 @@ fn remap_expr(expr: &mut Expr, file: FileId) {
                 remap_expr(x, file);
             }
         }
-        ExprKind::Unary(_, x) | ExprKind::Try(x) => remap_expr(x, file),
+        ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::Await(x) => remap_expr(x, file),
+        ExprKind::Match(subj, cases) => {
+            remap_expr(subj, file);
+            for c in cases {
+                remap_pat(&mut c.pat, file);
+                if let Some(g) = &mut c.guard {
+                    remap_expr(g, file);
+                }
+                remap_block(&mut c.body, file);
+            }
+        }
+        ExprKind::Format(items) => {
+            for item in items {
+                if let FormatItem::Expr(e) = item {
+                    remap_expr(e, file);
+                }
+            }
+        }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             remap_expr(a, file);
             remap_expr(b, file);
@@ -258,7 +275,7 @@ fn remap_expr(expr: &mut Expr, file: FileId) {
             }
             remap_expr(body, file);
         }
-        ExprKind::Name(_) | ExprKind::Lit(_) | ExprKind::Format(_) => {}
+        ExprKind::Name(_) | ExprKind::Lit(_) => {}
     }
 }
 
@@ -341,7 +358,7 @@ impl Loader<'_> {
         let mut names = Exports::new();
         let mut exports = Exports::new();
         for mut item in parsed.items {
-            if !matches!(item.kind, ItemKind::Impl { .. }) {
+            if !matches!(item.kind, ItemKind::Impl { .. } | ItemKind::Import(_)) {
                 let n = item.name.kind.clone();
                 let key = format!("__lib{id}_{n}");
                 names.insert(n.clone(), key.clone());
@@ -364,11 +381,37 @@ impl Loader<'_> {
         if module == "std.process" {
             names.insert("host".into(), "__process".into());
         }
+        if module == "std.thread" {
+            names.insert("host".into(), "__thread".into());
+        }
+        if module == "std.par" {
+            names.insert("host".into(), "__par".into());
+        }
+        if module == "std.sync" {
+            names.insert("host".into(), "__sync".into());
+        }
+        if module == "std.task" {
+            names.insert("host".into(), "__task".into());
+        }
+        if module == "std.channel" {
+            names.insert("host".into(), "__chan".into());
+            let sync = self.library("std.sync", include_str!("../../../library/std/sync.tep"))?;
+            for (n, key) in sync {
+                names.insert(format!("sync.{n}"), key);
+            }
+        }
         if module == "std.net" {
             names.insert("host".into(), "__net".into());
         }
         if module == "std.tls" {
             names.insert("host".into(), "__tls".into());
+        }
+        if matches!(module, "std.net" | "std.tls" | "std.fs" | "std.process") {
+            names.insert("aio".into(), "__async_io".into());
+            let task = self.library("std.task", include_str!("../../../library/std/task.tep"))?;
+            for (n, key) in task {
+                names.insert(format!("task.{n}"), key);
+            }
         }
         if module == "std.http" {
             let net = self.library("std.net", include_str!("../../../library/std/net.tep"))?;
@@ -378,6 +421,20 @@ impl Loader<'_> {
             let tls = self.library("std.tls", include_str!("../../../library/std/tls.tep"))?;
             for (n, key) in tls {
                 names.insert(format!("tls.{n}"), key);
+            }
+            let task = self.library("std.task", include_str!("../../../library/std/task.tep"))?;
+            for (n, key) in task {
+                names.insert(format!("task.{n}"), key);
+            }
+            let sync = self.library("std.sync", include_str!("../../../library/std/sync.tep"))?;
+            for (n, key) in sync {
+                names.insert(format!("sync.{n}"), key);
+            }
+        }
+        if module == "std.ffi" {
+            let cffi = self.library("core.ffi", include_str!("../../../library/core/ffi.tep"))?;
+            for (n, key) in cffi {
+                names.insert(n, key);
             }
         }
         self.unit.config.names.insert(id, names);
@@ -456,12 +513,30 @@ impl Loader<'_> {
                         }
                     }
                 }
+                ItemKind::Import(path) if dotted(path) == "core.ffi" => {
+                    let public =
+                        self.library("core.ffi", include_str!("../../../library/core/ffi.tep"))?;
+                    for (member, key) in public {
+                        let alias = format!("{n}.{member}");
+                        if item.public {
+                            exports.insert(alias.clone(), key.clone());
+                        }
+                        names.insert(alias, key);
+                    }
+                    continue;
+                }
                 ItemKind::Import(path) => {
                     let import = dotted(path);
                     let (module, member) = import.rsplit_once('.').unwrap_or(("", ""));
                     let hosted = match import.as_str() {
                         "std.path" => Some(include_str!("../../../library/std/path.tep")),
+                        "std.ffi" => Some(include_str!("../../../library/std/ffi.tep")),
                         "std.process" => Some(include_str!("../../../library/std/process.tep")),
+                        "std.thread" => Some(include_str!("../../../library/std/thread.tep")),
+                        "std.par" => Some(include_str!("../../../library/std/par.tep")),
+                        "std.sync" => Some(include_str!("../../../library/std/sync.tep")),
+                        "std.task" => Some(include_str!("../../../library/std/task.tep")),
+                        "std.channel" => Some(include_str!("../../../library/std/channel.tep")),
                         "std.net" => Some(include_str!("../../../library/std/net.tep")),
                         "std.tls" => Some(include_str!("../../../library/std/tls.tep")),
                         "std.http" => Some(include_str!("../../../library/std/http.tep")),
@@ -611,18 +686,52 @@ impl Loader<'_> {
                     names.extend(imported);
                     continue;
                 }
-                ItemKind::Test(body) if self.tests && top => {
+                ItemKind::Test(body) if self.tests && package == 0 => {
+                    let src_root = root.join("src");
+                    let src_canon = src_root.canonicalize().unwrap_or(src_root);
+                    let is_entry_target = !top
+                        && file.strip_prefix(&src_canon).is_ok_and(|rel| {
+                            rel == Path::new("lib.tep") || rel == Path::new("main.tep")
+                        });
+                    if is_entry_target {
+                        continue;
+                    }
+                    let label = if top {
+                        n.clone()
+                    } else {
+                        let rel = file
+                            .strip_prefix(&src_canon)
+                            .or_else(|_| {
+                                let root_canon =
+                                    root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                                file.strip_prefix(root_canon)
+                            })
+                            .unwrap_or(file);
+                        let module = rel
+                            .with_extension("")
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        format!("{module}::{n}")
+                    };
                     let key = format!("__test{}", self.unit.tests.len());
-                    if self.unit.tests.iter().any(|(label, _)| label == &n) {
+                    if self
+                        .unit
+                        .tests
+                        .iter()
+                        .any(|(existing, _)| existing == &label)
+                    {
                         return Err(vec![Diagnostic::new("E0202", span, "duplicate test label")]);
                     }
-                    self.unit.tests.push((n, key.clone()));
+                    self.unit.tests.push((label, key.clone()));
                     item.name.kind = key;
                     item.kind = ItemKind::Function(Function {
                         args: vec![],
                         output: Type::unit(span),
                         body: Some(body.clone()),
                         unsafe_: false,
+                        async_: false,
                         abi: None,
                     });
                 }

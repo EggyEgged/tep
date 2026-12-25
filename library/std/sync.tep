@@ -1,0 +1,997 @@
+## Memory ordering for atomic operations and fences.
+@repr(u32)
+pub enum Ordering:
+    Relaxed
+    Acquire
+    Release
+    AcqRel
+    SeqCst
+
+impl Copy for Ordering:
+    pass
+
+## Thread-safe reference-counted shared ownership pointer.
+pub struct Arc[T]:
+    raw: *mut u8
+
+## Non-owning weak reference to an Arc allocation.
+pub struct Weak[T]:
+    raw: *mut u8
+
+## Single-threaded reference-counted pointer (not Send or Sync).
+pub struct Rc[T]:
+    raw: *mut u8
+
+## Mutual exclusion lock protecting a value of type T.
+pub struct Mutex[T]:
+    raw: *mut u8
+
+## RAII guard granting exclusive access to a Mutex payload. Unlocks on drop.
+pub struct MutexGuard[T]:
+    lock: *mut u8
+    data: *mut u8
+
+## Reader-writer lock allowing multiple concurrent readers or one writer.
+pub struct RwLock[T]:
+    raw: *mut u8
+
+## RAII guard granting shared read access to an RwLock payload. Unlocks on drop.
+pub struct RwLockReadGuard[T]:
+    lock: *mut u8
+    data: *mut u8
+
+## RAII guard granting exclusive write access to an RwLock payload. Unlocks on drop.
+pub struct RwLockWriteGuard[T]:
+    lock: *mut u8
+    data: *mut u8
+
+## Condition variable using CLOCK_MONOTONIC for timed waits.
+pub struct Condvar:
+    raw: *mut u8
+
+## Outcome returned by Barrier.wait.
+pub struct BarrierWaitResult:
+    leader: bool
+
+impl Copy for BarrierWaitResult:
+    pass
+
+## Reusable thread synchronization barrier.
+pub struct Barrier:
+    raw: *mut u8
+
+## Counting semaphore backed by a mutex and monotonic condition variable.
+pub struct Semaphore:
+    raw: *mut u8
+
+## RAII permit returned by Semaphore.acquire. Releases one permit on drop.
+## The permit keeps the underlying semaphore alive until it is released.
+pub struct SemaphorePermit:
+    raw: *mut u8
+
+## One-time initialization primitive.
+pub struct Once:
+    raw: *mut u8
+
+## Thread-safe cell that can be written at most once.
+pub struct OnceLock[T]:
+    raw: *mut u8
+
+## Single-threaded interior mutability container for Copy values (not Sync).
+pub struct Cell[T]:
+    value: T
+
+## Single-threaded interior mutability container with dynamic borrow checks (not Sync).
+pub struct RefCell[T]:
+    state: i64
+    value: T
+
+## Atomic boolean value.
+pub struct AtomicBool:
+    raw: u8
+
+## Atomic signed 32-bit integer.
+pub struct AtomicI32:
+    raw: i32
+
+## Atomic signed 64-bit integer.
+pub struct AtomicI64:
+    raw: i64
+
+## Atomic unsigned 32-bit integer.
+pub struct AtomicU32:
+    raw: u32
+
+## Atomic unsigned 64-bit integer.
+pub struct AtomicU64:
+    raw: u64
+
+## Atomic pointer-sized signed integer.
+pub struct AtomicIsize:
+    raw: isize
+
+## Atomic pointer-sized unsigned integer.
+pub struct AtomicUsize:
+    raw: usize
+
+## Atomic mutable raw pointer.
+pub struct AtomicPtr[T]:
+    raw: *mut T
+
+impl[T] Clone for Arc[T]:
+    fn clone(&self) -> Arc[T]:
+        return host.arc_clone(self)
+
+impl[T: 'static] Arc[T]:
+    ## Allocate a new Arc holding val with strong count 1.
+    pub fn new(val: T) -> Arc[T]:
+        return host.arc_new(val)
+
+    ## Create a Weak reference pointing to the same allocation.
+    pub fn downgrade(&self) -> Weak[T]:
+        return host.arc_downgrade(self)
+
+    ## Return the number of strong references to this allocation.
+    pub fn strong_count(&self) -> usize:
+        return host.arc_strong_count(self)
+
+    ## Return the number of weak references to this allocation.
+    pub fn weak_count(&self) -> usize:
+        return host.arc_weak_count(self)
+
+    ## Return true if two Arcs point to the same allocation.
+    pub fn ptr_eq(&self, other: &Arc[T]) -> bool:
+        return host.arc_ptr_eq(self, other)
+
+    ## Return a mutable reference to the payload if this is the sole strong and weak owner.
+    pub fn get_mut(&mut self) -> Option[&mut T]:
+        return host.arc_get_mut(self)
+
+    ## Extract the inner value if this is the sole strong reference.
+    pub fn try_unwrap(self) -> Result[T, Arc[T]]:
+        return host.arc_try_unwrap(self)
+
+impl[T] Clone for Weak[T]:
+    fn clone(&self) -> Weak[T]:
+        return host.weak_clone(self)
+
+impl[T] Weak[T]:
+    ## Construct a dangling Weak reference that never upgrades.
+    pub fn new() -> Weak[T]:
+        return host.weak_new()
+
+    ## Attempt to upgrade this Weak reference to a strong Arc.
+    pub fn upgrade(&self) -> Option[Arc[T]]:
+        return host.weak_upgrade(self)
+
+    ## Return the current strong count, or 0 if expired or empty.
+    pub fn strong_count(&self) -> usize:
+        return host.weak_strong_count(self)
+
+    ## Return the current weak count, or 0 if expired or empty.
+    pub fn weak_count(&self) -> usize:
+        return host.weak_weak_count(self)
+
+impl[T] Clone for Rc[T]:
+    fn clone(&self) -> Rc[T]:
+        return host.rc_clone(self)
+
+impl[T: 'static] Rc[T]:
+    ## Allocate a new single-threaded Rc holding val with strong count 1.
+    pub fn new(val: T) -> Rc[T]:
+        return host.rc_new(val)
+
+    ## Return the number of strong references to this allocation.
+    pub fn strong_count(&self) -> usize:
+        return host.rc_strong_count(self)
+
+impl[T: 'static] Mutex[T]:
+    ## Create a new unlocked Mutex protecting val.
+    pub fn new(val: T) -> Mutex[T]:
+        return host.mutex_new(val)
+
+    ## Acquire the mutex, blocking until available.
+    pub fn lock(&self) -> MutexGuard[T]:
+        return host.mutex_lock(self)
+
+    ## Attempt to acquire the mutex without blocking.
+    pub fn try_lock(&self) -> Option[MutexGuard[T]]:
+        return host.mutex_try_lock(self)
+
+    ## Consume the mutex and return the protected value.
+    pub fn into_inner(self) -> T:
+        return host.mutex_into_inner(self)
+
+impl[T: 'static] RwLock[T]:
+    ## Create a new unlocked RwLock protecting val.
+    pub fn new(val: T) -> RwLock[T]:
+        return host.rwlock_new(val)
+
+    ## Acquire a shared read lock, blocking until available.
+    pub fn read(&self) -> RwLockReadGuard[T]:
+        return host.rwlock_read(self)
+
+    ## Attempt to acquire a shared read lock without blocking.
+    pub fn try_read(&self) -> Option[RwLockReadGuard[T]]:
+        return host.rwlock_try_read(self)
+
+    ## Acquire an exclusive write lock, blocking until available.
+    pub fn write(&self) -> RwLockWriteGuard[T]:
+        return host.rwlock_write(self)
+
+    ## Attempt to acquire an exclusive write lock without blocking.
+    pub fn try_write(&self) -> Option[RwLockWriteGuard[T]]:
+        return host.rwlock_try_write(self)
+
+    ## Consume the lock and return the protected value.
+    pub fn into_inner(self) -> T:
+        return host.rwlock_into_inner(self)
+
+impl Condvar:
+    ## Create a new monotonic condition variable.
+    pub fn new() -> Condvar:
+        return host.condvar_new()
+
+    ## Atomically release guard, sleep until notified, and re-acquire the mutex.
+    pub fn wait[T](&self, guard: MutexGuard[T]) -> MutexGuard[T]:
+        return host.condvar_wait(self, guard)
+
+    ## Wait up to ms milliseconds; returns (guard, timed_out).
+    pub fn wait_timeout_ms[T](&self, guard: MutexGuard[T], ms: u64) -> (MutexGuard[T], bool):
+        return host.condvar_wait_timeout_ms(self, guard, ms)
+
+    ## Wake one thread currently waiting on this condition variable.
+    pub fn notify_one(&self):
+        host.condvar_notify_one(self)
+
+    ## Wake all threads currently waiting on this condition variable.
+    pub fn notify_all(&self):
+        host.condvar_notify_all(self)
+
+impl BarrierWaitResult:
+    ## Return true for the single leader thread per barrier generation.
+    pub fn is_leader(&self) -> bool:
+        return self.leader
+
+impl Barrier:
+    ## Create a barrier that releases after count threads call wait.
+    pub fn new(count: usize) -> Barrier:
+        return host.barrier_new(count)
+
+    ## Block until count threads have entered wait in the current generation.
+    pub fn wait(&self) -> BarrierWaitResult:
+        return host.barrier_wait(self)
+
+impl Semaphore:
+    ## Create a semaphore initialized with initial available permits.
+    pub fn new(initial: usize) -> Semaphore:
+        return host.semaphore_new(initial)
+
+    ## Acquire one permit, blocking until available.
+    pub fn acquire(&self) -> SemaphorePermit:
+        return host.semaphore_acquire(self)
+
+    ## Attempt to acquire one permit without blocking.
+    pub fn try_acquire(&self) -> Option[SemaphorePermit]:
+        return host.semaphore_try_acquire(self)
+
+    ## Attempt to acquire one permit within ms milliseconds.
+    pub fn acquire_timeout_ms(&self, ms: u64) -> Option[SemaphorePermit]:
+        return host.semaphore_acquire_timeout_ms(self, ms)
+
+    ## Add permits back to this semaphore.
+    pub fn release(&self, permits: usize):
+        host.semaphore_release(self, permits)
+
+    ## Return the number of currently available permits.
+    pub fn available(&self) -> usize:
+        return host.semaphore_available(self)
+
+impl Once:
+    ## Create a new uninitialized Once cell.
+    pub fn new() -> Once:
+        return host.once_new()
+
+    ## Execute f at most once, blocking concurrent callers until initialization finishes.
+    pub fn call_once[F: FnOnce[()]](&self, f: F):
+        host.once_call_once(self, f)
+
+    ## Return true once call_once has completed.
+    pub fn is_completed(&self) -> bool:
+        return host.once_is_completed(self)
+
+impl[T: 'static] OnceLock[T]:
+    ## Create an empty OnceLock.
+    pub fn new() -> OnceLock[T]:
+        return host.oncelock_new()
+
+    ## Return a shared reference to the initialized value, if present.
+    pub fn get(&self) -> Option[&T]:
+        return host.oncelock_get(self)
+
+    ## Initialize with val if empty; returns Err(val) if already initialized.
+    pub fn set(&self, val: T) -> Result[(), T]:
+        return host.oncelock_set(self, val)
+
+    ## Return a shared reference to the value, initializing with f if empty.
+    pub fn get_or_init[F: FnOnce[T]](&self, f: F) -> &T:
+        return host.oncelock_get_or_init(self, f)
+
+    ## Consume the OnceLock and return its stored value if initialized.
+    pub fn into_inner(self) -> Option[T]:
+        return host.oncelock_into_inner(self)
+
+    ## Return true if a value has been stored.
+    pub fn is_initialized(&self) -> bool:
+        return host.oncelock_is_initialized(self)
+
+impl[T: 'static] Cell[T]:
+    ## Wrap val in a single-threaded Cell.
+    pub fn new(val: T) -> Cell[T]:
+        return host.cell_new(val)
+
+    ## Replace the contained value without requiring &mut self.
+    pub fn set(&self, val: T):
+        host.cell_set(self, val)
+
+impl[T: Copy] Cell[T]:
+    ## Copy and return the contained value.
+    pub fn get(&self) -> T:
+        return host.cell_get(self)
+
+impl[T: 'static] RefCell[T]:
+    ## Wrap val in a single-threaded RefCell with dynamic borrow checking.
+    pub fn new(val: T) -> RefCell[T]:
+        return host.refcell_new(val)
+
+    ## Borrow the contained value immutably for the duration of f.
+    ## Panics if a mutable borrow is active.
+    pub fn borrow[R, F: FnOnce[&T, R]](&self, f: F) -> R:
+        return host.refcell_borrow(self, f)
+
+    ## Borrow the contained value mutably for the duration of f.
+    ## Panics if any borrow is active.
+    pub fn borrow_mut[R, F: FnOnce[&mut T, R]](&self, f: F) -> R:
+        return host.refcell_borrow_mut(self, f)
+
+impl AtomicBool:
+    pub fn new(val: bool) -> AtomicBool:
+        return host.atomic_new(val)
+    pub fn load(&self, order: Ordering) -> bool:
+        return host.atomic_load(self, order)
+    pub fn store(&self, val: bool, order: Ordering):
+        host.atomic_store(self, val, order)
+    pub fn swap(&self, val: bool, order: Ordering) -> bool:
+        return host.atomic_swap(self, val, order)
+    pub fn compare_exchange(
+        &self,
+        current: bool,
+        new_val: bool,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        bool,
+        bool
+    ]:
+        return host.atomic_compare_exchange(self, current, new_val, success, failure)
+    pub fn compare_exchange_weak(
+        &self,
+        current: bool,
+        new_val: bool,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        bool,
+        bool
+    ]:
+        return host.atomic_compare_exchange_weak(self, current, new_val, success, failure)
+    pub fn is_lock_free() -> bool:
+        return host.atomic_bool_is_lock_free()
+
+impl AtomicI32:
+    pub fn new(val: i32) -> AtomicI32:
+        return host.atomic_new(val)
+    pub fn load(&self, order: Ordering) -> i32:
+        return host.atomic_load(self, order)
+    pub fn store(&self, val: i32, order: Ordering):
+        host.atomic_store(self, val, order)
+    pub fn swap(&self, val: i32, order: Ordering) -> i32:
+        return host.atomic_swap(self, val, order)
+    pub fn compare_exchange(
+        &self,
+        current: i32,
+        new_val: i32,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        i32,
+        i32
+    ]:
+        return host.atomic_compare_exchange(self, current, new_val, success, failure)
+    pub fn compare_exchange_weak(
+        &self,
+        current: i32,
+        new_val: i32,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        i32,
+        i32
+    ]:
+        return host.atomic_compare_exchange_weak(self, current, new_val, success, failure)
+    pub fn fetch_add(&self, val: i32, order: Ordering) -> i32:
+        return host.atomic_fetch_add(self, val, order)
+    pub fn fetch_sub(&self, val: i32, order: Ordering) -> i32:
+        return host.atomic_fetch_sub(self, val, order)
+    pub fn fetch_and(&self, val: i32, order: Ordering) -> i32:
+        return host.atomic_fetch_and(self, val, order)
+    pub fn fetch_or(&self, val: i32, order: Ordering) -> i32:
+        return host.atomic_fetch_or(self, val, order)
+    pub fn fetch_xor(&self, val: i32, order: Ordering) -> i32:
+        return host.atomic_fetch_xor(self, val, order)
+    pub fn fetch_min(&self, val: i32, order: Ordering) -> i32:
+        return host.atomic_fetch_min(self, val, order)
+    pub fn fetch_max(&self, val: i32, order: Ordering) -> i32:
+        return host.atomic_fetch_max(self, val, order)
+    pub fn is_lock_free() -> bool:
+        return host.atomic_i32_is_lock_free()
+
+impl AtomicI64:
+    pub fn new(val: i64) -> AtomicI64:
+        return host.atomic_new(val)
+    pub fn load(&self, order: Ordering) -> i64:
+        return host.atomic_load(self, order)
+    pub fn store(&self, val: i64, order: Ordering):
+        host.atomic_store(self, val, order)
+    pub fn swap(&self, val: i64, order: Ordering) -> i64:
+        return host.atomic_swap(self, val, order)
+    pub fn compare_exchange(
+        &self,
+        current: i64,
+        new_val: i64,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        i64,
+        i64
+    ]:
+        return host.atomic_compare_exchange(self, current, new_val, success, failure)
+    pub fn compare_exchange_weak(
+        &self,
+        current: i64,
+        new_val: i64,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        i64,
+        i64
+    ]:
+        return host.atomic_compare_exchange_weak(self, current, new_val, success, failure)
+    pub fn fetch_add(&self, val: i64, order: Ordering) -> i64:
+        return host.atomic_fetch_add(self, val, order)
+    pub fn fetch_sub(&self, val: i64, order: Ordering) -> i64:
+        return host.atomic_fetch_sub(self, val, order)
+    pub fn fetch_and(&self, val: i64, order: Ordering) -> i64:
+        return host.atomic_fetch_and(self, val, order)
+    pub fn fetch_or(&self, val: i64, order: Ordering) -> i64:
+        return host.atomic_fetch_or(self, val, order)
+    pub fn fetch_xor(&self, val: i64, order: Ordering) -> i64:
+        return host.atomic_fetch_xor(self, val, order)
+    pub fn fetch_min(&self, val: i64, order: Ordering) -> i64:
+        return host.atomic_fetch_min(self, val, order)
+    pub fn fetch_max(&self, val: i64, order: Ordering) -> i64:
+        return host.atomic_fetch_max(self, val, order)
+    pub fn is_lock_free() -> bool:
+        return host.atomic_i64_is_lock_free()
+
+impl AtomicU32:
+    pub fn new(val: u32) -> AtomicU32:
+        return host.atomic_new(val)
+    pub fn load(&self, order: Ordering) -> u32:
+        return host.atomic_load(self, order)
+    pub fn store(&self, val: u32, order: Ordering):
+        host.atomic_store(self, val, order)
+    pub fn swap(&self, val: u32, order: Ordering) -> u32:
+        return host.atomic_swap(self, val, order)
+    pub fn compare_exchange(
+        &self,
+        current: u32,
+        new_val: u32,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        u32,
+        u32
+    ]:
+        return host.atomic_compare_exchange(self, current, new_val, success, failure)
+    pub fn compare_exchange_weak(
+        &self,
+        current: u32,
+        new_val: u32,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        u32,
+        u32
+    ]:
+        return host.atomic_compare_exchange_weak(self, current, new_val, success, failure)
+    pub fn fetch_add(&self, val: u32, order: Ordering) -> u32:
+        return host.atomic_fetch_add(self, val, order)
+    pub fn fetch_sub(&self, val: u32, order: Ordering) -> u32:
+        return host.atomic_fetch_sub(self, val, order)
+    pub fn fetch_and(&self, val: u32, order: Ordering) -> u32:
+        return host.atomic_fetch_and(self, val, order)
+    pub fn fetch_or(&self, val: u32, order: Ordering) -> u32:
+        return host.atomic_fetch_or(self, val, order)
+    pub fn fetch_xor(&self, val: u32, order: Ordering) -> u32:
+        return host.atomic_fetch_xor(self, val, order)
+    pub fn fetch_min(&self, val: u32, order: Ordering) -> u32:
+        return host.atomic_fetch_min(self, val, order)
+    pub fn fetch_max(&self, val: u32, order: Ordering) -> u32:
+        return host.atomic_fetch_max(self, val, order)
+    pub fn is_lock_free() -> bool:
+        return host.atomic_u32_is_lock_free()
+
+impl AtomicU64:
+    pub fn new(val: u64) -> AtomicU64:
+        return host.atomic_new(val)
+    pub fn load(&self, order: Ordering) -> u64:
+        return host.atomic_load(self, order)
+    pub fn store(&self, val: u64, order: Ordering):
+        host.atomic_store(self, val, order)
+    pub fn swap(&self, val: u64, order: Ordering) -> u64:
+        return host.atomic_swap(self, val, order)
+    pub fn compare_exchange(
+        &self,
+        current: u64,
+        new_val: u64,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        u64,
+        u64
+    ]:
+        return host.atomic_compare_exchange(self, current, new_val, success, failure)
+    pub fn compare_exchange_weak(
+        &self,
+        current: u64,
+        new_val: u64,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        u64,
+        u64
+    ]:
+        return host.atomic_compare_exchange_weak(self, current, new_val, success, failure)
+    pub fn fetch_add(&self, val: u64, order: Ordering) -> u64:
+        return host.atomic_fetch_add(self, val, order)
+    pub fn fetch_sub(&self, val: u64, order: Ordering) -> u64:
+        return host.atomic_fetch_sub(self, val, order)
+    pub fn fetch_and(&self, val: u64, order: Ordering) -> u64:
+        return host.atomic_fetch_and(self, val, order)
+    pub fn fetch_or(&self, val: u64, order: Ordering) -> u64:
+        return host.atomic_fetch_or(self, val, order)
+    pub fn fetch_xor(&self, val: u64, order: Ordering) -> u64:
+        return host.atomic_fetch_xor(self, val, order)
+    pub fn fetch_min(&self, val: u64, order: Ordering) -> u64:
+        return host.atomic_fetch_min(self, val, order)
+    pub fn fetch_max(&self, val: u64, order: Ordering) -> u64:
+        return host.atomic_fetch_max(self, val, order)
+    pub fn is_lock_free() -> bool:
+        return host.atomic_u64_is_lock_free()
+
+impl AtomicIsize:
+    pub fn new(val: isize) -> AtomicIsize:
+        return host.atomic_new(val)
+    pub fn load(&self, order: Ordering) -> isize:
+        return host.atomic_load(self, order)
+    pub fn store(&self, val: isize, order: Ordering):
+        host.atomic_store(self, val, order)
+    pub fn swap(&self, val: isize, order: Ordering) -> isize:
+        return host.atomic_swap(self, val, order)
+    pub fn compare_exchange(
+        &self,
+        current: isize,
+        new_val: isize,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        isize,
+        isize
+    ]:
+        return host.atomic_compare_exchange(self, current, new_val, success, failure)
+    pub fn compare_exchange_weak(
+        &self,
+        current: isize,
+        new_val: isize,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        isize,
+        isize
+    ]:
+        return host.atomic_compare_exchange_weak(self, current, new_val, success, failure)
+    pub fn fetch_add(&self, val: isize, order: Ordering) -> isize:
+        return host.atomic_fetch_add(self, val, order)
+    pub fn fetch_sub(&self, val: isize, order: Ordering) -> isize:
+        return host.atomic_fetch_sub(self, val, order)
+    pub fn fetch_and(&self, val: isize, order: Ordering) -> isize:
+        return host.atomic_fetch_and(self, val, order)
+    pub fn fetch_or(&self, val: isize, order: Ordering) -> isize:
+        return host.atomic_fetch_or(self, val, order)
+    pub fn fetch_xor(&self, val: isize, order: Ordering) -> isize:
+        return host.atomic_fetch_xor(self, val, order)
+    pub fn fetch_min(&self, val: isize, order: Ordering) -> isize:
+        return host.atomic_fetch_min(self, val, order)
+    pub fn fetch_max(&self, val: isize, order: Ordering) -> isize:
+        return host.atomic_fetch_max(self, val, order)
+    pub fn is_lock_free() -> bool:
+        return host.atomic_isize_is_lock_free()
+
+impl AtomicUsize:
+    pub fn new(val: usize) -> AtomicUsize:
+        return host.atomic_new(val)
+    pub fn load(&self, order: Ordering) -> usize:
+        return host.atomic_load(self, order)
+    pub fn store(&self, val: usize, order: Ordering):
+        host.atomic_store(self, val, order)
+    pub fn swap(&self, val: usize, order: Ordering) -> usize:
+        return host.atomic_swap(self, val, order)
+    pub fn compare_exchange(
+        &self,
+        current: usize,
+        new_val: usize,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        usize,
+        usize
+    ]:
+        return host.atomic_compare_exchange(self, current, new_val, success, failure)
+    pub fn compare_exchange_weak(
+        &self,
+        current: usize,
+        new_val: usize,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        usize,
+        usize
+    ]:
+        return host.atomic_compare_exchange_weak(self, current, new_val, success, failure)
+    pub fn fetch_add(&self, val: usize, order: Ordering) -> usize:
+        return host.atomic_fetch_add(self, val, order)
+    pub fn fetch_sub(&self, val: usize, order: Ordering) -> usize:
+        return host.atomic_fetch_sub(self, val, order)
+    pub fn fetch_and(&self, val: usize, order: Ordering) -> usize:
+        return host.atomic_fetch_and(self, val, order)
+    pub fn fetch_or(&self, val: usize, order: Ordering) -> usize:
+        return host.atomic_fetch_or(self, val, order)
+    pub fn fetch_xor(&self, val: usize, order: Ordering) -> usize:
+        return host.atomic_fetch_xor(self, val, order)
+    pub fn fetch_min(&self, val: usize, order: Ordering) -> usize:
+        return host.atomic_fetch_min(self, val, order)
+    pub fn fetch_max(&self, val: usize, order: Ordering) -> usize:
+        return host.atomic_fetch_max(self, val, order)
+    pub fn is_lock_free() -> bool:
+        return host.atomic_usize_is_lock_free()
+
+impl[T] AtomicPtr[T]:
+    pub fn new(val: *mut T) -> AtomicPtr[T]:
+        return host.atomic_new(val)
+    pub fn load(&self, order: Ordering) -> *mut T:
+        return host.atomic_load(self, order)
+    pub fn store(&self, val: *mut T, order: Ordering):
+        host.atomic_store(self, val, order)
+    pub fn swap(&self, val: *mut T, order: Ordering) -> *mut T:
+        return host.atomic_swap(self, val, order)
+    pub fn compare_exchange(
+        &self,
+        current: *mut T,
+        new_val: *mut T,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        *mut T,
+        *mut T
+    ]:
+        return host.atomic_compare_exchange(self, current, new_val, success, failure)
+    pub fn compare_exchange_weak(
+        &self,
+        current: *mut T,
+        new_val: *mut T,
+        success: Ordering,
+        failure: Ordering
+    ) -> Result[
+        *mut T,
+        *mut T
+    ]:
+        return host.atomic_compare_exchange_weak(self, current, new_val, success, failure)
+    pub fn is_lock_free(&self) -> bool:
+        return host.atomic_ptr_is_lock_free()
+
+## Emit an atomic memory fence with the given ordering.
+pub fn fence(order: Ordering):
+    host.atomic_fence(order)
+
+## Emit a compiler signal fence preventing instruction reordering across this point.
+pub fn compiler_fence(order: Ordering):
+    host.atomic_compiler_fence(order)
+
+# ---------------------------------------------------------------------------
+# Thread-safe shared collections
+# ---------------------------------------------------------------------------
+
+struct QueueBuf[T]:
+    slots: Vec[Option[T]]
+    head: usize
+    size: usize
+
+impl[T] QueueBuf[T]:
+    fn new() -> QueueBuf[T]:
+        return QueueBuf(slots=[], head=0, size=0)
+
+    fn slot(&self, i: usize) -> usize:
+        return (self.head + i) & (self.slots.len() - 1)
+
+    fn grow(&mut self):
+        var cap = self.slots.len()
+        if self.size < cap:
+            return
+        if cap == 0:
+            cap = 4
+        else:
+            cap *= 2
+        var fresh: Vec[Option[T]] = Vec.with_capacity(cap)
+        for i in 0..self.size:
+            let idx = self.slot(i)
+            fresh.push(self.slots[idx].take())
+        while fresh.len() < cap:
+            fresh.push(None)
+        self.slots = fresh
+        self.head = 0
+
+    fn push(&mut self, item: T):
+        self.grow()
+        let idx = self.slot(self.size)
+        self.slots[idx] = Some(item)
+        self.size += 1
+
+    fn pop(&mut self) -> Option[T]:
+        if self.size == 0:
+            return None
+        let old = self.head
+        self.head = self.slot(1)
+        self.size -= 1
+        return self.slots[old].take()
+
+## Thread-safe FIFO queue backed by a Mutex and circular buffer.
+pub struct ConcurrentQueue[T]:
+    inner: Mutex[QueueBuf[T]]
+
+impl[T: 'static] ConcurrentQueue[T]:
+    ## Create an empty concurrent queue.
+    pub fn new() -> ConcurrentQueue[T]:
+        return ConcurrentQueue(inner=Mutex.new(QueueBuf.new()))
+
+    ## Push item onto the back of the queue.
+    pub fn push(&self, item: T):
+        var guard = self.inner.lock()
+        (*guard).push(item)
+
+    ## Pop and return the front item, or None if empty.
+    pub fn pop(&self) -> Option[T]:
+        var guard = self.inner.lock()
+        return (*guard).pop()
+
+    ## Return the number of items currently queued.
+    pub fn len(&self) -> usize:
+        let guard = self.inner.lock()
+        return (*guard).size
+
+    ## Return true if the queue contains no items.
+    pub fn is_empty(&self) -> bool:
+        let guard = self.inner.lock()
+        return (*guard).size == 0
+
+fn sync_mix_hash(raw: usize) -> usize:
+    var z = raw.wrapping_add(11400714819323198485)
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931)
+    return z ^ (z >> 31)
+
+enum SyncMapSlot[K, V]:
+    Empty
+    Occupied(usize, K, V)
+
+struct SyncMapBuf[K, V]:
+    slots: Vec[SyncMapSlot[K, V]]
+    size: usize
+
+impl[K: Eq + Hash, V] SyncMapBuf[K, V]:
+    fn new() -> SyncMapBuf[K, V]:
+        return SyncMapBuf(slots=[], size=0)
+
+    fn reserve_one(&mut self):
+        let target = self.size + 1
+        var cap = self.slots.len()
+        if cap > 0 and target <= cap - cap / 4:
+            return
+        if cap == 0:
+            cap = 8
+        else:
+            while target > cap - cap / 4:
+                if cap > usize.MAX / 2:
+                    panic("ConcurrentMap capacity overflow")
+                cap *= 2
+        var fresh: Vec[SyncMapSlot[K, V]] = Vec.with_capacity(cap)
+        for _ in 0..cap:
+            fresh.push(SyncMapSlot.Empty)
+        let mask = cap - 1
+        let old = core.mem.replace(&mut self.slots, fresh)
+        for slot in old:
+            match slot:
+                case SyncMapSlot.Occupied(h, k, v):
+                    var idx = h & mask
+                    while true:
+                        var empty = false
+                        match &self.slots[idx]:
+                            case SyncMapSlot.Empty:
+                                empty = true
+                            case SyncMapSlot.Occupied(_, _, _):
+                                pass
+                        if empty:
+                            self.slots[idx] = SyncMapSlot.Occupied(h, k, v)
+                            break
+                        idx = (idx + 1) & mask
+                case SyncMapSlot.Empty:
+                    pass
+
+    fn find_slot(&self, h: usize, key: &K) -> Option[usize]:
+        let cap = self.slots.len()
+        if cap == 0:
+            return None
+        let mask = cap - 1
+        var idx = h & mask
+        while true:
+            match &self.slots[idx]:
+                case SyncMapSlot.Empty:
+                    return None
+                case SyncMapSlot.Occupied(eh, k, _):
+                    if *eh == h and k.equals(key):
+                        return Some(idx)
+            idx = (idx + 1) & mask
+        return None
+
+    fn insert(&mut self, key: K, value: V) -> Option[V]:
+        let h = sync_mix_hash(key.hash())
+        let cap = self.slots.len()
+        if cap > 0:
+            let mask = cap - 1
+            var idx = h & mask
+            while true:
+                var found = false
+                var empty = false
+                match &self.slots[idx]:
+                    case SyncMapSlot.Empty:
+                        empty = true
+                    case SyncMapSlot.Occupied(eh, k, _):
+                        if *eh == h and k.equals(&key):
+                            found = true
+                if found:
+                    match &mut self.slots[idx]:
+                        case SyncMapSlot.Occupied(_, _, v):
+                            return Some(core.mem.replace(v, value))
+                        case SyncMapSlot.Empty:
+                            panic("occupied slot missing")
+                if empty:
+                    break
+                idx = (idx + 1) & mask
+        self.reserve_one()
+        let mask = self.slots.len() - 1
+        var idx = h & mask
+        while true:
+            var empty = false
+            match &self.slots[idx]:
+                case SyncMapSlot.Empty:
+                    empty = true
+                case SyncMapSlot.Occupied(_, _, _):
+                    pass
+            if empty:
+                self.slots[idx] = SyncMapSlot.Occupied(h, key, value)
+                self.size += 1
+                return None
+            idx = (idx + 1) & mask
+        return None
+
+    fn contains_key(&self, key: &K) -> bool:
+        let h = sync_mix_hash(key.hash())
+        return self.find_slot(h, key).is_some()
+
+    fn remove(&mut self, key: &K) -> Option[V]:
+        let h = sync_mix_hash(key.hash())
+        var start: usize = 0
+        match self.find_slot(h, key):
+            case Some(idx):
+                start = idx
+            case None:
+                return None
+        let cap = self.slots.len()
+        let mask = cap - 1
+        var hole = start
+        let removed = core.mem.replace(&mut self.slots[hole], SyncMapSlot.Empty)
+        self.size -= 1
+        var scan = (hole + 1) & mask
+        while true:
+            var done = false
+            var move_slot = false
+            match &self.slots[scan]:
+                case SyncMapSlot.Empty:
+                    done = true
+                case SyncMapSlot.Occupied(eh, _, _):
+                    let ideal = *eh & mask
+                    let dist_scan = (scan + cap - ideal) & mask
+                    let dist_hole = (scan + cap - hole) & mask
+                    if dist_scan >= dist_hole:
+                        move_slot = true
+            if done:
+                break
+            if move_slot:
+                let moved = core.mem.replace(&mut self.slots[scan], SyncMapSlot.Empty)
+                self.slots[hole] = moved
+                hole = scan
+            scan = (scan + 1) & mask
+        match removed:
+            case SyncMapSlot.Occupied(_, _, v):
+                return Some(v)
+            case SyncMapSlot.Empty:
+                return None
+
+## Thread-safe hash map protected by an RwLock.
+pub struct ConcurrentMap[K, V]:
+    inner: RwLock[SyncMapBuf[K, V]]
+
+impl[K: Eq + Hash + 'static, V: 'static] ConcurrentMap[K, V]:
+    ## Create an empty concurrent hash map.
+    pub fn new() -> ConcurrentMap[K, V]:
+        return ConcurrentMap(inner=RwLock.new(SyncMapBuf.new()))
+
+    ## Insert key and value, returning the previous value if present.
+    pub fn insert(&self, key: K, value: V) -> Option[V]:
+        var guard = self.inner.write()
+        return (*guard).insert(key, value)
+
+    ## Remove key from the map and return its value if present.
+    pub fn remove(&self, key: &K) -> Option[V]:
+        var guard = self.inner.write()
+        return (*guard).remove(key)
+
+    ## Return true if key is present in the map.
+    pub fn contains_key(&self, key: &K) -> bool:
+        let guard = self.inner.read()
+        return (*guard).contains_key(key)
+
+    ## Return the number of entries in the map.
+    pub fn len(&self) -> usize:
+        let guard = self.inner.read()
+        return (*guard).size
+
+    ## Return true if the map contains no entries.
+    pub fn is_empty(&self) -> bool:
+        let guard = self.inner.read()
+        return (*guard).size == 0
+
+impl[K: Eq + Hash + 'static, V: Clone + 'static] ConcurrentMap[K, V]:
+    ## Clone and return the value associated with key, if present.
+    pub fn get(&self, key: &K) -> Option[V]:
+        let guard = self.inner.read()
+        let h = sync_mix_hash(key.hash())
+        match (*guard).find_slot(h, key):
+            case Some(idx):
+                match &(*guard).slots[idx]:
+                    case SyncMapSlot.Occupied(_, _, v):
+                        return Some(v.clone())
+                    case SyncMapSlot.Empty:
+                        return None
+            case None:
+                return None

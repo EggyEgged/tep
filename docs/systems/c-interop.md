@@ -132,7 +132,7 @@ Never free memory with an unrelated allocator. Avoid sharing vector internals. O
 `*const T` and `*mut T` may nest up to depth 16 in 0.3.0-dev.2 (for example
 `*mut *mut sqlite3` in [taskapi](../../examples/apps/taskapi/src/sqlite.tep)),
 and generated headers emit `const`-correct pointer-to-pointer spellings.
-Variadic functions, callbacks with foreign function-pointer types, unions, inline assembly, C macros and C++ exceptions require shims or a later extension. No exceptions, panics or nonlocal jumps may unwind across tep frames. A panic terminates the process under this draft.
+Variadic functions, unions, inline assembly, C macros and C++ exceptions require shims or a later extension. No exceptions, panics or nonlocal jumps may unwind across tep frames. A panic terminates the process under this draft.
 
 ## Verification matrix
 
@@ -147,3 +147,9 @@ Compile the generated header with the target C compiler. Compare size, alignment
 | Non-null input with unsupported length | Valid | 2 | Reject before constructing view |
 
 The last case tests rejection before any dereference. The pointer validity requirement applies to supported nonzero lengths that reach the read. Do not deliberately pass dangling pointers into a native correctness test. For additional checks use an instrumented memory model.
+
+## Callbacks and C strings in 0.4.0-dev.1
+
+An external signature can use a function pointer such as `fn(i32) -> i32`. Arguments and results must be C-compatible. Use a noncapturing function and check the generated header. The [ABI tests](../../tools/tep/tests/ffi.rs) exercise callbacks in both directions. The caller must provide a valid non-null function pointer with the matching ABI and signature. No closure environment is carried.
+
+[The C string example](../../examples/ffi/c_string.tep) builds a `std.ffi.CString` from UTF-8, borrows its `core.ffi.CStr` view and makes an owned copy. Construction rejects an interior NUL. A view from `from_bytes_with_nul` requires exactly one final NUL and borrows the slice. Keep the owner alive for every use of an exported raw pointer. The unsafe raw constructors require immutable readable storage for the full program lifetime. For shorter foreign lifetimes create a scoped slice inside the unsafe wrapper and use the checked slice constructor.

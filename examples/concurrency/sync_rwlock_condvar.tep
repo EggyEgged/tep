@@ -1,0 +1,174 @@
+import std.sync
+import std.thread
+
+fn rw_reader(lock: sync.Arc[sync.RwLock[i32]]) -> i32:
+    let g = (*lock).read()
+    return *g
+
+fn rw_writer(lock: sync.Arc[sync.RwLock[i32]], val: i32):
+    var g = (*lock).write()
+    *g = val
+
+fn producer(mu: sync.Arc[sync.Mutex[bool]], cv: sync.Arc[sync.Condvar]):
+    thread.sleep_ms(10)
+    var g = (*mu).lock()
+    *g = true
+    (*cv).notify_one()
+
+fn barrier_worker(b: sync.Arc[sync.Barrier], leaders: sync.Arc[sync.Mutex[i32]]) -> i32:
+    var count: i32 = 0
+    for _ in 0..3:
+        let res = (*b).wait()
+        if res.is_leader():
+            count += 1
+    var g = (*leaders).lock()
+    *g = *g + count
+    return count
+
+fn sem_worker(sem: sync.Arc[sync.Semaphore], done: sync.Arc[sync.Mutex[i32]]):
+    let permit = (*sem).acquire()
+    thread.sleep_ms(5)
+    var g = (*done).lock()
+    *g = *g + 1
+    drop(g)
+    drop(permit)
+
+fn once_worker(once: sync.Arc[sync.Once], hits: sync.Arc[sync.Mutex[i32]]):
+    (*once).call_once(move || bump(hits))
+
+fn bump(hits: sync.Arc[sync.Mutex[i32]]):
+    var g = (*hits).lock()
+    *g = *g + 1
+
+fn oncelock_worker(cell: sync.Arc[sync.OnceLock[String]], idx: i32) -> usize:
+    let val = (*cell).get_or_init(move || f"init-{idx}")
+    return val.len()
+
+fn main():
+    # RwLock readers/writer and try_read/try_write.
+    let rw: sync.Arc[sync.RwLock[i32]] = sync.Arc.new(sync.RwLock.new(10))
+    let r1 = (*rw).read()
+    assert((*rw).try_write().is_none())
+    let r2 = (*rw).try_read().expect("second reader")
+    assert(*r1 == 10 and *r2 == 10)
+    drop(r1)
+    drop(r2)
+    let rw_w = rw.clone()
+    let wt = thread.spawn(move || rw_writer(rw_w, 42)).expect("spawn writer")
+    wt.join()
+    let rw_r = rw.clone()
+    let rt = thread.spawn(move || rw_reader(rw_r)).expect("spawn reader")
+    assert(rt.join() == 42)
+    let rw_inner = match rw.try_unwrap():
+        case Ok(l):
+            l.into_inner()
+        case Err(_):
+            panic("rw unwrap")
+    assert(rw_inner == 42)
+
+    # Condvar wait + wait_timeout_ms (both timeout and signaled).
+    let ready: sync.Arc[sync.Mutex[bool]] = sync.Arc.new(sync.Mutex.new(false))
+    let cv: sync.Arc[sync.Condvar] = sync.Arc.new(sync.Condvar.new())
+    let g0 = (*ready).lock()
+    let (g1, timed_out) = (*cv).wait_timeout_ms(g0, 15)
+    assert(timed_out)
+    drop(g1)
+
+    let prod_ready = ready.clone()
+    let prod_cv = cv.clone()
+    let prod = thread.spawn(move || producer(prod_ready, prod_cv)).expect("spawn producer")
+    var wait_guard_opt: Option[sync.MutexGuard[bool]] = Some((*ready).lock())
+    var waited_val = false
+    while true:
+        let cur = wait_guard_opt.take().expect("guard")
+        if *cur:
+            waited_val = *cur
+            drop(cur)
+            break
+        wait_guard_opt = Some((*cv).wait(cur))
+    assert(waited_val)
+    (*cv).notify_all()
+    prod.join()
+
+    # Reusable Barrier across 3 phases with 4 threads -> exactly 3 leaders total.
+    let bar: sync.Arc[sync.Barrier] = sync.Arc.new(sync.Barrier.new(4))
+    let leaders: sync.Arc[sync.Mutex[i32]] = sync.Arc.new(sync.Mutex.new(0))
+    var bhandles: Vec[thread.JoinHandle[i32]] = []
+    for _ in 0..4:
+        let bc = bar.clone()
+        let lc = leaders.clone()
+        bhandles.push(thread.spawn(move || barrier_worker(bc, lc)).expect("spawn barrier"))
+    var leader_sum: i32 = 0
+    for bh in bhandles:
+        leader_sum += bh.join()
+    assert(leader_sum == 3)
+    assert(*(*leaders).lock() == 3)
+
+    # Semaphore acquire / try_acquire / acquire_timeout_ms / release / available.
+    let sem: sync.Arc[sync.Semaphore] = sync.Arc.new(sync.Semaphore.new(2))
+    let done: sync.Arc[sync.Mutex[i32]] = sync.Arc.new(sync.Mutex.new(0))
+    let p1 = (*sem).acquire()
+    let p2 = (*sem).try_acquire().expect("second permit")
+    assert((*sem).available() == 0)
+    assert((*sem).try_acquire().is_none())
+    assert((*sem).acquire_timeout_ms(10).is_none())
+    drop(p1)
+    drop(p2)
+    assert((*sem).available() == 2)
+    var shandles: Vec[thread.JoinHandle[()]] = []
+    for _ in 0..4:
+        let sc = sem.clone()
+        let dc = done.clone()
+        shandles.push(thread.spawn(move || sem_worker(sc, dc)).expect("spawn sem"))
+    for sh in shandles:
+        sh.join()
+    assert(*(*done).lock() == 4)
+    (*sem).release(1)
+    assert((*sem).available() == 3)
+
+    # Once guarantees single execution.
+    let once: sync.Arc[sync.Once] = sync.Arc.new(sync.Once.new())
+    let hits: sync.Arc[sync.Mutex[i32]] = sync.Arc.new(sync.Mutex.new(0))
+    assert(not (*once).is_completed())
+    var ohandles: Vec[thread.JoinHandle[()]] = []
+    for _ in 0..4:
+        let oc = once.clone()
+        let hc = hits.clone()
+        ohandles.push(thread.spawn(move || once_worker(oc, hc)).expect("spawn once"))
+    for oh in ohandles:
+        oh.join()
+    assert((*once).is_completed())
+    assert(*(*hits).lock() == 1)
+
+    # OnceLock set preserves caller's value on Err; get_or_init runs once.
+    let ol: sync.OnceLock[String] = sync.OnceLock.new()
+    assert(not ol.is_initialized())
+    assert(ol.get().is_none())
+    match ol.set(String.from("first")):
+        case Ok(_):
+            pass
+        case Err(_):
+            panic("expected first set Ok")
+    let rejected = match ol.set(String.from("second")):
+        case Ok(_):
+            panic("expected second set Err")
+        case Err(v):
+            v
+    assert(rejected.as_str() == "second")
+    assert(ol.is_initialized())
+    assert(ol.get().expect("initialized").as_str() == "first")
+    assert(ol.into_inner().expect("inner").as_str() == "first")
+
+    let shared_ol: sync.Arc[sync.OnceLock[String]] = sync.Arc.new(sync.OnceLock.new())
+    var lhandles: Vec[thread.JoinHandle[usize]] = []
+    for i in 0..4:
+        let c = shared_ol.clone()
+        let idx = i.truncate_i32()
+        lhandles.push(thread.spawn(move || oncelock_worker(c, idx)).expect("spawn oncelock"))
+    for lh in lhandles:
+        assert(lh.join() == 6)
+
+    print(rw_inner)
+    print(leader_sum)
+    print(*(*hits).lock())
+    print(rejected)

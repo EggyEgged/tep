@@ -1,2 +1,2 @@
 [workspace]
-members = ["calc", "csvstats", "jsonfmt", "life", "search", "server", "taskapi", "tasks", "wordfreq"]
+members = ["calc", "chat", "csvstats", "httpserver", "jsonfmt", "life", "mandelbrot", "mtproc", "parstats", "scheduler", "search", "server", "taskapi", "tasks", "wordfreq"]

@@ -391,6 +391,15 @@ impl World {
             ));
         };
         let name = self.canonical(&dotted(path), interface.span);
+        if matches!(name.as_str(), "Send" | "Sync") {
+            return Err(Diagnostic::new(
+                "E0501",
+                interface.span,
+                format!(
+                    "'{name}' is a compiler-derived marker trait and cannot be implemented manually"
+                ),
+            ));
+        }
         if !args.is_empty() {
             return Err(Diagnostic::unsupported(
                 interface.span,
@@ -447,7 +456,7 @@ impl World {
                 let bname = self.canonical(&dotted(bpath), bound.span);
                 if matches!(
                     bname.as_str(),
-                    "Fn" | "FnMut" | "FnOnce" | "Copy" | "Display"
+                    "Fn" | "FnMut" | "FnOnce" | "Copy" | "Display" | "Send" | "Sync"
                 ) {
                     continue;
                 }
@@ -636,12 +645,26 @@ impl World {
                     if param.name.kind.starts_with('\'') {
                         continue;
                     }
+                    let id = format!("{key}::{}", param.name.kind);
                     for bound in param.bounds {
+                        if let TypeKind::Lifetime(life) = &bound.kind {
+                            if life != "'static" {
+                                return Err(Diagnostic::unsupported(
+                                    bound.span,
+                                    format!("lifetime bound '{life}'; only 'static is supported"),
+                                ));
+                            }
+                            self.traits
+                                .bounds
+                                .entry(id.clone())
+                                .or_default()
+                                .insert("'static".into());
+                            continue;
+                        }
                         let TypeKind::Path(path, args) = bound.kind else {
                             unreachable!()
                         };
                         let name = self.canonical(&dotted(&path), bound.span);
-                        let id = format!("{key}::{}", param.name.kind);
                         if matches!(name.as_str(), "Fn" | "FnMut" | "FnOnce") {
                             let Some((output, inputs)) = args.split_last() else {
                                 return Err(Diagnostic::new(
@@ -664,7 +687,7 @@ impl World {
                             if self
                                 .traits
                                 .callables
-                                .insert(id, (name, Ty::Fn(inputs, Box::new(output))))
+                                .insert(id.clone(), (name, Ty::Fn(inputs, Box::new(output))))
                                 .is_some()
                             {
                                 return Err(Diagnostic::new(
@@ -714,7 +737,14 @@ impl World {
             .entry(param.into())
             .or_default()
             .insert(name.into());
-        if matches!(name, "Copy" | "Display") && equalities.is_empty() {
+        if matches!(name, "Copy" | "Display" | "Send" | "Sync") {
+            if !equalities.is_empty() {
+                return Err(Diagnostic::new(
+                    "E0501",
+                    span,
+                    format!("'{name}' does not accept associated type constraints"),
+                ));
+            }
             return Ok(());
         }
         let members = self.requirements(name, span)?;
@@ -816,6 +846,12 @@ impl World {
                 return false;
             };
             for bound in &g.bounds {
+                if let TypeKind::Lifetime(life) = &bound.kind {
+                    if life != "'static" || !self.is_static_ty(actual) {
+                        return false;
+                    }
+                    continue;
+                }
                 let TypeKind::Path(path, bindings) = &bound.kind else {
                     return false;
                 };
@@ -868,6 +904,15 @@ impl World {
             }
             let actual = subs.get(&g.name.kind)?;
             for bound in &g.bounds {
+                if let TypeKind::Lifetime(life) = &bound.kind {
+                    if life != "'static" {
+                        return Some(format!("unsupported lifetime bound '{life}'"));
+                    }
+                    if !self.is_static_ty(actual) {
+                        return Some(format!("'{actual}' does not satisfy the 'static bound"));
+                    }
+                    continue;
+                }
                 let TypeKind::Path(path, bindings) = &bound.kind else {
                     return Some(format!("'{actual}' does not satisfy a bound"));
                 };
@@ -1129,12 +1174,21 @@ impl World {
             {
                 return true;
             }
-            if name == "Copy" {
+            if matches!(name, "Copy" | "Send" | "Sync" | "'static") {
                 return false;
             }
         }
         if name == "Copy" {
             return self.copy(t);
+        }
+        if name == "Send" {
+            return self.is_send(t);
+        }
+        if name == "Sync" {
+            return self.is_sync(t);
+        }
+        if name == "'static" {
+            return self.is_static_ty(t);
         }
         if name == "Display" {
             if let Ty::Ref(_, inner) = t {

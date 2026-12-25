@@ -77,7 +77,36 @@ impl Emitter<'_> {
             let next = self.program.world.projection_ty(&t, projection);
             match projection {
                 Projection::Deref => {
-                    if next.sized() {
+                    if let Ty::Adt(n, _) = &t
+                        && let Some(kind) = tep_compiler::concurrency::builtin_concurrency_adt(
+                            &self.program.world,
+                            n,
+                        )
+                    {
+                        match kind {
+                            "Arc" => {
+                                let handle = self.reg(format!("load ptr, ptr {ptr}"));
+                                self.declare("ptr @tep_rt_arc_data(ptr)");
+                                ptr = self.reg(format!("call ptr @tep_rt_arc_data(ptr {handle})"));
+                            }
+                            "Rc" => {
+                                let handle = self.reg(format!("load ptr, ptr {ptr}"));
+                                self.declare("ptr @tep_rt_rc_data(ptr)");
+                                ptr = self.reg(format!("call ptr @tep_rt_rc_data(ptr {handle})"));
+                            }
+                            "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard"
+                            | "AsyncMutexGuard" => {
+                                let field = self.reg(format!(
+                                    "getelementptr {{ ptr, ptr }}, ptr {ptr}, i32 0, i32 1"
+                                ));
+                                ptr = self.reg(format!("load ptr, ptr {field}"));
+                            }
+                            _ if next.sized() => {
+                                ptr = self.reg(format!("load ptr, ptr {ptr}"));
+                            }
+                            _ => {}
+                        }
+                    } else if next.sized() {
                         ptr = self.reg(format!("load ptr, ptr {ptr}"));
                     }
                 }

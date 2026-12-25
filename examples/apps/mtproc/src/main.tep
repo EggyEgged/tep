@@ -1,0 +1,568 @@
+import alloc.collections.HashMap
+import std.channel
+import std.env
+import std.fs
+import std.io
+import std.path
+import std.sync
+import std.thread
+
+const MAX_DEPTH: usize = 64
+
+struct Config:
+    workers: usize
+    pattern: String
+    paths: Vec[String]
+
+struct FileResult:
+    path: String
+    lines: usize
+    words: usize
+    bytes: usize
+    matches: usize
+    error: Option[String]
+
+struct SharedStats:
+    files: sync.AtomicUsize
+    lines: sync.AtomicUsize
+    words: sync.AtomicUsize
+    bytes: sync.AtomicUsize
+    matches: sync.AtomicUsize
+    errors: sync.AtomicUsize
+
+impl SharedStats:
+    fn new() -> SharedStats:
+        return SharedStats(
+            files=sync.AtomicUsize.new(0),
+            lines=sync.AtomicUsize.new(0),
+            words=sync.AtomicUsize.new(0),
+            bytes=sync.AtomicUsize.new(0),
+            matches=sync.AtomicUsize.new(0),
+            errors=sync.AtomicUsize.new(0),
+        )
+
+struct Report:
+    entries: Vec[FileResult]
+    errors: Vec[String]
+    files: usize
+    lines: usize
+    words: usize
+    bytes: usize
+    matches: usize
+    workers: usize
+
+fn str_less(a: &str, b: &str) -> bool:
+    let ab = a.bytes()
+    let bb = b.bytes()
+    var n = ab.len()
+    if bb.len() < n:
+        n = bb.len()
+    for i in 0..n:
+        if ab[i] != bb[i]:
+            return ab[i] < bb[i]
+    return ab.len() < bb.len()
+
+fn sort_entries(entries: &mut Vec[FileResult]):
+    var i: usize = 1
+    while i < entries.len():
+        var j = i
+        while j > 0 and str_less(entries[j].path.as_str(), entries[j - 1].path.as_str()):
+            entries.swap_at(j, j - 1)
+            j -= 1
+        i += 1
+
+fn sort_strings(items: &mut Vec[String]):
+    var i: usize = 1
+    while i < items.len():
+        var j = i
+        while j > 0 and str_less(items[j].as_str(), items[j - 1].as_str()):
+            items.swap_at(j, j - 1)
+            j -= 1
+        i += 1
+
+fn count_occurrences(text: &str, needle: &str) -> usize:
+    if needle.is_empty():
+        return 0
+    let hay = text.bytes()
+    let pat = needle.bytes()
+    if pat.len() > hay.len():
+        return 0
+    var count: usize = 0
+    var i: usize = 0
+    let limit = hay.len() - pat.len()
+    while i <= limit:
+        var matched = true
+        for j in 0..pat.len():
+            if hay[i + j] != pat[j]:
+                matched = false
+                break
+        if matched:
+            count += 1
+            i += pat.len()
+        else:
+            i += 1
+    return count
+
+fn analyze_text(file_path: &str, text: &str, pattern: &str) -> FileResult:
+    var lines: usize = 0
+    var words: usize = 0
+    for line in text.lines():
+        lines += 1
+        for _ in line.split_whitespace():
+            words += 1
+    let bytes = text.len()
+    let matches = count_occurrences(text, pattern)
+    return FileResult(
+        path=String.from(file_path),
+        lines=lines,
+        words=words,
+        bytes=bytes,
+        matches=matches,
+        error=None,
+    )
+
+fn err_result(file_path: &str, message: String) -> FileResult:
+    return FileResult(
+        path=String.from(file_path),
+        lines=0,
+        words=0,
+        bytes=0,
+        matches=0,
+        error=Some(message),
+    )
+
+fn send_result(tx: &channel.Sender[FileResult], item: FileResult):
+    match tx.send(item):
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+
+fn send_error(
+    tx: &channel.Sender[FileResult],
+    stats: &sync.Arc[SharedStats],
+    file_path: &str,
+    message: String
+):
+    let _ = (**stats).errors.fetch_add(1, sync.Ordering.Relaxed)
+    send_result(tx, err_result(file_path, message))
+
+fn worker_loop(
+    rx: channel.Receiver[String],
+    tx: channel.Sender[FileResult],
+    stats: sync.Arc[SharedStats],
+    pattern: sync.Arc[String],
+):
+    while true:
+        match rx.recv():
+            case Err(_):
+                break
+            case Ok(file_path):
+                match fs.read_text(&file_path):
+                    case Err(err):
+                        send_error(&tx, &stats, &file_path, f"{file_path}: {err}")
+                    case Ok(text):
+                        let result = analyze_text(&file_path, &text, (*pattern).as_str())
+                        let _ = (*stats).files.fetch_add(1, sync.Ordering.Relaxed)
+                        let _ = (*stats).lines.fetch_add(result.lines, sync.Ordering.Relaxed)
+                        let _ = (*stats).words.fetch_add(result.words, sync.Ordering.Relaxed)
+                        let _ = (*stats).bytes.fetch_add(result.bytes, sync.Ordering.Relaxed)
+                        let _ = (
+                            *stats
+                        ).matches.fetch_add(
+                            result.matches,
+                            sync.Ordering.Relaxed
+                        )
+                        send_result(&tx, result)
+    drop(rx)
+    drop(tx)
+
+fn walk_dir(
+    dir: &str,
+    depth: usize,
+    visited: &mut HashMap[String, bool],
+    work_tx: &channel.Sender[String],
+    res_tx: &channel.Sender[FileResult],
+    stats: &sync.Arc[SharedStats],
+):
+    if depth > MAX_DEPTH:
+        send_error(res_tx, stats, dir, f"{dir}: directory depth limit exceeded")
+        return
+    let canon = match path.PathBuf.from(dir).canonicalize():
+        case Ok(pb):
+            String.from(pb.as_str())
+        case Err(err):
+            send_error(res_tx, stats, dir, f"{dir}: {err}")
+            return
+    if visited.contains_key(&canon):
+        return
+    match visited.insert(canon, true):
+        case Some(_):
+            pass
+        case None:
+            pass
+    let entries = match fs.read_dir(dir):
+        case Ok(list):
+            list
+        case Err(err):
+            send_error(res_tx, stats, dir, f"{dir}: {err}")
+            return
+    for name in entries:
+        let child = path.PathBuf.from(dir).join(&name)
+        let child_str = child.as_str()
+        let meta = match fs.symlink_metadata(child_str):
+            case Ok(m):
+                m
+            case Err(err):
+                send_error(res_tx, stats, child_str, f"{child_str}: {err}")
+                continue
+        if meta.is_symlink:
+            continue
+        if meta.is_dir:
+            walk_dir(child_str, depth + 1, visited, work_tx, res_tx, stats)
+        elif meta.is_file:
+            match work_tx.send(String.from(child_str)):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    return
+
+fn feed_paths(
+    roots: Vec[String],
+    work_tx: channel.Sender[String],
+    res_tx: channel.Sender[FileResult],
+    stats: sync.Arc[SharedStats],
+):
+    var visited: HashMap[String, bool] = HashMap.new()
+    for root in roots:
+        let meta = match fs.metadata(&root):
+            case Ok(m):
+                m
+            case Err(err):
+                send_error(&res_tx, &stats, &root, f"{root}: {err}")
+                continue
+        if meta.is_dir:
+            walk_dir(&root, 0, &mut visited, &work_tx, &res_tx, &stats)
+        elif meta.is_file:
+            match work_tx.send(root):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    break
+        else:
+            send_error(&res_tx, &stats, &root, f"{root}: unsupported file type")
+    drop(work_tx)
+    drop(res_tx)
+
+fn process_paths(roots: &Vec[String], pattern: &str, workers: usize) -> Result[Report, String]:
+    if workers == 0:
+        return Err(String.from("--workers must be greater than 0"))
+    if roots.is_empty():
+        return Err(String.from("at least one path is required"))
+
+    var chan_cap = workers * 4
+    if chan_cap < 4:
+        chan_cap = 4
+
+    let (
+        work_tx,
+        work_rx
+    ): (
+        channel.Sender[String],
+        channel.Receiver[String]
+    ) = channel.bounded(
+        chan_cap
+    )
+    let (
+        res_tx,
+        res_rx
+    ): (
+        channel.Sender[FileResult],
+        channel.Receiver[FileResult]
+    ) = channel.bounded(
+        chan_cap
+    )
+    let stats = sync.Arc.new(SharedStats.new())
+    let pat_arc = sync.Arc.new(String.from(pattern))
+    let pool = thread.ThreadPool.new(workers)
+    let actual_workers = pool.num_threads()
+
+    for _ in 0..actual_workers:
+        let rx_w = work_rx.clone()
+        let tx_w = res_tx.clone()
+        let stats_w = stats.clone()
+        let pat_w = pat_arc.clone()
+        match pool.execute(move || worker_loop(rx_w, tx_w, stats_w, pat_w)):
+            case Ok(_):
+                pass
+            case Err(err):
+                drop(work_tx)
+                drop(work_rx)
+                drop(res_tx)
+                drop(res_rx)
+                pool.shutdown()
+                return Err(f"failed to submit worker task: {err.message()}")
+    drop(work_rx)
+
+    var roots_copy: Vec[String] = Vec.with_capacity(roots.len())
+    for r in roots:
+        roots_copy.push(r.clone())
+    let res_tx_feed = res_tx.clone()
+    let stats_feed = stats.clone()
+    let feeder = match thread.spawn(move || feed_paths(roots_copy, work_tx, res_tx_feed, stats_feed)):
+        case Ok(h):
+            h
+        case Err(err):
+            drop(res_tx)
+            drop(res_rx)
+            pool.shutdown()
+            return Err(f"failed to spawn directory walker: {err.message()}")
+    drop(res_tx)
+
+    var entries: Vec[FileResult] = []
+    var errors: Vec[String] = []
+    while true:
+        match res_rx.recv():
+            case Ok(item):
+                if item.error.is_some():
+                    errors.push(item.error.expect("error message"))
+                else:
+                    entries.push(item)
+            case Err(_):
+                break
+    drop(res_rx)
+
+    feeder.join()
+    pool.shutdown()
+
+    sort_entries(&mut entries)
+    sort_strings(&mut errors)
+
+    return Ok(Report(
+            entries=entries,
+            errors=errors,
+            files=(*stats).files.load(sync.Ordering.Acquire),
+            lines=(*stats).lines.load(sync.Ordering.Acquire),
+            words=(*stats).words.load(sync.Ordering.Acquire),
+            bytes=(*stats).bytes.load(sync.Ordering.Acquire),
+            matches=(*stats).matches.load(sync.Ordering.Acquire),
+            workers=actual_workers,
+        ))
+
+fn parse_positive_usize(raw: &str, flag: &str) -> Result[usize, String]:
+    match raw.parse_usize():
+        case Ok(n):
+            if n == 0:
+                return Err(f"{flag} must be greater than 0")
+            return Ok(n)
+        case Err(_):
+            return Err(f"invalid value for {flag}: {raw}")
+
+fn parse_args(args: &Vec[String]) -> Result[Option[Config], String]:
+    var workers = thread.available_parallelism()
+    var pattern = String.new()
+    var paths: Vec[String] = []
+    var positional_only = false
+    var i: usize = 1
+    while i < args.len():
+        let arg = args[i].as_str()
+        if positional_only:
+            paths.push(args[i].clone())
+            i += 1
+            continue
+        if arg == "--":
+            positional_only = true
+            i += 1
+            continue
+        if arg == "-h" or arg == "--help":
+            return Ok(None)
+        if arg == "--workers":
+            if i + 1 >= args.len():
+                return Err(String.from("missing value for --workers"))
+            workers = parse_positive_usize(args[i + 1].as_str(), "--workers")?
+            i += 2
+            continue
+        if arg.starts_with("--workers="):
+            let val = arg.get_range(10..arg.len()).expect("workers suffix")
+            workers = parse_positive_usize(val, "--workers")?
+            i += 1
+            continue
+        if arg == "--pattern":
+            if i + 1 >= args.len():
+                return Err(String.from("missing value for --pattern"))
+            if args[i + 1].is_empty():
+                return Err(String.from("--pattern must not be empty"))
+            pattern = args[i + 1].clone()
+            i += 2
+            continue
+        if arg.starts_with("--pattern="):
+            let val = arg.get_range(10..arg.len()).expect("pattern suffix")
+            if val.is_empty():
+                return Err(String.from("--pattern must not be empty"))
+            pattern = String.from(val)
+            i += 1
+            continue
+        if arg.starts_with("-") and arg != "-":
+            return Err(f"unknown option: {arg}")
+        paths.push(args[i].clone())
+        i += 1
+    if paths.is_empty():
+        return Err(String.from("usage: mtproc [--workers N] [--pattern <needle>] <path>..."))
+    return Ok(Some(Config(workers=workers, pattern=pattern, paths=paths)))
+
+fn write_usage():
+    print("usage: mtproc [--workers N] [--pattern <needle>] <path>...")
+
+fn format_report(report: &Report) -> String:
+    var out = String.new()
+    for e in &report.entries:
+        let line = f"{e.path}: lines={e.lines} words={e.words} bytes={e.bytes} matches={e.matches}\n"
+        out.push_str(line.as_str())
+    let total = f"total: files={report.files} lines={report.lines} words={report.words} bytes={report.bytes} matches={report.matches} workers={report.workers}\n"
+    out.push_str(total.as_str())
+    return out
+
+fn main() -> i32:
+    let args = match env.args():
+        case Ok(a):
+            a
+        case Err(err):
+            eprint(f"error: {err}")
+            return 1
+    let config = match parse_args(&args):
+        case Ok(Some(c)):
+            c
+        case Ok(None):
+            write_usage()
+            return 0
+        case Err(msg):
+            eprint(f"error: {msg}")
+            return 1
+    let report = match process_paths(&config.paths, config.pattern.as_str(), config.workers):
+        case Ok(r):
+            r
+        case Err(msg):
+            eprint(f"error: {msg}")
+            return 1
+    for err in &report.errors:
+        eprint(f"error: {err}")
+    for e in &report.entries:
+        print(f"{e.path}: lines={e.lines} words={e.words} bytes={e.bytes} matches={e.matches}")
+    print(
+        f"total: files={report.files} lines={report.lines} words={report.words} bytes={report.bytes} matches={report.matches} workers={report.workers}"
+    )
+    if not report.errors.is_empty():
+        return 1
+    return 0
+
+fn write_file_text(file_path: &str, text: &str):
+    var f = fs.create(file_path).expect("create fixture file")
+    f.write_all(text.bytes()).expect("write fixture file")
+    f.close().expect("close fixture file")
+
+test "worker pool counts and atomic stats":
+    let dir = fs.temp_dir("mtproc-pool-").expect("temp dir")
+    let f1 = path.PathBuf.from(&dir).join("a.txt")
+    let f2 = path.PathBuf.from(&dir).join("b.txt")
+    let f3 = path.PathBuf.from(&dir).join("c.txt")
+    write_file_text(f1.as_str(), "one two\nthree\n")
+    write_file_text(f2.as_str(), "four\n")
+    write_file_text(f3.as_str(), "five six seven\n")
+    let roots = [String.from(&dir)]
+    let report = process_paths(&roots, "", 3).expect("process")
+    assert(report.workers == 3)
+    assert(report.errors.is_empty())
+    assert(report.files == 3)
+    assert(report.entries.len() == 3)
+    assert(report.lines == 4)
+    assert(report.words == 7)
+    assert(report.matches == 0)
+    fs.remove_dir_all(&dir).expect("cleanup")
+
+test "empty file handling":
+    let dir = fs.temp_dir("mtproc-empty-").expect("temp dir")
+    let f1 = path.PathBuf.from(&dir).join("empty.txt")
+    write_file_text(f1.as_str(), "")
+    let roots = [String.from(f1.as_str())]
+    let report = process_paths(&roots, "tep", 2).expect("process")
+    assert(report.errors.is_empty())
+    assert(report.files == 1)
+    assert(report.lines == 0)
+    assert(report.words == 0)
+    assert(report.bytes == 0)
+    assert(report.matches == 0)
+    fs.remove_dir_all(&dir).expect("cleanup")
+
+test "pattern match counting":
+    assert(count_occurrences("aaaa", "aa") == 2)
+    assert(count_occurrences("tep TEP tep λtep", "tep") == 3)
+    assert(count_occurrences("λaλbλ", "λ") == 3)
+    assert(count_occurrences("short", "longer-needle") == 0)
+    assert(count_occurrences("abc", "") == 0)
+
+test "multi-file and directory traversal with symlink loop":
+    let dir = fs.temp_dir("mtproc-walk-").expect("temp dir")
+    let sub = path.PathBuf.from(&dir).join("sub")
+    fs.create_dir_all(sub.as_str()).expect("mkdir sub")
+    let f1 = path.PathBuf.from(&dir).join("z.txt")
+    let f2 = sub.join("a.txt")
+    let loop_link = sub.join("loop")
+    write_file_text(f1.as_str(), "tep one\ntep two")
+    write_file_text(f2.as_str(), "hello tep")
+    fs.symlink(&dir, loop_link.as_str()).expect("create symlink loop")
+    let roots = [String.from(&dir)]
+    let report = process_paths(&roots, "tep", 2).expect("process")
+    assert(report.errors.is_empty())
+    assert(report.files == 2)
+    assert(report.matches == 3)
+    assert(report.entries.len() == 2)
+    assert(report.entries[0].path.as_str() == f2.as_str())
+    assert(report.entries[1].path.as_str() == f1.as_str())
+    fs.remove_dir_all(&dir).expect("cleanup")
+
+test "deterministic output independent of worker count":
+    let dir = fs.temp_dir("mtproc-det-").expect("temp dir")
+    let names = ["f5.txt", "f1.txt", "f4.txt", "f2.txt", "f3.txt"]
+    for i in 0..names.len():
+        let fp = path.PathBuf.from(&dir).join(names[i])
+        let content = f"alpha tep beta {i}\ntep gamma\n"
+        write_file_text(fp.as_str(), content.as_str())
+    let roots = [String.from(&dir)]
+    let r1 = process_paths(&roots, "tep", 1).expect("workers 1")
+    let r4 = process_paths(&roots, "tep", 4).expect("workers 4")
+    assert(r1.errors.is_empty() and r4.errors.is_empty())
+    assert(r1.entries.len() == r4.entries.len())
+    for i in 0..r1.entries.len():
+        assert(r1.entries[i].path.as_str() == r4.entries[i].path.as_str())
+        assert(r1.entries[i].lines == r4.entries[i].lines)
+        assert(r1.entries[i].words == r4.entries[i].words)
+        assert(r1.entries[i].bytes == r4.entries[i].bytes)
+        assert(r1.entries[i].matches == r4.entries[i].matches)
+    assert(r1.files == r4.files)
+    assert(r1.lines == r4.lines)
+    assert(r1.words == r4.words)
+    assert(r1.bytes == r4.bytes)
+    assert(r1.matches == r4.matches)
+    assert(format_report(&r1).contains("total: files=5 "))
+    fs.remove_dir_all(&dir).expect("cleanup")
+
+test "missing-path and invalid-workers error handling":
+    let bad_args = [
+        String.from("mtproc"),
+        String.from("--workers"),
+        String.from("0"),
+        String.from("a.txt")
+    ]
+    assert(parse_args(&bad_args).is_err())
+    let empty_pat = [
+        String.from("mtproc"),
+        String.from("--pattern"),
+        String.from(""),
+        String.from("a.txt")
+    ]
+    assert(parse_args(&empty_pat).is_err())
+    let missing_roots = [String.from("/nonexistent-tep-mtproc-path-xyz")]
+    let r = process_paths(&missing_roots, "", 2).expect("report with errors")
+    assert(r.files == 0)
+    assert(r.errors.len() == 1)
+    assert(process_paths(&missing_roots, "", 0).is_err())

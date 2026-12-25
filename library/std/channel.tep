@@ -1,0 +1,481 @@
+## Thread-safe MPMC channels, oneshot channels, broadcast channels, and receive Select.
+
+# ---------------------------------------------------------------------------
+# Error types
+# ---------------------------------------------------------------------------
+
+## Error returned by Sender.send or OneshotSender.send when no receiver remains.
+pub enum SendError[T]:
+    Disconnected(T)
+
+impl[T] SendError[T]:
+    ## Recover the original unsent value.
+    pub fn into_inner(self) -> T:
+        match self:
+            case SendError.Disconnected(val):
+                return val
+
+## Error returned by Sender.try_send when the channel is full or disconnected.
+pub enum TrySendError[T]:
+    Full(T)
+    Disconnected(T)
+
+impl[T] TrySendError[T]:
+    ## Recover the original unsent value.
+    pub fn into_inner(self) -> T:
+        match self:
+            case TrySendError.Full(val):
+                return val
+            case TrySendError.Disconnected(val):
+                return val
+
+## Error returned by Sender.send_timeout_ms when sending times out or disconnects.
+pub enum SendTimeoutError[T]:
+    Timeout(T)
+    Disconnected(T)
+
+impl[T] SendTimeoutError[T]:
+    ## Recover the original unsent value.
+    pub fn into_inner(self) -> T:
+        match self:
+            case SendTimeoutError.Timeout(val):
+                return val
+            case SendTimeoutError.Disconnected(val):
+                return val
+
+## Error returned by Receiver.recv or OneshotReceiver.recv when no sender remains.
+pub enum RecvError:
+    Disconnected
+
+impl Copy for RecvError:
+    pass
+
+## Error returned by try_recv when no value is immediately ready or no sender remains.
+pub enum TryRecvError:
+    Empty
+    Disconnected
+
+impl Copy for TryRecvError:
+    pass
+
+## Error returned by recv_timeout_ms when waiting times out or no sender remains.
+pub enum RecvTimeoutError:
+    Timeout
+    Disconnected
+
+impl Copy for RecvTimeoutError:
+    pass
+
+## Error returned by BroadcastReceiver.recv on ring-buffer overrun or channel closure.
+pub enum BroadcastRecvError:
+    Lagged(usize)
+    Closed
+
+impl Copy for BroadcastRecvError:
+    pass
+
+# ---------------------------------------------------------------------------
+# MPMC channel
+# ---------------------------------------------------------------------------
+
+## Sending half of a multi-producer, multi-consumer channel.
+pub struct Sender[T]:
+    raw: *mut u8
+
+## Receiving half of a multi-producer, multi-consumer channel.
+pub struct Receiver[T]:
+    raw: *mut u8
+
+## Create a bounded MPMC channel. A capacity of 0 creates a rendezvous channel.
+pub fn bounded[T: Send + 'static](cap: usize) -> (Sender[T], Receiver[T]):
+    return host.bounded(cap)
+
+## Create an unbounded MPMC channel.
+pub fn unbounded[T: Send + 'static]() -> (Sender[T], Receiver[T]):
+    return host.unbounded()
+
+impl[T] Clone for Sender[T]:
+    fn clone(&self) -> Sender[T]:
+        return host.sender_clone(self)
+
+impl[T] Clone for Receiver[T]:
+    fn clone(&self) -> Receiver[T]:
+        return host.receiver_clone(self)
+
+impl[T: Send] Sender[T]:
+    ## Send val, blocking while a bounded or rendezvous channel cannot accept it.
+    pub fn send(&self, val: T) -> Result[(), SendError[T]]:
+        return host.send(self, val)
+
+    ## Attempt to send val without blocking, returning it on Full or Disconnected.
+    pub fn try_send(&self, val: T) -> Result[(), TrySendError[T]]:
+        return host.try_send(self, val)
+
+    ## Send val within ms milliseconds, returning it on Timeout or Disconnected.
+    pub fn send_timeout_ms(&self, val: T, ms: u64) -> Result[(), SendTimeoutError[T]]:
+        return host.send_timeout_ms(self, val, ms)
+
+impl[T] Sender[T]:
+    ## Return the number of buffered values currently queued.
+    pub fn len(&self) -> usize:
+        return host.len(self)
+
+    ## Return the channel capacity (0 for rendezvous, usize.MAX for unbounded).
+    pub fn capacity(&self) -> usize:
+        return host.capacity(self)
+
+    ## Return true if all senders or all receivers have been dropped.
+    pub fn is_disconnected(&self) -> bool:
+        return host.is_disconnected(self)
+
+    ## Consume and close this sender handle. The send half closes when the last sender drops.
+    pub fn close(self):
+        host.close_sender(self)
+
+impl[T] Receiver[T]:
+    ## Receive the next value, blocking until one arrives or all senders drop.
+    pub fn recv(&self) -> Result[T, RecvError]:
+        return host.recv(self)
+
+    ## Attempt to receive the next value without blocking.
+    pub fn try_recv(&self) -> Result[T, TryRecvError]:
+        return host.try_recv(self)
+
+    ## Wait up to ms milliseconds to receive the next value.
+    pub fn recv_timeout_ms(&self, ms: u64) -> Result[T, RecvTimeoutError]:
+        return host.recv_timeout_ms(self, ms)
+
+    ## Return the number of buffered values currently queued.
+    pub fn len(&self) -> usize:
+        return host.len(self)
+
+    ## Return the channel capacity (0 for rendezvous, usize.MAX for unbounded).
+    pub fn capacity(&self) -> usize:
+        return host.capacity(self)
+
+    ## Return true if all senders or all receivers have been dropped.
+    pub fn is_disconnected(&self) -> bool:
+        return host.is_disconnected(self)
+
+    ## Consume and close this receiver handle. The receive half closes when the last receiver drops.
+    pub fn close(self):
+        host.close_receiver(self)
+
+# ---------------------------------------------------------------------------
+# Oneshot channel
+# ---------------------------------------------------------------------------
+
+## Single-use sending half of a oneshot channel.
+pub struct OneshotSender[T]:
+    raw: *mut u8
+
+## Single-use receiving half of a oneshot channel.
+pub struct OneshotReceiver[T]:
+    raw: *mut u8
+
+## Create a single-value oneshot channel.
+pub fn oneshot[T: Send + 'static]() -> (OneshotSender[T], OneshotReceiver[T]):
+    return host.oneshot_new()
+
+impl[T: Send] OneshotSender[T]:
+    ## Consume the sender and deliver val, or return it in Err(Disconnected(val)).
+    pub fn send(self, val: T) -> Result[(), SendError[T]]:
+        return host.oneshot_send(self, val)
+
+impl[T] OneshotReceiver[T]:
+    ## Consume the receiver and block until a value arrives or the sender drops.
+    pub fn recv(self) -> Result[T, RecvError]:
+        return host.oneshot_recv(self)
+
+    ## Attempt to receive the value without blocking.
+    pub fn try_recv(&mut self) -> Result[T, TryRecvError]:
+        return host.oneshot_try_recv(self)
+
+    ## Wait up to ms milliseconds for the value.
+    pub fn recv_timeout_ms(&mut self, ms: u64) -> Result[T, RecvTimeoutError]:
+        return host.oneshot_recv_timeout_ms(self, ms)
+
+# ---------------------------------------------------------------------------
+# Broadcast channel (pure tep over std.sync)
+# ---------------------------------------------------------------------------
+
+struct BroadcastMeta:
+    senders: usize
+    receivers: usize
+
+struct BroadcastSignal:
+    meta: sync.Mutex[BroadcastMeta]
+    notify: sync.Condvar
+
+struct BroadcastTxToken:
+    signal: sync.Arc[BroadcastSignal]
+
+impl Drop for BroadcastTxToken:
+    fn drop(&mut self):
+        var notify_all = false
+        var mguard = (*self.signal).meta.lock()
+        if (*mguard).senders > 0:
+            (*mguard).senders -= 1
+            if (*mguard).senders == 0:
+                notify_all = true
+        if notify_all:
+            (*self.signal).notify.notify_all()
+        drop(mguard)
+
+struct BroadcastRxToken:
+    signal: sync.Arc[BroadcastSignal]
+
+impl Drop for BroadcastRxToken:
+    fn drop(&mut self):
+        var mguard = (*self.signal).meta.lock()
+        if (*mguard).receivers > 0:
+            (*mguard).receivers -= 1
+        drop(mguard)
+
+struct BroadcastState[T]:
+    buf: Vec[Option[T]]
+    cap: usize
+    tail: usize
+
+impl[T: Clone] BroadcastState[T]:
+    fn pop_next(&mut self, next_seq: &mut usize, report_lag: bool) -> (Option[T], usize):
+        let tail = self.tail
+        let cap = self.cap
+        var oldest: usize = 0
+        if tail > cap:
+            oldest = tail - cap
+        if *next_seq < oldest:
+            let skipped = oldest - *next_seq
+            *next_seq = oldest
+            if report_lag:
+                return (None, skipped)
+        if *next_seq < tail:
+            let idx = *next_seq % cap
+            *next_seq += 1
+            match &self.buf[idx]:
+                case Some(item):
+                    return (Some(item.clone()), 0)
+                case None:
+                    panic("broadcast ring buffer slot unexpectedly empty")
+        return (None, 0)
+
+## Sending half of a multi-producer, multi-consumer broadcast ring buffer.
+pub struct BroadcastSender[T]:
+    tx_token: BroadcastTxToken
+    state: sync.Arc[sync.Mutex[BroadcastState[T]]]
+
+## Receiving half of a broadcast channel; each subscriber observes subsequent messages.
+pub struct BroadcastReceiver[T]:
+    rx_token: BroadcastRxToken
+    state: sync.Arc[sync.Mutex[BroadcastState[T]]]
+    next_seq: usize
+
+## Create a bounded broadcast channel with capacity cap (must be > 0).
+pub fn broadcast[
+    T: Send + 'static + Clone
+](
+    cap: usize
+) -> (
+    BroadcastSender[T],
+    BroadcastReceiver[T]
+):
+    if cap == 0:
+        panic("broadcast channel capacity must be greater than 0")
+    var buf: Vec[Option[T]] = Vec.with_capacity(cap)
+    for _ in 0..cap:
+        buf.push(None)
+    let state: sync.Arc[sync.Mutex[BroadcastState[T]]] = sync.Arc.new(
+        sync.Mutex.new(BroadcastState(buf=buf, cap=cap, tail=0))
+    )
+    let signal: sync.Arc[BroadcastSignal] = sync.Arc.new(
+        BroadcastSignal(
+            meta=sync.Mutex.new(BroadcastMeta(senders=1, receivers=1)),
+            notify=sync.Condvar.new(),
+        )
+    )
+    let tx = BroadcastSender(
+        tx_token=BroadcastTxToken(signal=signal.clone()),
+        state=state.clone(),
+    )
+    let rx = BroadcastReceiver(
+        rx_token=BroadcastRxToken(signal=signal),
+        state=state,
+        next_seq=0,
+    )
+    return (tx, rx)
+
+impl[T] Clone for BroadcastSender[T]:
+    fn clone(&self) -> BroadcastSender[T]:
+        var mguard = (*self.tx_token.signal).meta.lock()
+        (*mguard).senders += 1
+        drop(mguard)
+        return BroadcastSender(
+            tx_token=BroadcastTxToken(signal=self.tx_token.signal.clone()),
+            state=self.state.clone(),
+        )
+
+impl[T: 'static] BroadcastSender[T]:
+    ## Subscribe a new receiver positioned after all previously sent messages.
+    pub fn subscribe(&self) -> BroadcastReceiver[T]:
+        var mguard = (*self.tx_token.signal).meta.lock()
+        let sguard = (*self.state).lock()
+        let next = (*sguard).tail
+        drop(sguard)
+        (*mguard).receivers += 1
+        drop(mguard)
+        return BroadcastReceiver(
+            rx_token=BroadcastRxToken(signal=self.tx_token.signal.clone()),
+            state=self.state.clone(),
+            next_seq=next,
+        )
+
+    ## Broadcast val to all active subscribers, returning the receiver count.
+    ## Returns Err(Disconnected(val)) if no receivers remain.
+    pub fn send(&self, val: T) -> Result[usize, SendError[T]]:
+        let mguard = (*self.tx_token.signal).meta.lock()
+        let count = (*mguard).receivers
+        if count == 0:
+            drop(mguard)
+            return Err(SendError.Disconnected(val))
+        var sguard = (*self.state).lock()
+        let cap = (*sguard).cap
+        let idx = (*sguard).tail % cap
+        (*sguard).buf[idx] = Some(val)
+        (*sguard).tail += 1
+        drop(sguard)
+        (*self.tx_token.signal).notify.notify_all()
+        drop(mguard)
+        return Ok(count)
+
+    ## Return the number of currently active subscribers.
+    pub fn receiver_count(&self) -> usize:
+        let mguard = (*self.tx_token.signal).meta.lock()
+        let count = (*mguard).receivers
+        drop(mguard)
+        return count
+
+impl[T: Clone + 'static] BroadcastReceiver[T]:
+    ## Receive the next message, returning Lagged(skipped) if older messages were overwritten.
+    pub fn recv(&mut self) -> Result[T, BroadcastRecvError]:
+        var mguard_opt = Some((*self.rx_token.signal).meta.lock())
+        while true:
+            let mguard = mguard_opt.take().expect("broadcast guard")
+            var sguard = (*self.state).lock()
+            let (got, skipped) = (*sguard).pop_next(&mut self.next_seq, true)
+            drop(sguard)
+            if skipped > 0:
+                drop(mguard)
+                return Err(BroadcastRecvError.Lagged(skipped))
+            match got:
+                case Some(item):
+                    drop(mguard)
+                    return Ok(item)
+                case None:
+                    pass
+            if (*mguard).senders == 0:
+                drop(mguard)
+                return Err(BroadcastRecvError.Closed)
+            mguard_opt = Some((*self.rx_token.signal).notify.wait(mguard))
+        return Err(BroadcastRecvError.Closed)
+
+    ## Attempt to receive the next message without blocking.
+    ## If overrun occurred, advances to the oldest retained message.
+    pub fn try_recv(&mut self) -> Result[T, TryRecvError]:
+        let mguard = (*self.rx_token.signal).meta.lock()
+        var sguard = (*self.state).lock()
+        let (got, _) = (*sguard).pop_next(&mut self.next_seq, false)
+        drop(sguard)
+        match got:
+            case Some(item):
+                drop(mguard)
+                return Ok(item)
+            case None:
+                pass
+        if (*mguard).senders == 0:
+            drop(mguard)
+            return Err(TryRecvError.Disconnected)
+        drop(mguard)
+        return Err(TryRecvError.Empty)
+
+    ## Wait up to ms milliseconds for the next message.
+    ## If overrun occurred, advances to the oldest retained message.
+    pub fn recv_timeout_ms(&mut self, ms: u64) -> Result[T, RecvTimeoutError]:
+        var mguard = (*self.rx_token.signal).meta.lock()
+        while true:
+            var sguard = (*self.state).lock()
+            let (got, _) = (*sguard).pop_next(&mut self.next_seq, false)
+            drop(sguard)
+            match got:
+                case Some(item):
+                    drop(mguard)
+                    return Ok(item)
+                case None:
+                    pass
+            if (*mguard).senders == 0:
+                drop(mguard)
+                return Err(RecvTimeoutError.Disconnected)
+            if ms == 0:
+                drop(mguard)
+                return Err(RecvTimeoutError.Timeout)
+            let (next_g, timed_out) = (*self.rx_token.signal).notify.wait_timeout_ms(mguard, ms)
+            mguard = next_g
+            if timed_out:
+                var sguard2 = (*self.state).lock()
+                let (got2, _) = (*sguard2).pop_next(&mut self.next_seq, false)
+                drop(sguard2)
+                match got2:
+                    case Some(item):
+                        drop(mguard)
+                        return Ok(item)
+                    case None:
+                        pass
+                if (*mguard).senders == 0:
+                    drop(mguard)
+                    return Err(RecvTimeoutError.Disconnected)
+                drop(mguard)
+                return Err(RecvTimeoutError.Timeout)
+        return Err(RecvTimeoutError.Disconnected)
+
+# ---------------------------------------------------------------------------
+# Cross-channel receive Select
+# ---------------------------------------------------------------------------
+
+## Dynamic readiness selector across multiple Receiver handles.
+## Registrations keep storage alive. A disconnected channel is ready.
+pub struct Select:
+    raw: *mut u8
+
+impl Select:
+    ## Create an empty receiver selector.
+    pub fn new() -> Select:
+        return host.select_new()
+
+    ## Register rx for receive readiness notifications and return its selection index.
+    pub fn recv[T](&mut self, rx: &Receiver[T]) -> usize:
+        return host.select_add_recv(self, rx)
+
+    ## Return the index of a ready receiver without blocking, or None if none are ready.
+    pub fn try_ready(&self) -> Option[usize]:
+        return host.select_try_ready(self)
+
+    ## Block until a registered receiver is ready, or return None if no receivers are registered.
+    pub fn ready(&self) -> Option[usize]:
+        return host.select_ready(self)
+
+    ## Wait up to ms milliseconds for a registered receiver to become ready.
+    pub fn ready_timeout_ms(&self, ms: u64) -> Option[usize]:
+        return host.select_ready_timeout_ms(self, ms)
+
+## Block until either receiver a (returns 0) or receiver b (returns 1) is ready.
+pub fn select2[A, B](a: &Receiver[A], b: &Receiver[B]) -> usize:
+    var sel = Select.new()
+    let _ = sel.recv(a)
+    let _ = sel.recv(b)
+    return sel.ready().expect("select2 requires registered receivers")
+
+## Wait up to ms milliseconds until receiver a (Some(0)) or b (Some(1)) is ready.
+pub fn select2_timeout_ms[A, B](a: &Receiver[A], b: &Receiver[B], ms: u64) -> Option[usize]:
+    var sel = Select.new()
+    let _ = sel.recv(a)
+    let _ = sel.recv(b)
+    return sel.ready_timeout_ms(ms)

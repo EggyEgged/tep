@@ -1,0 +1,50 @@
+fn scale_chunk(chunk: &mut [i32]):
+    for i in 0..chunk.len():
+        chunk[i] = chunk[i] * 10
+
+fn main():
+    let numbers = [1, 2, 3, 4, 5]
+
+    let result = (
+        numbers.par_iter()
+        .map(|x| *x * 2)
+        .sum()
+    )
+    print(result)
+
+    let filtered_sum = (
+        numbers.par_iter()
+        .filter(|x| **x % 2 == 0)
+        .map(|x| *x * 3)
+        .sum()
+    )
+    print(filtered_sum)
+
+    let doubled = (
+        numbers.par_iter()
+        .map(|x| *x * 2)
+        .collect()
+    )
+    print(doubled.len())
+    print(doubled[0])
+    print(doubled[4])
+
+    print(numbers.par_iter().any(|x| *x == 4))
+    print(numbers.par_iter().all(|x| *x > 0))
+    print(numbers.par_iter().count())
+    print(numbers.par_iter().map(|x| *x).min().expect("min"))
+    print(numbers.par_iter().map(|x| *x).max().expect("max"))
+    print(numbers.par_iter().map(|x| *x).reduce(0, |a, b| a + b))
+    print(numbers.par_iter().fold(0, |acc, x| acc + *x).reduce(0, |a, b| a + b))
+
+    var mutable = [1, 2, 3, 4]
+    mutable.par_chunks_mut(2).for_each(|chunk| scale_chunk(chunk))
+    print(mutable[0])
+    print(mutable[3])
+
+    let owned_total = (
+        [10, 20, 30].par_into_iter()
+        .map(|x| x + 1)
+        .sum()
+    )
+    print(owned_total)

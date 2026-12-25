@@ -17,6 +17,7 @@ impl Chain<'_> {
                 m.kind.as_str(),
                 "into_iter"
                     | "iter"
+                    | "iter_lazy"
                     | "iter_mut"
                     | "map"
                     | "filter"
@@ -34,6 +35,15 @@ impl Chain<'_> {
                     | "flat_map"
                     | "step_by"
                     | "copied"
+                    | "cloned"
+                    | "peekable"
+                    | "cycle"
+                    | "fuse"
+                    | "intersperse"
+                    | "map_while"
+                    | "scan"
+                    | "chunks"
+                    | "windows"
             )
         })
     }
@@ -47,8 +57,11 @@ impl Checker<'_> {
             if !matches!(
                 method.kind.as_str(),
                 "iter"
+                    | "iter_lazy"
                     | "iter_mut"
                     | "into_iter"
+                    | "chunks"
+                    | "windows"
                     | "zip"
                     | "chain"
                     | "map"
@@ -60,6 +73,13 @@ impl Checker<'_> {
                     | "flat_map"
                     | "step_by"
                     | "copied"
+                    | "cloned"
+                    | "peekable"
+                    | "cycle"
+                    | "fuse"
+                    | "intersperse"
+                    | "map_while"
+                    | "scan"
                     | "inspect"
                     | "for_each"
                     | "product"
@@ -87,7 +107,10 @@ impl Checker<'_> {
                 return None;
             }
             steps.push((method, args.as_slice()));
-            if matches!(method.kind.as_str(), "into_iter" | "iter" | "iter_mut") {
+            if matches!(
+                method.kind.as_str(),
+                "into_iter" | "iter" | "iter_lazy" | "iter_mut" | "chunks" | "windows"
+            ) {
                 steps.reverse();
                 return Some(Chain {
                     base,
@@ -131,6 +154,18 @@ impl Checker<'_> {
             return Ok(self.value(
                 Ty::option(elems[0].clone()),
                 Rvalue::Builtin(Builtin::VecIntoIterNext, vec![recv]),
+                span,
+            ));
+        }
+        if interface == "Iterator"
+            && method == "next"
+            && let Ty::Adt(adt, elems) = &ty
+            && adt == "SliceIterMut"
+        {
+            let recv = self.borrow_storage(Storage::temp(id, ty.clone()), true, None, span)?;
+            return Ok(self.value(
+                Ty::option(elems[0].clone().reference(true)),
+                Rvalue::Builtin(Builtin::SliceIterMutNext, vec![recv]),
                 span,
             ));
         }
@@ -343,9 +378,39 @@ impl Checker<'_> {
             (it, t, steps)
         } else {
             let (start, args) = steps[0];
-            arity(args.len(), 0, start.span)?;
             match start.kind.as_str() {
-                "iter" | "iter_mut" => {
+                "chunks" | "windows" => {
+                    arity(args.len(), 1, start.span)?;
+                    let s = self.storage(chain.base, true)?.auto(span)?;
+                    let Some(elem) = s.ty.sequence_item().cloned() else {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            span,
+                            "expected a sequence for chunks/windows",
+                        ));
+                    };
+                    let size = self.expr(&args[0].1, Some(&Ty::USIZE))?;
+                    let pos = self.value(Ty::Bool, Rvalue::Binary(">".into(), size, zero), span);
+                    self.value(Ty::Unit, Rvalue::Builtin(Builtin::Assert, vec![pos]), span);
+                    let slice = self.value(
+                        Ty::Slice(Box::new(elem.clone())).reference(false),
+                        Rvalue::Slice(false, s.place, None),
+                        span,
+                    );
+                    let adt = if start.kind == "chunks" {
+                        "Chunks"
+                    } else {
+                        "Windows"
+                    };
+                    let it = self.value(
+                        Ty::adt(adt, vec![elem.clone()]),
+                        Rvalue::Aggregate(None, vec![slice, size, zero]),
+                        span,
+                    );
+                    (it, Ty::Slice(Box::new(elem)).reference(false), &steps[1..])
+                }
+                "iter" | "iter_lazy" | "iter_mut" => {
+                    arity(args.len(), 0, start.span)?;
                     let mutable = start.kind == "iter_mut";
                     let s = self.storage(chain.base, true)?.auto(span)?;
                     if let Some(key) =
@@ -384,30 +449,39 @@ impl Checker<'_> {
                             ));
                         }
                         if mutable {
-                            return Err(Diagnostic::unsupported(
-                                start.span,
-                                "storing mutable slice iterators (mem::replace on references is unavailable)",
-                            ));
+                            let slice = self.value(
+                                Ty::Slice(Box::new(elem.clone())).reference(true),
+                                Rvalue::Slice(true, s.place, None),
+                                span,
+                            );
+                            let it = self.value(
+                                Ty::adt("SliceIterMut", vec![elem.clone()]),
+                                Rvalue::Builtin(Builtin::SliceIterMutNew, vec![slice]),
+                                span,
+                            );
+                            (it, elem.reference(true), &steps[1..])
+                        } else {
+                            let slice = self.value(
+                                Ty::Slice(Box::new(elem.clone())).reference(false),
+                                Rvalue::Slice(false, s.place, None),
+                                span,
+                            );
+                            let len = self.value(
+                                Ty::USIZE,
+                                Rvalue::Len(Place::new(slice).project(Projection::Deref)),
+                                span,
+                            );
+                            let it = self.value(
+                                Ty::adt("SliceIter", vec![elem.clone()]),
+                                Rvalue::Aggregate(None, vec![slice, zero, len]),
+                                span,
+                            );
+                            (it, elem.reference(false), &steps[1..])
                         }
-                        let slice = self.value(
-                            Ty::Slice(Box::new(elem.clone())).reference(false),
-                            Rvalue::Slice(false, s.place, None),
-                            span,
-                        );
-                        let len = self.value(
-                            Ty::USIZE,
-                            Rvalue::Len(Place::new(slice).project(Projection::Deref)),
-                            span,
-                        );
-                        let it = self.value(
-                            Ty::adt("SliceIter", vec![elem.clone()]),
-                            Rvalue::Aggregate(None, vec![slice, zero, len]),
-                            span,
-                        );
-                        (it, elem.reference(false), &steps[1..])
                     }
                 }
                 "into_iter" => {
+                    arity(args.len(), 0, start.span)?;
                     let (it, t) = self.lower_nominal_iter(chain.base, span)?;
                     (it, t, &steps[1..])
                 }
@@ -423,7 +497,9 @@ impl Checker<'_> {
             arity(
                 args.len(),
                 match op {
-                    "enumerate" | "rev" | "flatten" | "copied" => 0,
+                    "enumerate" | "rev" | "flatten" | "copied" | "cloned" | "peekable"
+                    | "cycle" | "fuse" => 0,
+                    "scan" => 2,
                     _ => 1,
                 },
                 site,
@@ -709,6 +785,124 @@ impl Checker<'_> {
                     );
                     item = elem;
                 }
+                "cloned" => {
+                    let Ty::Ref(_, inner) = &item else {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("cloned() requires reference items, found '{item}'"),
+                        ));
+                    };
+                    let elem = self.inf.defaulted(inner);
+                    self.inf.unify(inner, &elem, site)?;
+                    if !self.world.satisfies(&elem, "Clone") {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("'{elem}' must implement Clone for cloned()"),
+                        ));
+                    }
+                    cur = self.value(
+                        Ty::adt("Cloned", vec![cur_ty, elem.clone()]),
+                        Rvalue::Aggregate(None, vec![cur]),
+                        site,
+                    );
+                    item = elem;
+                }
+                "peekable" => {
+                    let none = self.value(
+                        Ty::option(Ty::option(item.clone())),
+                        Rvalue::Aggregate(Some(0), vec![]),
+                        site,
+                    );
+                    cur = self.value(
+                        Ty::adt("Peekable", vec![cur_ty, item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, none]),
+                        site,
+                    );
+                }
+                "cycle" => {
+                    if !self.world.satisfies(&cur_ty, "Clone") {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("'{cur_ty}' must implement Clone for cycle()"),
+                        ));
+                    }
+                    let key = self.resolve_method_for_ty(&cur_ty, "clone", Some("Clone"), site)?;
+                    let orig =
+                        self.invoke(&key, Some(Storage::temp(cur, cur_ty.clone())), &[], site)?;
+                    cur = self.value(
+                        Ty::adt("Cycle", vec![cur_ty, item.clone()]),
+                        Rvalue::Aggregate(None, vec![orig, cur]),
+                        site,
+                    );
+                }
+                "fuse" => {
+                    let done = self.constant(Ty::Bool, Constant::Bool(false), site);
+                    cur = self.value(
+                        Ty::adt("Fuse", vec![cur_ty, item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, done]),
+                        site,
+                    );
+                }
+                "intersperse" => {
+                    let elem = self.inf.defaulted(&item);
+                    self.inf.unify(&item, &elem, site)?;
+                    if !self.world.satisfies(&elem, "Clone") {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("'{elem}' must implement Clone for intersperse()"),
+                        ));
+                    }
+                    item = elem;
+                    let sep = self.expr(&args[0].1, Some(&item))?;
+                    let none = self.value(
+                        Ty::option(item.clone()),
+                        Rvalue::Aggregate(Some(0), vec![]),
+                        site,
+                    );
+                    let need_sep = self.constant(Ty::Bool, Constant::Bool(false), site);
+                    cur = self.value(
+                        Ty::adt("Intersperse", vec![cur_ty, item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, sep, none, need_sep]),
+                        site,
+                    );
+                }
+                "map_while" => {
+                    let out = self.inf.fresh(Class::Any, site);
+                    let f =
+                        self.callback(&args[0].1, vec![item.clone()], Ty::option(out.clone()))?;
+                    let out_ty = self.inf.resolve(&out);
+                    let done = self.constant(Ty::Bool, Constant::Bool(false), site);
+                    cur = self.value(
+                        Ty::adt("MapWhile", vec![cur_ty, self.ty(f), item, out_ty.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, f, done]),
+                        site,
+                    );
+                    item = out_ty;
+                }
+                "scan" => {
+                    let state = self.expr(&args[0].1, None)?;
+                    let st_ty = self.ty(state);
+                    let out = self.inf.fresh(Class::Any, site);
+                    let f = self.callback(
+                        &args[1].1,
+                        vec![st_ty.clone().reference(true), item.clone()],
+                        Ty::option(out.clone()),
+                    )?;
+                    let out_ty = self.inf.resolve(&out);
+                    cur = self.value(
+                        Ty::adt(
+                            "Scan",
+                            vec![cur_ty, st_ty, self.ty(f), item, out_ty.clone()],
+                        ),
+                        Rvalue::Aggregate(None, vec![cur, state, f]),
+                        site,
+                    );
+                    item = out_ty;
+                }
                 _ => return Err(unknown(op, site)),
             }
         }
@@ -732,10 +926,22 @@ impl Checker<'_> {
         }
         let mut stages = vec![];
         let mut prior_item = None;
-        let force_nominal = chain
-            .steps
-            .iter()
-            .rposition(|(m, _)| matches!(m.kind.as_str(), "rev" | "flatten" | "flat_map"));
+        let force_nominal = chain.steps.iter().rposition(|(m, _)| {
+            matches!(
+                m.kind.as_str(),
+                "rev"
+                    | "flatten"
+                    | "flat_map"
+                    | "peekable"
+                    | "cycle"
+                    | "fuse"
+                    | "intersperse"
+                    | "map_while"
+                    | "scan"
+                    | "chunks"
+                    | "windows"
+            )
+        });
         let (mode, source, steps) = if let Some(k) = force_nominal {
             let (it, item) = self.build_lazy_chain(&chain, &chain.steps[..=k], span)?;
             prior_item = Some(item);
@@ -747,7 +953,7 @@ impl Checker<'_> {
             let (start, args) = chain.steps[0];
             arity(args.len(), 0, start.span)?;
             let mut mode = match start.kind.as_str() {
-                "iter" => Some(false),
+                "iter" | "iter_lazy" => Some(false),
                 "iter_mut" => Some(true),
                 _ => None,
             };
@@ -830,7 +1036,7 @@ impl Checker<'_> {
                 args.len(),
                 match op {
                     "count" | "sum" | "product" | "min" | "max" | "collect" | "enumerate"
-                    | "last" | "copied" => 0,
+                    | "last" | "copied" | "cloned" => 0,
                     "fold" => 2,
                     _ => 1,
                 },
@@ -941,6 +1147,25 @@ impl Checker<'_> {
                         ));
                     }
                     item = (**inner).clone();
+                }
+                "cloned" => {
+                    let Ty::Ref(_, inner) = &item else {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("cloned() requires reference items, found '{item}'"),
+                        ));
+                    };
+                    let elem = self.inf.defaulted(inner);
+                    self.inf.unify(inner, &elem, site)?;
+                    if !self.world.satisfies(&elem, "Clone") {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("'{elem}' must implement Clone for cloned()"),
+                        ));
+                    }
+                    item = elem;
                 }
                 "enumerate" => {
                     arg = self.constant(Ty::USIZE, Constant::Int(0), site);
@@ -1215,6 +1440,15 @@ impl Checker<'_> {
                         Rvalue::Read(Place::new(value).project(Projection::Deref)),
                         site,
                     );
+                }
+                "cloned" => {
+                    let Ty::Ref(_, inner) = self.ty(value) else {
+                        unreachable!()
+                    };
+                    let elem = self.inf.defaulted(&inner);
+                    let key = self.resolve_method_for_ty(&elem, "clone", Some("Clone"), site)?;
+                    let target = Storage::temp(value, self.ty(value)).deref(site, false)?;
+                    value = self.invoke(&key, Some(target), &[], site)?;
                 }
                 "skip_while" => {
                     let skipping = skip_iter.next().unwrap();

@@ -87,7 +87,9 @@ impl Emitter<'_> {
                 let view = self.reg(format!("load {{ ptr, i64 }}, ptr {x}"));
                 let (data, len) = self.view(&view);
                 if *op == Builtin::Clear {
-                    self.drop_sequence(item, &data, &len);
+                    if !buffer.is_adt("String") {
+                        self.drop_sequence(item, &data, &len);
+                    }
                     let ptr = self.reg(format!(
                         "getelementptr {}, ptr {x}, i32 0, i32 1",
                         self.ty(buffer)

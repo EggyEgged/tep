@@ -1,3 +1,285 @@
+impl Clone for bool:
+    fn clone(&self) -> bool:
+        return *self
+
+impl Clone for char:
+    fn clone(&self) -> char:
+        return *self
+
+impl Clone for i8:
+    fn clone(&self) -> i8:
+        return *self
+
+impl Clone for i16:
+    fn clone(&self) -> i16:
+        return *self
+
+impl Clone for i32:
+    fn clone(&self) -> i32:
+        return *self
+
+impl Clone for i64:
+    fn clone(&self) -> i64:
+        return *self
+
+impl Clone for u8:
+    fn clone(&self) -> u8:
+        return *self
+
+impl Clone for u16:
+    fn clone(&self) -> u16:
+        return *self
+
+impl Clone for u32:
+    fn clone(&self) -> u32:
+        return *self
+
+impl Clone for u64:
+    fn clone(&self) -> u64:
+        return *self
+
+impl Clone for usize:
+    fn clone(&self) -> usize:
+        return *self
+
+impl Clone for isize:
+    fn clone(&self) -> isize:
+        return *self
+
+impl Clone for f32:
+    fn clone(&self) -> f32:
+        return *self
+
+impl Clone for f64:
+    fn clone(&self) -> f64:
+        return *self
+
+impl[T: Clone] Clone for RangeIter[T]:
+    fn clone(&self) -> RangeIter[T]:
+        return RangeIter(current=self.current.clone(), end=self.end.clone())
+
+impl['a, T] Clone for SliceIter['a, T]:
+    fn clone(&self) -> SliceIter['a, T]:
+        return SliceIter(slice=self.slice, index=self.index, end=self.end)
+
+impl[I: Clone, T] Clone for Cloned[I, T]:
+    fn clone(&self) -> Cloned[I, T]:
+        return Cloned(iter=self.iter.clone())
+
+impl[I: Clone, T] Clone for Copied[I, T]:
+    fn clone(&self) -> Copied[I, T]:
+        return Copied(iter=self.iter.clone())
+
+impl[I: Clone, T] Clone for Fuse[I, T]:
+    fn clone(&self) -> Fuse[I, T]:
+        return Fuse(iter=self.iter.clone(), done=self.done)
+
+impl['a, T] Iterator for SliceIterMut['a, T]:
+    type Item = &'a mut T
+    fn next(&mut self) -> Option[&'a mut T]:
+        return self.next()
+
+impl['a, T] DoubleEndedIterator for SliceIterMut['a, T]:
+    type Item = &'a mut T
+    fn next_back(&mut self) -> Option[&'a mut T]:
+        return self.next_back()
+
+impl[I: Iterator[Item=&T], T: Clone] Cloned[I, T]:
+    pub fn new(iter: I) -> Cloned[I, T]:
+        return Cloned(iter=iter)
+
+impl[I: Iterator[Item=&T], T: Clone] Iterator for Cloned[I, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        match self.iter.next():
+            case Some(r):
+                return Some(r.clone())
+            case None:
+                return None
+
+impl[I: DoubleEndedIterator[Item=&T], T: Clone] DoubleEndedIterator for Cloned[I, T]:
+    type Item = T
+    fn next_back(&mut self) -> Option[T]:
+        match self.iter.next_back():
+            case Some(r):
+                return Some(r.clone())
+            case None:
+                return None
+
+impl[I: Iterator[Item=T], T] Peekable[I, T]:
+    pub fn new(iter: I) -> Peekable[I, T]:
+        return Peekable(iter=iter, peeked=None)
+
+    pub fn peek(&mut self) -> Option[&T]:
+        if self.peeked.is_none():
+            self.peeked = Some(self.iter.next())
+        match &self.peeked:
+            case Some(inner):
+                return inner.as_ref()
+            case None:
+                return None
+
+    pub fn peek_mut(&mut self) -> Option[&mut T]:
+        if self.peeked.is_none():
+            self.peeked = Some(self.iter.next())
+        match &mut self.peeked:
+            case Some(inner):
+                return inner.as_mut()
+            case None:
+                return None
+
+    pub fn next_if[F: FnOnce[&T, bool]](&mut self, func: F) -> Option[T]:
+        var candidate: Option[T] = None
+        match self.peeked.take():
+            case Some(v):
+                candidate = v
+            case None:
+                candidate = self.iter.next()
+        match candidate:
+            case Some(matched):
+                if func(&matched):
+                    return Some(matched)
+                self.peeked = Some(Some(matched))
+                return None
+            case None:
+                return None
+
+impl[I: Iterator[Item=T], T] Iterator for Peekable[I, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        match self.peeked.take():
+            case Some(v):
+                return v
+            case None:
+                return self.iter.next()
+
+impl[I: Iterator[Item=T] + Clone, T] Cycle[I, T]:
+    pub fn new(iter: I) -> Cycle[I, T]:
+        let orig = iter.clone()
+        return Cycle(orig=orig, iter=iter)
+
+impl[I: Iterator[Item=T] + Clone, T] Iterator for Cycle[I, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        match self.iter.next():
+            case Some(item):
+                return Some(item)
+            case None:
+                self.iter = self.orig.clone()
+                return self.iter.next()
+
+impl[I: Iterator[Item=T], T] Fuse[I, T]:
+    pub fn new(iter: I) -> Fuse[I, T]:
+        return Fuse(iter=iter, done=false)
+
+impl[I: Iterator[Item=T], T] Iterator for Fuse[I, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        if self.done:
+            return None
+        match self.iter.next():
+            case Some(item):
+                return Some(item)
+            case None:
+                self.done = true
+                return None
+
+impl[I: Iterator[Item=T], T: Clone] Intersperse[I, T]:
+    pub fn new(iter: I, separator: T) -> Intersperse[I, T]:
+        return Intersperse(iter=iter, separator=separator, next_item=None, need_sep=false)
+
+impl[I: Iterator[Item=T], T: Clone] Iterator for Intersperse[I, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        if self.need_sep:
+            match self.next_item.as_ref():
+                case Some(_):
+                    self.need_sep = false
+                    return Some(self.separator.clone())
+                case None:
+                    match self.iter.next():
+                        case Some(item):
+                            self.next_item = Some(item)
+                            self.need_sep = false
+                            return Some(self.separator.clone())
+                        case None:
+                            return None
+        match self.next_item.take():
+            case Some(item):
+                self.need_sep = true
+                return Some(item)
+            case None:
+                match self.iter.next():
+                    case Some(item):
+                        self.need_sep = true
+                        return Some(item)
+                    case None:
+                        return None
+
+impl[I: Iterator[Item=T], F: FnMut[T, Option[U]], T, U] Iterator for MapWhile[I, F, T, U]:
+    type Item = U
+    fn next(&mut self) -> Option[U]:
+        if self.done:
+            return None
+        match self.iter.next():
+            case Some(item):
+                match self.func(item):
+                    case Some(out):
+                        return Some(out)
+                    case None:
+                        self.done = true
+                        return None
+            case None:
+                self.done = true
+                return None
+
+impl[I: Iterator[Item=T], St, F: FnMut[&mut St, T, Option[U]], T, U] Iterator for Scan[I, St, F, T, U]:
+    type Item = U
+    fn next(&mut self) -> Option[U]:
+        match self.iter.next():
+            case Some(item):
+                return self.func(&mut self.state, item)
+            case None:
+                return None
+
+impl['a, T] Chunks['a, T]:
+    pub fn new(slice: &'a [T], size: usize) -> Chunks['a, T]:
+        core.mem.assert(size > 0)
+        return Chunks(slice=slice, size=size, index=0)
+
+impl['a, T] Iterator for Chunks['a, T]:
+    type Item = &'a [T]
+    fn next(&mut self) -> Option[&'a [T]]:
+        core.mem.assert(self.size > 0)
+        let len = self.slice.len()
+        if self.index >= len:
+            return None
+        let start = self.index
+        var end = len
+        if self.size <= len - start:
+            end = start + self.size
+        self.index = end
+        let s = self.slice
+        return s.get_range(start..end)
+
+impl['a, T] Windows['a, T]:
+    pub fn new(slice: &'a [T], size: usize) -> Windows['a, T]:
+        core.mem.assert(size > 0)
+        return Windows(slice=slice, size=size, index=0)
+
+impl['a, T] Iterator for Windows['a, T]:
+    type Item = &'a [T]
+    fn next(&mut self) -> Option[&'a [T]]:
+        core.mem.assert(self.size > 0)
+        let len = self.slice.len()
+        if self.size > len or self.index > len - self.size:
+            return None
+        let start = self.index
+        let end = start + self.size
+        self.index += 1
+        let s = self.slice
+        return s.get_range(start..end)
+
 impl Eq for i32:
     fn equals(&self, other: &i32) -> bool:
         return *self == *other

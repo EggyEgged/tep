@@ -2,20 +2,36 @@ import core.ptr
 import core.slice
 
 const SQLITE_OK: i32 = 0
+
 const SQLITE_ROW: i32 = 100
+
 const SQLITE_DONE: i32 = 101
+
 const SQLITE_NULL: i32 = 5
+
 const SQLITE_OPEN_READWRITE: i32 = 2
+
 const SQLITE_OPEN_CREATE: i32 = 4
+
 const SQLITE_OPEN_FULLMUTEX: i32 = 65536
+
 const MAX_SQLITE_LEN: usize = 2147483647
+
 const MAX_ERR_BYTES: usize = 4096
 
 @link("sqlite3")
-extern "C" fn sqlite3_open_v2(filename: *const u8, pp_db: *mut *mut u8, flags: i32, z_vfs: *const u8) -> i32
+extern "C" fn sqlite3_open_v2(
+    filename: *const u8,
+    pp_db: *mut * mut u8,
+    flags: i32,
+    z_vfs: *const u8
+) -> i32
 
 @link("sqlite3")
 extern "C" fn sqlite3_close_v2(db: *mut u8) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_get_autocommit(db: *mut u8) -> i32
 
 @link("sqlite3")
 extern "C" fn sqlite3_busy_timeout(db: *mut u8, ms: i32) -> i32
@@ -25,8 +41,8 @@ extern "C" fn sqlite3_prepare_v2(
     db: *mut u8,
     z_sql: *const u8,
     n_byte: i32,
-    pp_stmt: *mut *mut u8,
-    pz_tail: *mut *const u8,
+    pp_stmt: *mut * mut u8,
+    pz_tail: *mut * const u8,
 ) -> i32
 
 @link("sqlite3")
@@ -187,7 +203,15 @@ fn bind_c_text(db: *mut u8, stmt: &Statement, idx: i32, buf: &[u8]) -> Result[()
         return Err(db_error(db, rc))
     return Ok(())
 
-fn bind_opt_c_text(db: *mut u8, stmt: &Statement, idx: i32, opt_buf: &Option[Vec[u8]]) -> Result[(), SqliteError]:
+fn bind_opt_c_text(
+    db: *mut u8,
+    stmt: &Statement,
+    idx: i32,
+    opt_buf: &Option[Vec[u8]]
+) -> Result[
+    (),
+    SqliteError
+]:
     match opt_buf:
         case None:
             var rc = SQLITE_OK
@@ -257,15 +281,15 @@ fn read_task_row(stmt: &Statement) -> Result[Task, SqliteError]:
     let created_at = column_text(stmt, 6)?
     let updated_at = column_text(stmt, 7)?
     return Ok(Task(
-        id=id,
-        title=title,
-        description=description,
-        status=status,
-        priority=priority,
-        due_date=due_date,
-        created_at=created_at,
-        updated_at=updated_at,
-    ))
+            id=id,
+            title=title,
+            description=description,
+            status=status,
+            priority=priority,
+            due_date=due_date,
+            created_at=created_at,
+            updated_at=updated_at,
+        ))
 
 impl Database:
     ## Open (or create) a SQLite database at `path`, configure busy timeout, and initialize schema.
@@ -336,6 +360,21 @@ impl Database:
         if rc != SQLITE_DONE and rc != SQLITE_ROW:
             return Err(db_error(self.handle, rc))
         return Ok(())
+
+    ## Reserve the writer before a read-modify-write sequence.
+    pub fn begin_write(&self) -> Result[(), SqliteError]:
+        return self.exec_static("BEGIN IMMEDIATE")
+
+    pub fn commit(&self) -> Result[(), SqliteError]:
+        return self.exec_static("COMMIT")
+
+    ## SQLite can roll back automatically on some errors. Never reuse a
+    ## connection with a transaction left over from a failed request.
+    pub fn rollback_if_active(&self) -> Result[(), SqliteError]:
+        unsafe:
+            if sqlite3_get_autocommit(self.handle) != 0:
+                return Ok(())
+        return self.exec_static("ROLLBACK")
 
     fn init_schema(&self) -> Result[(), SqliteError]:
         self.exec_static("PRAGMA foreign_keys = ON;")?

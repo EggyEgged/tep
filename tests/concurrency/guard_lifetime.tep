@@ -1,0 +1,66 @@
+import std.sync
+import std.task
+
+fn sync_guards():
+    let lock = sync.Mutex.new(String.from("guard"))
+    var g = lock.lock()
+    drop(lock)
+    (*g).push_str("ed")
+    assert((*g).as_str() == "guarded")
+    drop(g)
+
+    let readers = sync.RwLock.new(String.from("shared"))
+    let first = readers.read()
+    let second = readers.try_read().expect("second reader")
+    drop(readers)
+    assert((*first).as_str() == "shared")
+    drop(first)
+    assert((*second).as_str() == "shared")
+    drop(second)
+
+    let writer = sync.RwLock.new(String.from("one"))
+    var w = writer.try_write().expect("writer")
+    drop(writer)
+    (*w).push_str(" writer")
+    assert((*w).as_str() == "one writer")
+    drop(w)
+
+    let sem = sync.Semaphore.new(2)
+    let a = sem.acquire()
+    let b = sem.try_acquire().expect("second permit")
+    drop(sem)
+    drop(a)
+    drop(b)
+
+async fn main():
+    sync_guards()
+
+    # The unpolled lock future must retain the payload, then transfer
+    # that ownership to the guard when it is polled.
+    let lock = task.AsyncMutex.new(String.from("future"))
+    let pending = lock.lock()
+    drop(lock)
+    await task.yield_now()
+    var g = await pending
+    (*g).push_str(" held")
+    await task.yield_now()
+    assert((*g).as_str() == "future held")
+    drop(g)
+
+    # Cancellation of a queued waiter leaves the current guard alive.
+    let second = task.AsyncMutex.new(String.from("retained"))
+    let held = second.try_lock().expect("guard")
+    let queued = second.lock()
+    drop(second)
+    match await task.timeout_ms(5, queued):
+        case Err(task.TimeoutError.Elapsed):
+            pass
+        case Ok(_):
+            panic("waiter bypassed held guard")
+    assert((*held).as_str() == "retained")
+    drop(held)
+
+    let never_polled = task.AsyncMutex.new(String.from("unpolled"))
+    let abandoned = never_polled.lock()
+    drop(never_polled)
+    drop(abandoned)

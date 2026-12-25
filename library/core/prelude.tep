@@ -43,12 +43,20 @@ pub trait Ord:
 pub trait Hash:
     fn hash(&self) -> usize
 
+pub trait Clone:
+    fn clone(&self) -> Self
+
 pub struct RangeIter[T]:
     current: T
     end: T
 
 pub struct SliceIter['a, T]:
     slice: &'a [T]
+    index: usize
+    end: usize
+
+pub struct SliceIterMut['a, T]:
+    data: *mut T
     index: usize
     end: usize
 
@@ -126,6 +134,47 @@ pub struct StepBy[I, T]:
 
 pub struct Copied[I, T]:
     iter: I
+
+pub struct Cloned[I, T]:
+    iter: I
+
+pub struct Peekable[I, T]:
+    iter: I
+    peeked: Option[Option[T]]
+
+pub struct Cycle[I, T]:
+    orig: I
+    iter: I
+
+pub struct Fuse[I, T]:
+    iter: I
+    done: bool
+
+pub struct Intersperse[I, T]:
+    iter: I
+    separator: T
+    next_item: Option[T]
+    need_sep: bool
+
+pub struct MapWhile[I, F, T, U]:
+    iter: I
+    func: F
+    done: bool
+
+pub struct Scan[I, St, F, T, U]:
+    iter: I
+    state: St
+    func: F
+
+pub struct Chunks['a, T]:
+    slice: &'a [T]
+    size: usize
+    index: usize
+
+pub struct Windows['a, T]:
+    slice: &'a [T]
+    size: usize
+    index: usize
 
 pub enum AllocError:
     AllocationFailed

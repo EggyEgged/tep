@@ -59,8 +59,11 @@ The identifiers below are permanent proposed fixture names. A negative test shou
 | E02 | Ignore a result-returning expression | E0330 |
 | U01 | Raw pointer dereference in safe context | E0601 |
 | U02 | Pass a native vector in an imported signature | E0610 |
-| C01 | Move a local reference-counted owner into a thread | E0501 for `Send` |
-| C02 | Return a view protected by an expired lock guard | E0411 |
+| C01 | Require `Send` for a user-defined `Rc` containing a mutable raw pointer | E0505 |
+| C02 | Require `Send` for a record containing a const raw pointer | E0505 |
+| C03 | Pass a borrowing closure to a callable requiring `'static` | E0411 |
+| C04 | Implement the compiler-derived `Send` trait manually | E0501 |
+| C05 | Dereference a user record named `MutexGuard` | E0301 |
 | B01 | Use `Vec` in a core-only target | E0701 |
 | B02 | Frozen build after a requirement changes incompatibly | P0102 with unmodified lockfile |
 | B03 | Edit a generic body without changing its public signature | Rebuild the affected specialization |
@@ -143,3 +146,29 @@ at four stages of a hash table resize. The host fixture covers byte/text
 distinctions, invalid UTF-8, EOF, multi-chunk Unicode lines, seek, directory
 cleanup, argument passing and clocks. Sanitizers cover executed paths only.
 Results and remaining gaps are tracked in [PROGRESS.md](../../PROGRESS.md).
+
+## Reproducing the 0.4 development checks
+
+From the repository root on x86-64 Linux with LLVM tools, SQLite and OpenSSL installed, run the following commands. Use a host with a functional Clang ThreadSanitizer runtime for the last concurrency mode.
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --locked
+cargo build --release --locked
+cargo test --workspace --locked
+cargo test --workspace --release --locked
+python3 scripts/differential.py
+./scripts/sanitize.sh
+python3 scripts/concurrency.py --tsan
+python3 scripts/apps.py
+python3 scripts/apps.py --release
+python3 scripts/apps.py --sanitize
+./scripts/freestanding.sh
+driver="$PWD/target/debug/tep"
+(cd examples/scores && "$driver" test --frozen && "$driver" run --frozen && "$driver" doc --frozen)
+```
+
+The workspace includes independent C ABI harnesses and local CA tests for synchronous and asynchronous clients. The differential runner compares exit status, stdout and stderr of each top-level example. The [native suite](../../scripts/concurrency.py) builds the concurrency examples and [regressions](../../tests/concurrency) under deadlines. It verifies LLVM IR, instruments generated functions and the C runtime, and inspects three synchronous executables with `nm`. Without `--tsan` it still runs both native profiles and ASan/UBSan. Count each program once per suite. The basic async example appears in both suites.
+
+The concurrency fixtures coordinate selected interleavings with barriers, channels and explicit notifications. They are finite schedules. A passing run cannot exclude all data races, deadlocks, starvation or cleanup errors. The [application suite](../../scripts/apps.py) builds isolated executables and exercises real loopback clients, subprocesses, the renderer and SQLite rollback and persistence.

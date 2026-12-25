@@ -154,6 +154,7 @@ impl Parser<'_> {
             }
         } else {
             let unsafe_ = context != Context::Trait && self.eat("unsafe");
+            let async_ = context != Context::Trait && self.eat("async");
             let abi = if context == Context::Module && self.eat("extern") {
                 Some(
                     self.take(Kind::Text, "a calling convention")?
@@ -163,6 +164,13 @@ impl Parser<'_> {
             } else {
                 None
             };
+            if async_ && (unsafe_ || abi.is_some()) {
+                return Err(Diagnostic::new(
+                    "E0103",
+                    start,
+                    "async functions cannot be unsafe or extern",
+                ));
+            }
             if !self.eat("fn") {
                 return Err(self.expected("a declaration"));
             }
@@ -210,6 +218,7 @@ impl Parser<'_> {
                 output,
                 body,
                 unsafe_,
+                async_,
                 abi,
             })
         };
@@ -261,7 +270,12 @@ impl Parser<'_> {
                 let name = p.name()?;
                 if p.eat(":") {
                     loop {
-                        bounds.push(p.ty_path()?);
+                        if p.is(Kind::Life) {
+                            let t = p.bump();
+                            bounds.push(Type::new(TypeKind::Lifetime(t.raw.clone()), t.span));
+                        } else {
+                            bounds.push(p.ty_path()?);
+                        }
                         if !p.eat("+") {
                             break;
                         }

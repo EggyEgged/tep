@@ -1,0 +1,73 @@
+import std.sync
+import std.task
+
+async fn compute(id: i32, delay_ms: u64) -> i32:
+    await task.sleep_ms(delay_ms)
+    await task.yield_now()
+    return id * 10
+
+async fn bump_shared(shared: sync.Arc[task.AsyncMutex[i32]], steps: i32) -> i32:
+    for _ in 0..steps:
+        var guard = await (*shared).lock()
+        let prev = *guard
+        # Guard stays locked safely across suspension points.
+        await task.yield_now()
+        *guard = prev + 1
+        drop(guard)
+    return steps
+
+async fn demo_current_thread() -> i32:
+    let (a, b) = await task.join(compute(2, 5), compute(4, 10))
+    assert(a == 20)
+    assert(b == 40)
+
+    var futs: Vec[task.Future[i32]] = Vec.new()
+    futs.push(compute(1, 5))
+    futs.push(compute(3, 1))
+    futs.push(compute(5, 3))
+    let results = await task.join_all(futs)
+    assert(results.len() == 3)
+    assert(results[0] == 10)
+    assert(results[1] == 30)
+    assert(results[2] == 50)
+
+    await task.sleep_ns(100000)
+    return a + b + results[0] + results[1] + results[2]
+
+async fn demo_multi_thread() -> i32:
+    let shared: sync.Arc[task.AsyncMutex[i32]] = sync.Arc.new(task.AsyncMutex.new(0))
+    match (*shared).try_lock():
+        case Some(mut_g):
+            assert(*mut_g == 0)
+            drop(mut_g)
+        case None:
+            panic("expected uncontended try_lock to succeed")
+
+    var handles: Vec[task.Task[i32]] = Vec.new()
+    for _ in 0..4:
+        let s = shared.clone()
+        handles.push(task.spawn(bump_shared(s, 25)))
+
+    var finished_steps = 0
+    for h in handles:
+        finished_steps += await h.join()
+
+    let final_guard = await (*shared).lock()
+    let total = *final_guard
+    drop(final_guard)
+    assert(finished_steps == 100)
+    assert(total == 100)
+    return total
+
+fn main():
+    let ct = task.Runtime.current_thread()
+    let ct_sum = ct.block_on(demo_current_thread())
+    assert(ct_sum == 150)
+    ct.shutdown()
+
+    let mt = task.Runtime.multi_thread(4)
+    let mt_total = mt.block_on(demo_multi_thread())
+    assert(mt_total == 100)
+    mt.shutdown()
+
+    print("async_runtime ok")

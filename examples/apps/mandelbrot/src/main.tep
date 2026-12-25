@@ -1,0 +1,363 @@
+import std.env
+import std.fs
+import std.io
+import std.par
+
+const X_MIN: f64 = -2.0
+
+const X_MAX: f64 = 1.0
+
+const Y_MIN: f64 = -1.2
+
+const Y_MAX: f64 = 1.2
+
+struct Config:
+    width: usize
+    height: usize
+    max_iter: usize
+    workers: usize
+    out: Option[String]
+
+struct RowBuf:
+    y: usize
+    rgb: Vec[u8]
+
+fn escape_iterations(cr: f64, ci: f64, max_iter: usize) -> usize:
+    var zr = 0.0
+    var zi = 0.0
+    var iter: usize = 0
+    while iter < max_iter:
+        let zr2 = zr * zr
+        let zi2 = zi * zi
+        if zr2 + zi2 > 4.0:
+            return iter
+        zi = 2.0 * zr * zi + ci
+        zr = zr2 - zi2 + cr
+        iter += 1
+    return max_iter
+
+fn color_for_iter(iter: usize, max_iter: usize) -> (u8, u8, u8):
+    if iter >= max_iter:
+        return (0, 0, 0)
+        # Deterministic 4-band integer palette (strictly non-black for escaped pixels).
+    let band = (iter * 8) % 256
+    let seg = band / 64
+    let t = (band % 64) * 4
+    var r: usize = 0
+    var g: usize = 0
+    var b: usize = 0
+    if seg == 0:
+        r = 16 + t / 2
+        g = 32 + t
+        b = 128 + t / 2
+    elif seg == 1:
+        r = 144 + t / 2
+        g = 240 - t / 2
+        b = 255 - t
+    elif seg == 2:
+        r = 255 - t / 2
+        g = 112 + t / 2
+        b = 24 + t
+    else:
+        r = 128 - t / 2
+        g = 240 - t
+        b = 255 - t / 2
+    if r > 255:
+        r = 255
+    if g > 255:
+        g = 255
+    if b > 255:
+        b = 255
+    if r == 0 and g == 0 and b == 0:
+        b = 16
+    return (r.truncate_u8(), g.truncate_u8(), b.truncate_u8())
+
+fn coord_for_pixel(index: usize, extent: usize, lo: f64, hi: f64, fallback: f64) -> f64:
+    if extent <= 1:
+        return fallback
+    return lo + (hi - lo) * index.to_f64() / (extent - 1).to_f64()
+
+fn render_chunk(chunk: &mut [RowBuf], width: usize, height: usize, max_iter: usize):
+    for row in chunk:
+        let ci = coord_for_pixel(row.y, height, Y_MIN, Y_MAX, 0.0)
+        row.rgb.clear()
+        row.rgb.reserve(width * 3)
+        for x in 0..width:
+            let cr = coord_for_pixel(x, width, X_MIN, X_MAX, -0.5)
+            let it = escape_iterations(cr, ci, max_iter)
+            let (r, g, b) = color_for_iter(it, max_iter)
+            row.rgb.push(r)
+            row.rgb.push(g)
+            row.rgb.push(b)
+
+fn push_usize_bytes(out: &mut Vec[u8], value: usize):
+    if value == 0:
+        out.push(48)
+        return
+    var n = value
+    var digits: Vec[u8] = []
+    while n > 0:
+        digits.push((48 + (n % 10)).truncate_u8())
+        n /= 10
+    var i = digits.len()
+    while i > 0:
+        i -= 1
+        out.push(digits[i])
+
+fn push_u8_bytes(out: &mut Vec[u8], value: u8):
+    push_usize_bytes(out, value.truncate_usize())
+
+fn render_ppm(
+    width: usize,
+    height: usize,
+    max_iter: usize,
+    workers: usize
+) -> Result[
+    String,
+    String
+]:
+    if width == 0 or height == 0:
+        return Err(String.from("width and height must be greater than 0"))
+    if max_iter == 0:
+        return Err(String.from("max-iter must be greater than 0"))
+    let pool = match par.ParPool.new(workers):
+        case Ok(p):
+            p
+        case Err(err):
+            return Err(f"failed to create parallel pool: {err.message()}")
+    let active = pool.threads()
+    var rows: Vec[RowBuf] = Vec.with_capacity(height)
+    for y in 0..height:
+        rows.push(RowBuf(y=y, rgb=[]))
+    var chunk_size: usize = 1
+    let target_chunks = active * 4
+    if height > target_chunks and target_chunks > 0:
+        chunk_size = (height + target_chunks - 1) / target_chunks
+    let w = width
+    let h = height
+    let mi = max_iter
+    pool.install(|| par.chunks_mut(&mut rows, chunk_size, |chunk| render_chunk(chunk, w, h, mi)))
+    pool.shutdown()
+
+    var out: Vec[u8] = Vec.with_capacity(32 + width * height * 12)
+    let header = f"P3\n{width} {height}\n255\n"
+    for b in header.bytes():
+        out.push(*b)
+    for row in &rows:
+        for x in 0..width:
+            if x > 0:
+                out.push(32)
+            let base = x * 3
+            push_u8_bytes(&mut out, row.rgb[base])
+            out.push(32)
+            push_u8_bytes(&mut out, row.rgb[base + 1])
+            out.push(32)
+            push_u8_bytes(&mut out, row.rgb[base + 2])
+        out.push(10)
+    return Ok(String.from_utf8(out).expect("valid ASCII PPM"))
+
+fn fnv1a_64(bytes: &[u8]) -> u64:
+    var hash: u64 = 14695981039346656037
+    for b in bytes:
+        hash = hash ^ (*b).truncate_u64()
+        hash = hash.wrapping_mul(1099511628211)
+    return hash
+
+fn parse_positive_usize(raw: &str, flag: &str) -> Result[usize, String]:
+    match raw.parse_usize():
+        case Ok(n):
+            if n == 0:
+                return Err(f"{flag} must be greater than 0")
+            return Ok(n)
+        case Err(_):
+            return Err(f"invalid value for {flag}: {raw}")
+
+fn parse_args(args: &Vec[String]) -> Result[Option[Config], String]:
+    var width: usize = 64
+    var height: usize = 48
+    var max_iter: usize = 100
+    var workers: usize = 0
+    var out: Option[String] = None
+    var i: usize = 1
+    while i < args.len():
+        let arg = args[i].as_str()
+        if arg == "-h" or arg == "--help":
+            return Ok(None)
+        if arg == "--width":
+            if i + 1 >= args.len():
+                return Err(String.from("missing value for --width"))
+            width = parse_positive_usize(args[i + 1].as_str(), "--width")?
+            i += 2
+            continue
+        if arg.starts_with("--width="):
+            let val = arg.get_range(8..arg.len()).expect("width suffix")
+            width = parse_positive_usize(val, "--width")?
+            i += 1
+            continue
+        if arg == "--height":
+            if i + 1 >= args.len():
+                return Err(String.from("missing value for --height"))
+            height = parse_positive_usize(args[i + 1].as_str(), "--height")?
+            i += 2
+            continue
+        if arg.starts_with("--height="):
+            let val = arg.get_range(9..arg.len()).expect("height suffix")
+            height = parse_positive_usize(val, "--height")?
+            i += 1
+            continue
+        if arg == "--max-iter":
+            if i + 1 >= args.len():
+                return Err(String.from("missing value for --max-iter"))
+            max_iter = parse_positive_usize(args[i + 1].as_str(), "--max-iter")?
+            i += 2
+            continue
+        if arg.starts_with("--max-iter="):
+            let val = arg.get_range(11..arg.len()).expect("max-iter suffix")
+            max_iter = parse_positive_usize(val, "--max-iter")?
+            i += 1
+            continue
+        if arg == "--workers":
+            if i + 1 >= args.len():
+                return Err(String.from("missing value for --workers"))
+            workers = parse_positive_usize(args[i + 1].as_str(), "--workers")?
+            i += 2
+            continue
+        if arg.starts_with("--workers="):
+            let val = arg.get_range(10..arg.len()).expect("workers suffix")
+            workers = parse_positive_usize(val, "--workers")?
+            i += 1
+            continue
+        if arg == "--out":
+            if i + 1 >= args.len():
+                return Err(String.from("missing value for --out"))
+            if args[i + 1].is_empty():
+                return Err(String.from("--out must not be empty"))
+            out = Some(args[i + 1].clone())
+            i += 2
+            continue
+        if arg.starts_with("--out="):
+            let val = arg.get_range(6..arg.len()).expect("out suffix")
+            if val.is_empty():
+                return Err(String.from("--out must not be empty"))
+            out = Some(String.from(val))
+            i += 1
+            continue
+        return Err(f"unknown option: {arg}")
+    return Ok(Some(Config(
+                width=width,
+                height=height,
+                max_iter=max_iter,
+                workers=workers,
+                out=out,
+            )))
+
+fn write_usage():
+    print("usage: mandelbrot [--width W] [--height H] [--max-iter M] [--workers N] [--out <path>]")
+
+fn write_output(path: &str, text: &str) -> Result[(), io.Error]:
+    let file = fs.create(path)?
+    var writer = io.BufWriter.new(file)
+    writer.write_str(text)?
+    let raw = writer.into_inner()?
+    raw.close()?
+    return Ok(())
+
+fn main() -> i32:
+    let args = match env.args():
+        case Ok(a):
+            a
+        case Err(err):
+            eprint(f"error: {err}")
+            return 1
+    let cfg = match parse_args(&args):
+        case Ok(Some(c)):
+            c
+        case Ok(None):
+            write_usage()
+            return 0
+        case Err(msg):
+            eprint(f"error: {msg}")
+            return 1
+    let ppm = match render_ppm(cfg.width, cfg.height, cfg.max_iter, cfg.workers):
+        case Ok(text):
+            text
+        case Err(msg):
+            eprint(f"error: {msg}")
+            return 1
+    match &cfg.out:
+        case Some(path):
+            match write_output(path, &ppm):
+                case Ok(_):
+                    return 0
+                case Err(err):
+                    eprint(f"error: {path}: {err}")
+                    return 1
+        case None:
+            for line in ppm.lines():
+                print(line)
+            return 0
+
+fn parse_ppm_pixels(ppm: &str) -> (usize, usize, usize, Vec[usize]):
+    var tokens: Vec[String] = []
+    for line in ppm.lines():
+        for tok in line.split_whitespace():
+            tokens.push(String.from(tok))
+    assert(tokens[0].as_str() == "P3")
+    let w = tokens[1].as_str().parse_usize().expect("width")
+    let h = tokens[2].as_str().parse_usize().expect("height")
+    let max_val = tokens[3].as_str().parse_usize().expect("max_val")
+    var nums: Vec[usize] = []
+    for i in 4..tokens.len():
+        let v = tokens[i].as_str().parse_usize().expect("channel")
+        assert(v <= 255)
+        nums.push(v)
+    return (w, h, max_val, nums)
+
+test "ppm header and dimensions":
+    let ppm = render_ppm(16, 12, 50, 2).expect("render")
+    assert(ppm.starts_with("P3\n16 12\n255\n"))
+    let (w, h, max_val, nums) = parse_ppm_pixels(&ppm)
+    assert(w == 16 and h == 12 and max_val == 255)
+    assert(nums.len() == 16 * 12 * 3)
+
+test "inside set black and outside set non-black":
+    assert(escape_iterations(0.0, 0.0, 100) == 100)
+    let (ir, ig, ib) = color_for_iter(100, 100)
+    assert(ir == 0 and ig == 0 and ib == 0)
+    assert(escape_iterations(-2.0, -1.2, 100) < 100)
+    let (er, eg, eb) = color_for_iter(escape_iterations(-2.0, -1.2, 100), 100)
+    assert(er > 0 or eg > 0 or eb > 0)
+
+    let ppm = render_ppm(64, 48, 100, 2).expect("render")
+    let (w, _, _, nums) = parse_ppm_pixels(&ppm)
+    # Corner (0, 0) corresponds to (-2.0, -1.2), strictly outside the set.
+    assert(nums[0] > 0 or nums[1] > 0 or nums[2] > 0)
+    # Pixel (32, 24) maps near (-0.476, 0.026), inside the main cardioid.
+    let inside = (24 * w + 32) * 3
+    assert(nums[inside] == 0 and nums[inside + 1] == 0 and nums[inside + 2] == 0)
+
+test "deterministic output workers 1 vs 4":
+    let p1 = render_ppm(32, 24, 64, 1).expect("workers 1")
+    let p4 = render_ppm(32, 24, 64, 4).expect("workers 4")
+    assert(p1.as_str() == p4.as_str())
+    assert(fnv1a_64(p1.bytes()) == fnv1a_64(p4.bytes()))
+
+test "checksum stability":
+    let ppm = render_ppm(16, 12, 50, 2).expect("render")
+    let sum1 = fnv1a_64(ppm.bytes())
+    let sum2 = fnv1a_64(render_ppm(16, 12, 50, 1).expect("render 1").bytes())
+    assert(sum1 == sum2)
+    assert(sum1 != 0)
+
+test "invalid dimensions and workers rejected":
+    assert(render_ppm(0, 10, 50, 1).is_err())
+    assert(render_ppm(10, 0, 50, 1).is_err())
+    assert(render_ppm(10, 10, 0, 1).is_err())
+    let bad_w = [String.from("mandelbrot"), String.from("--width"), String.from("0")]
+    assert(parse_args(&bad_w).is_err())
+    let bad_h = [String.from("mandelbrot"), String.from("--height"), String.from("-5")]
+    assert(parse_args(&bad_h).is_err())
+    let bad_p = [String.from("mandelbrot"), String.from("--workers"), String.from("0")]
+    assert(parse_args(&bad_p).is_err())
+    let bad_m = [String.from("mandelbrot"), String.from("--max-iter"), String.from("0")]
+    assert(parse_args(&bad_m).is_err())

@@ -187,3 +187,145 @@ impl UdpSocket:
         if fd == u64.MAX:
             return Ok(())
         return host.close(fd)
+
+# ---------------------------------------------------------------------------
+# Non-blocking epoll-driven async TCP and UDP sockets
+# ---------------------------------------------------------------------------
+
+## Non-blocking TCP listener driven by the active async runtime's epoll reactor.
+pub struct AsyncTcpListener:
+    fd: u64
+
+## Non-blocking TCP stream driven by the active async runtime's epoll reactor.
+pub struct AsyncTcpStream:
+    fd: u64
+
+## Non-blocking UDP socket driven by the active async runtime's epoll reactor.
+pub struct AsyncUdpSocket:
+    fd: u64
+
+fn release_async(fd: u64):
+    if fd == u64.MAX:
+        return
+    match aio.fd_close(fd):
+        case Err(error):
+            eprint(error)
+        case Ok(_):
+            pass
+
+impl Drop for AsyncTcpListener:
+    fn drop(&mut self):
+        release_async(self.fd)
+
+impl Drop for AsyncTcpStream:
+    fn drop(&mut self):
+        release_async(self.fd)
+
+impl Drop for AsyncUdpSocket:
+    fn drop(&mut self):
+        release_async(self.fd)
+
+impl AsyncTcpListener:
+    ## Bind a non-blocking TCP listener with SO_REUSEADDR and a listen backlog of 128.
+    pub fn bind(address: &str, port: u64) -> task.Future[Result[AsyncTcpListener, IoError]]:
+        return aio.tcp_listen(address, port)
+
+    ## Return the bound local port.
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return host.port(self.fd)
+
+    ## Return the bound local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return host.local_addr(self.fd)
+
+    ## Asynchronously accept an incoming non-blocking TCP connection.
+    pub fn accept(&self) -> task.Future[Result[AsyncTcpStream, IoError]]:
+        return aio.tcp_accept(self.fd)
+
+    ## Deregister from the reactor (if active) and close the listener explicitly.
+    pub fn close(self) -> Result[(), IoError]:
+        var listener = self
+        let fd = listener.fd
+        listener.fd = u64.MAX
+        if fd == u64.MAX:
+            return Ok(())
+        return aio.fd_close(fd)
+
+impl AsyncTcpStream:
+    ## Asynchronously open a non-blocking TCP connection to `address:port`.
+    pub fn connect(address: &str, port: u64) -> task.Future[Result[AsyncTcpStream, IoError]]:
+        return aio.tcp_connect(address, port)
+
+    ## Enable or disable TCP_NODELAY (Nagle's algorithm).
+    pub fn set_nodelay(&self, enabled: bool) -> Result[(), IoError]:
+        var flag: u64 = 0
+        if enabled:
+            flag = 1
+        return host.nodelay(self.fd, flag)
+
+    ## Return the bound local port.
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return host.port(self.fd)
+
+    ## Return the local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return host.local_addr(self.fd)
+
+    ## Return the remote peer socket address as `ip:port` or `[ipv6]:port`.
+    pub fn peer_addr(&self) -> Result[String, IoError]:
+        return host.peer_addr(self.fd)
+
+    ## Asynchronously read up to `limit` bytes; an empty Vec signals EOF.
+    pub fn read(&mut self, limit: usize) -> task.Future[Result[Vec[u8], IoError]]:
+        return aio.tcp_read(self.fd, limit)
+
+    ## Asynchronously write all bytes in `data` (copied eagerly into the future state).
+    pub fn write_all(&mut self, data: &[u8]) -> task.Future[Result[(), IoError]]:
+        return aio.tcp_write_all(self.fd, data)
+
+    ## Asynchronously read HTTP headers up to `\r\n\r\n` without consuming trailing body bytes.
+    pub fn read_headers(&mut self, limit: usize) -> task.Future[Result[String, IoError]]:
+        return aio.tcp_read_headers(self.fd, limit)
+
+    ## Asynchronously shut down both directions of the TCP stream.
+    pub fn shutdown(&mut self) -> task.Future[Result[(), IoError]]:
+        return aio.tcp_shutdown(self.fd)
+
+    ## Deregister from the reactor (if active) and close the stream explicitly.
+    pub fn close(self) -> Result[(), IoError]:
+        var stream = self
+        let fd = stream.fd
+        stream.fd = u64.MAX
+        if fd == u64.MAX:
+            return Ok(())
+        return aio.fd_close(fd)
+
+impl AsyncUdpSocket:
+    ## Bind a non-blocking UDP socket to `address:port`.
+    pub fn bind(address: &str, port: u64) -> task.Future[Result[AsyncUdpSocket, IoError]]:
+        return aio.udp_bind(address, port)
+
+    ## Return the bound local port.
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return host.port(self.fd)
+
+    ## Return the bound local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return host.local_addr(self.fd)
+
+    ## Asynchronously send a UDP datagram to `address:port` (data and host copied eagerly).
+    pub fn send_to(&self, data: &[u8], address: &str, port: u64) -> task.Future[Result[(), IoError]]:
+        return aio.udp_send_to(self.fd, data, address, port)
+
+    ## Asynchronously receive a single UDP datagram along with `(bytes, addr, port)`.
+    pub fn recv_from(&mut self, limit: usize) -> task.Future[Result[(Vec[u8], String, u64), IoError]]:
+        return aio.udp_recv_from(self.fd, limit)
+
+    ## Deregister from the reactor (if active) and close the UDP socket explicitly.
+    pub fn close(self) -> Result[(), IoError]:
+        var socket = self
+        let fd = socket.fd
+        socket.fd = u64.MAX
+        if fd == u64.MAX:
+            return Ok(())
+        return aio.fd_close(fd)

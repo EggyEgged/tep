@@ -194,5 +194,20 @@ These loans conservatively accumulate until the owner stops being used.
 The implementation rejects reference insertion through an external vector,
 reference-bearing replacement through indirection, generic exclusive reference
 arguments, and several nested lifetime combinations. See the
-[open safety work](../../PROGRESS.md#known-limitations-and-blockers) before
+[open safety work](../../PROGRESS.md#remaining-limitations) before
 relying on this experimental checker.
+
+## Threads and suspension
+
+Moving a closure transfers its captured values, including the obligations of
+any references it contains. An owned worker requires transferable captures
+and a transferable result with no short-lived borrows. A [scoped worker](../systems/concurrency.md)
+can borrow from outside its scope. Its handle preserves those loans and
+joins on drop.
+
+Calling an async function stores its arguments before the first poll.
+A future that borrows an owner keeps the loan live while the future can
+still use it, even if the eventual result is an integer. Await or drop the
+future before destroying that owner. A borrowed result can extend the loan
+further. The [async guide](../systems/async.md) explains frame stability,
+spawn restrictions and cancellation.

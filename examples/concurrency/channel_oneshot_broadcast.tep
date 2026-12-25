@@ -1,0 +1,168 @@
+import std.channel
+import std.sync
+import std.thread
+
+fn oneshot_worker(tx: channel.OneshotSender[String]):
+    thread.sleep_ms(10)
+    tx.send(String.from("oneshot-value")).expect("oneshot send")
+
+fn broadcast_worker(rx_in: channel.BroadcastReceiver[sync.Arc[String]]) -> usize:
+    var rx = rx_in
+    var seen: usize = 0
+    while true:
+        match rx.recv():
+            case Ok(msg):
+                assert((*msg).len() > 0)
+                seen += 1
+            case Err(channel.BroadcastRecvError.Closed):
+                return seen
+            case Err(channel.BroadcastRecvError.Lagged(_)):
+                pass
+    return seen
+
+fn broadcast_delayed_sender(tx: channel.BroadcastSender[sync.Arc[String]]):
+    thread.sleep_ms(15)
+    match tx.send(sync.Arc.new(String.from("later"))):
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+
+fn main():
+    # 1. Oneshot send/recv across a thread, plus try_recv and timeout checks.
+    let (
+        otx,
+        orx_raw
+    ): (
+        channel.OneshotSender[String],
+        channel.OneshotReceiver[String]
+    ) = channel.oneshot(
+    )
+    var orx = orx_raw
+    match orx.try_recv():
+        case Ok(_):
+            panic("expected Empty")
+        case Err(channel.TryRecvError.Empty):
+            pass
+        case Err(channel.TryRecvError.Disconnected):
+            panic("unexpected Disconnected")
+    match orx.recv_timeout_ms(10):
+        case Ok(_):
+            panic("expected Timeout")
+        case Err(channel.RecvTimeoutError.Timeout):
+            pass
+        case Err(channel.RecvTimeoutError.Disconnected):
+            panic("unexpected Disconnected")
+    let ot = thread.spawn(move || oneshot_worker(otx)).expect("spawn oneshot")
+    let oval = orx.recv().expect("oneshot recv")
+    ot.join()
+    assert(oval.as_str() == "oneshot-value")
+
+    # 2. Oneshot dropped-receiver recovers exact owned String.
+    let (
+        dtx,
+        drx
+    ): (
+        channel.OneshotSender[String],
+        channel.OneshotReceiver[String]
+    ) = channel.oneshot(
+    )
+    drop(drx)
+    let kept = match dtx.send(String.from("kept-oneshot")):
+        case Ok(_):
+            panic("expected Disconnected")
+        case Err(err):
+            err.into_inner()
+    assert(kept.as_str() == "kept-oneshot")
+
+    # 3. Oneshot dropped-sender yields Disconnected.
+    let (
+        stx,
+        srx
+    ): (
+        channel.OneshotSender[i32],
+        channel.OneshotReceiver[i32]
+    ) = channel.oneshot(
+    )
+    drop(stx)
+    match srx.recv():
+        case Ok(_):
+            panic("expected Disconnected")
+        case Err(_):
+            pass
+
+            # 4. Broadcast multi-subscriber + Lagged overrun + drain after last sender drops.
+    let (
+        btx,
+        brx1_raw
+    ): (
+        channel.BroadcastSender[sync.Arc[String]],
+        channel.BroadcastReceiver[sync.Arc[String]]
+    ) = channel.broadcast(
+        4
+    )
+    var brx1 = brx1_raw
+    var brx2 = btx.subscribe()
+    assert(btx.receiver_count() == 2)
+    let btx2 = btx.clone()
+
+    for i in 0..7:
+        let sent_to = btx.send(sync.Arc.new(f"msg-{i}")).expect("broadcast send")
+        assert(sent_to == 2)
+
+    match brx1.recv():
+        case Err(channel.BroadcastRecvError.Lagged(skipped)):
+            assert(skipped == 3)
+        case _:
+            panic("expected Lagged(3)")
+    for i in 3..7:
+        let msg = brx1.recv().expect("brx1 recv")
+        assert((*msg).as_str() == f"msg-{i}".as_str())
+
+        # Slow subscriber drains via recv after both senders drop.
+    drop(btx)
+    let btx_last = btx2.clone()
+    let delayed = thread.spawn(move || broadcast_delayed_sender(btx_last)).expect("spawn bcast")
+    drop(btx2)
+    match brx1.try_recv():
+        case Ok(_):
+            panic("expected Empty before delayed send")
+        case Err(channel.TryRecvError.Empty):
+            pass
+        case Err(channel.TryRecvError.Disconnected):
+            panic("unexpected Disconnected while worker holds sender")
+    assert((*brx1.recv_timeout_ms(500).expect("timeout recv")).as_str() == "later")
+    delayed.join()
+    match brx1.recv():
+        case Err(channel.BroadcastRecvError.Closed):
+            pass
+        case _:
+            panic("expected Closed after last sender dropped")
+
+            # Worker receiver observes lagged overrun then closes cleanly.
+    let bw = thread.spawn(move || broadcast_worker(brx2)).expect("spawn bcast worker")
+    let observed = bw.join()
+    assert(observed == 4)
+
+    # Send with zero receivers recovers owned Arc[String].
+    let (
+        ztx,
+        zrx
+    ): (
+        channel.BroadcastSender[sync.Arc[String]],
+        channel.BroadcastReceiver[sync.Arc[String]]
+    ) = channel.broadcast(
+        2
+    )
+    drop(zrx)
+    assert(ztx.receiver_count() == 0)
+    let zkept = match ztx.send(sync.Arc.new(String.from("nobody-listening"))):
+        case Ok(_):
+            panic("expected Disconnected")
+        case Err(err):
+            err.into_inner()
+    assert((*zkept).as_str() == "nobody-listening")
+
+    print(oval)
+    print(kept)
+    print(observed)

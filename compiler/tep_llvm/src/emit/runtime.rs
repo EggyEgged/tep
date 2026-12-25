@@ -80,6 +80,21 @@ impl Emitter<'_> {
         if let Builtin::Host(symbol) = op {
             return Ok(self.host_call(body, out, symbol, args));
         }
+        if let Builtin::Thread(thread_op) = op {
+            return self.thread_builtin(body, out, thread_op, args, span);
+        }
+        if let Builtin::Sync(sync_op) = op {
+            return self.sync_op(body, out, sync_op, args, span);
+        }
+        if let Builtin::Channel(chan_op) = op {
+            return self.channel_op(body, out, chan_op, args, span);
+        }
+        if let Builtin::Async(async_op) = op {
+            return self.async_op(body, out, async_op, args, span);
+        }
+        if let Builtin::Par(par_op) = op {
+            return self.par_builtin(body, out, par_op, args, span);
+        }
         let value = self.load(body, args[0]);
         match op {
             Builtin::PtrFromRef => return Ok(value),
@@ -373,6 +388,156 @@ impl Emitter<'_> {
             Builtin::Saturating(op) => {
                 let b = self.load(body, args[1]);
                 return self.saturating(out, op, &value, &b);
+            }
+            Builtin::StringTruncate => {
+                let new_len = self.load(body, args[1]);
+                let buf_ty = self.ty(&Ty::string());
+                let view = self.reg(format!("load {{ ptr, i64 }}, ptr {value}"));
+                let (data, len) = self.view(&view);
+                let shrink = self.reg(format!("icmp ult i64 {new_len}, {len}"));
+                let id = self.id();
+                self.line(format!(
+                    "  br i1 {shrink}, label %st_chk{id}, label %st_done{id}"
+                ));
+                self.line(format!("st_chk{id}:"));
+                let bp = self.reg(format!("getelementptr i8, ptr {data}, i64 {new_len}"));
+                let b = self.reg(format!("load i8, ptr {bp}"));
+                let masked = self.reg(format!("and i8 {b}, -64"));
+                let is_cont = self.reg(format!("icmp eq i8 {masked}, -128"));
+                self.guard(&is_cont, span, "truncate index is not a UTF-8 boundary");
+                let len_ptr =
+                    self.reg(format!("getelementptr {buf_ty}, ptr {value}, i32 0, i32 1"));
+                self.line(format!("  store i64 {new_len}, ptr {len_ptr}"));
+                self.line(format!("  br label %st_done{id}"));
+                self.line(format!("st_done{id}:"));
+            }
+            Builtin::StringPop => {
+                let buf_ty = self.ty(&Ty::string());
+                let out_ty = self.ty(out);
+                let view = self.reg(format!("load {{ ptr, i64 }}, ptr {value}"));
+                let (data, len) = self.view(&view);
+                let nonempty = self.reg(format!("icmp ne i64 {len}, 0"));
+                let id = self.id();
+                self.line(format!(
+                    "  br i1 {nonempty}, label %sp_scan_pre{id}, label %sp_none{id}"
+                ));
+                self.line(format!("sp_scan_pre{id}:"));
+                let start_pos = self.reg(format!("sub i64 {len}, 1"));
+                self.line(format!("  br label %sp_scan{id}"));
+                self.line(format!("sp_scan{id}:"));
+                self.line(format!(
+                    "  %sp_pos{id} = phi i64 [ {start_pos}, %sp_scan_pre{id} ], [ %sp_prev{id}, %sp_back{id} ]"
+                ));
+                let bp = self.reg(format!("getelementptr i8, ptr {data}, i64 %sp_pos{id}"));
+                let b = self.reg(format!("load i8, ptr {bp}"));
+                let masked = self.reg(format!("and i8 {b}, -64"));
+                let is_cont = self.reg(format!("icmp eq i8 {masked}, -128"));
+                let gt0 = self.reg(format!("icmp ugt i64 %sp_pos{id}, 0"));
+                let keep_back = self.reg(format!("and i1 {is_cont}, {gt0}"));
+                self.line(format!(
+                    "  br i1 {keep_back}, label %sp_back{id}, label %sp_lead{id}"
+                ));
+                self.line(format!("sp_back{id}:"));
+                self.line(format!("  %sp_prev{id} = sub i64 %sp_pos{id}, 1"));
+                self.line(format!("  br label %sp_scan{id}"));
+                self.line(format!("sp_lead{id}:"));
+                let ch_len = self.reg(format!("sub i64 {len}, %sp_pos{id}"));
+                let invalid = self.reg(format!("icmp ugt i64 {ch_len}, 4"));
+                self.guard(&invalid, span, "invalid UTF-8 sequence in String.pop");
+                self.line(format!("  br label %sp_lead_ok{id}"));
+                self.line(format!("sp_lead_ok{id}:"));
+                let b0z = self.reg(format!("zext i8 {b} to i32"));
+                let is_ascii = self.reg(format!("icmp eq i64 {ch_len}, 1"));
+                let ch_len_m1 = self.reg(format!("sub i64 {ch_len}, 1"));
+                let sh_amt = self.reg(format!("trunc i64 {ch_len_m1} to i32"));
+                let mb_mask = self.reg(format!("lshr i32 63, {sh_amt}"));
+                let mask = self.reg(format!("select i1 {is_ascii}, i32 127, i32 {mb_mask}"));
+                let init_acc = self.reg(format!("and i32 {b0z}, {mask}"));
+                self.line(format!("  br label %sp_dec{id}"));
+                self.line(format!("sp_dec{id}:"));
+                self.line(format!(
+                    "  %sp_i{id} = phi i64 [ %sp_pos{id}, %sp_lead_ok{id} ], [ %sp_ni{id}, %sp_cont{id} ]"
+                ));
+                self.line(format!(
+                    "  %sp_acc{id} = phi i32 [ {init_acc}, %sp_lead_ok{id} ], [ %sp_nacc{id}, %sp_cont{id} ]"
+                ));
+                self.line(format!("  %sp_ni{id} = add i64 %sp_i{id}, 1"));
+                let more = self.reg(format!("icmp ult i64 %sp_ni{id}, {len}"));
+                self.line(format!(
+                    "  br i1 {more}, label %sp_cont{id}, label %sp_some{id}"
+                ));
+                self.line(format!("sp_cont{id}:"));
+                let cp = self.reg(format!("getelementptr i8, ptr {data}, i64 %sp_ni{id}"));
+                let cb = self.reg(format!("load i8, ptr {cp}"));
+                let cbz = self.reg(format!("zext i8 {cb} to i32"));
+                let low6 = self.reg(format!("and i32 {cbz}, 63"));
+                let shifted = self.reg(format!("shl i32 %sp_acc{id}, 6"));
+                self.line(format!("  %sp_nacc{id} = or i32 {shifted}, {low6}"));
+                self.line(format!("  br label %sp_dec{id}"));
+                self.line(format!("sp_some{id}:"));
+                let len_ptr =
+                    self.reg(format!("getelementptr {buf_ty}, ptr {value}, i32 0, i32 1"));
+                self.line(format!("  store i64 %sp_pos{id}, ptr {len_ptr}"));
+                let tagged = self.reg(format!("insertvalue {out_ty} zeroinitializer, i8 1, 0"));
+                let some_val = self.reg(format!(
+                    "insertvalue {out_ty} {tagged}, i32 %sp_acc{id}, 2, 0"
+                ));
+                self.line(format!("  br label %sp_done{id}"));
+                self.line(format!("sp_none{id}:"));
+                self.line(format!("  br label %sp_done{id}"));
+                self.line(format!("sp_done{id}:"));
+                return Ok(self.reg(format!(
+                    "phi {out_ty} [ {some_val}, %sp_some{id} ], [ zeroinitializer, %sp_none{id} ]"
+                )));
+            }
+            Builtin::SliceIterMutNew => {
+                let (data, len) = self.view(&value);
+                let ty = self.ty(out);
+                let a = self.reg(format!("insertvalue {ty} zeroinitializer, ptr {data}, 0"));
+                let b = self.reg(format!("insertvalue {ty} {a}, i64 0, 1"));
+                return Ok(self.reg(format!("insertvalue {ty} {b}, i64 {len}, 2")));
+            }
+            Builtin::SliceIterMutNext | Builtin::SliceIterMutNextBack => {
+                let Ty::Adt(_, elems) = out else {
+                    bail!("expected Option output for SliceIterMut")
+                };
+                let Ty::Ref(_, inner) = &elems[0] else {
+                    bail!("expected mutable reference item for SliceIterMut")
+                };
+                let elem_ty = self.ty(inner);
+                let cur_ty = "{ ptr, i64, i64 }";
+                let out_ty = self.ty(out);
+                let cur = self.reg(format!("load {cur_ty}, ptr {value}"));
+                let data = self.reg(format!("extractvalue {cur_ty} {cur}, 0"));
+                let start = self.reg(format!("extractvalue {cur_ty} {cur}, 1"));
+                let end = self.reg(format!("extractvalue {cur_ty} {cur}, 2"));
+                let has = self.reg(format!("icmp ult i64 {start}, {end}"));
+                let id = self.id();
+                self.line(format!(
+                    "  br i1 {has}, label %sim_some{id}, label %sim_none{id}"
+                ));
+                self.line(format!("sim_some{id}:"));
+                let idx = if *op == Builtin::SliceIterMutNext {
+                    let next = self.reg(format!("add i64 {start}, 1"));
+                    let p = self.reg(format!("getelementptr {cur_ty}, ptr {value}, i32 0, i32 1"));
+                    self.line(format!("  store i64 {next}, ptr {p}"));
+                    start
+                } else {
+                    let prev = self.reg(format!("sub i64 {end}, 1"));
+                    let p = self.reg(format!("getelementptr {cur_ty}, ptr {value}, i32 0, i32 2"));
+                    self.line(format!("  store i64 {prev}, ptr {p}"));
+                    prev
+                };
+                let addr = self.reg(format!("getelementptr {elem_ty}, ptr {data}, i64 {idx}"));
+                let tagged = self.reg(format!("insertvalue {out_ty} zeroinitializer, i8 1, 0"));
+                let some_val = self.reg(format!("insertvalue {out_ty} {tagged}, ptr {addr}, 2, 0"));
+                self.line(format!("  br label %sim_done{id}"));
+                self.line(format!("sim_none{id}:"));
+                self.line(format!("  br label %sim_done{id}"));
+                self.line(format!("sim_done{id}:"));
+                return Ok(self.reg(format!(
+                    "phi {out_ty} [ {some_val}, %sim_some{id} ], [ zeroinitializer, %sim_none{id} ]"
+                )));
             }
             _ => return self.allocation(body, out, op, args, &value, span),
         }

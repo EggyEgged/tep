@@ -22,7 +22,7 @@ fn main():
 
 This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
 
-**Status · Experimental compiler 0.3.0-dev.2, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+**Status · Experimental compiler 0.4.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
 
 ## Build and run
 
@@ -48,13 +48,19 @@ For an optimized compiler, run `cargo build --release --locked` and use
 working directory. The [compiler notes](IMPLEMENTATION.md) cover verification,
 the [byte benchmark](benchmarks/count/README.md), and the core-only link example.
 
-## Try the 0.3 development build
+## Try the 0.4 development build
 
 Build the driver and set PATH as above. Try a standalone program or run
-one of the [nine application packages](examples/apps/README.md) (including
+one of the [15 application packages](examples/apps/README.md) (including
 the SQLite-backed [taskapi](examples/apps/taskapi/README.md) REST service).
 
 ```sh
+tep run examples/concurrency/threads.tep
+tep run examples/concurrency/scoped_threads.tep
+tep run examples/concurrency/channels.tep
+tep run examples/concurrency/par_iter.tep
+tep run examples/async_basic.tep
+tep run examples/concurrency/async_http.tep
 tep run examples/collections.tep
 tep run examples/ordered.tep
 tep run examples/box_dyn.tep
@@ -67,6 +73,13 @@ tep interpret examples/stored.tep
 printf '3.5*(2+4)\nquit\n' | tep run --manifest-path examples/apps/tep.toml -p calc --frozen
 printf '{"answer":42}\n' | tep run --manifest-path examples/apps/tep.toml -p jsonfmt --frozen
 ```
+
+Start with [threads and shared memory](docs/systems/concurrency.md) for
+ownership transfer, atomic ordering and parallel collection operations.
+The [async guide](docs/systems/async.md) covers suspension, cancellation,
+backpressure and the Linux event loop. The [native examples](examples/concurrency)
+include a loopback HTTP client and server. These APIs are experimental.
+Use the [validation guide](docs/project/validation.md) to reproduce the checks.
 
 Explore [collections](docs/systems/collections.md), [text](docs/systems/text.md),
 [math, random values and clocks](docs/systems/numerics.md),
@@ -85,6 +98,9 @@ program. Explore these standalone examples next.
 
 | Task | Runnable sources |
 | --- | --- |
+| Use match results and expression interpolation | [Match expressions](examples/match_expr.tep), [formatted expressions](examples/format_expr.tep) |
+| Edit a buffer or slice | [Unicode strings](examples/string_ops.tep), [mutable iteration and lazy adapters](examples/iter_mut_adapters.tep) |
+| Work with C strings | [Owned buffers and borrowed views](examples/ffi/c_string.tep) |
 | Keep two borrows independent | [Slice splitting](examples/split.tep), [mixed lifetimes](examples/regions.tep), [generic fields](examples/borrowed_generics.tep) |
 | Specialize a method or use an associated type | [Pair](examples/impl.tep), [Source](examples/associated.tep) |
 | Choose a callable | [Pointers](examples/functions.tep), [inferred closures](examples/closures.tep), [mutable and move captures](examples/capture.tep), [borrowed trait objects](examples/dispatch.tep), [owned `Box[dyn Trait]`](examples/box_dyn.tep) |
@@ -131,7 +147,7 @@ and remaining limitations](PROGRESS.md) before using these features.
 
 1. [Execution, memory and layout](docs/systems/memory.md) — representation, initialization, allocation, raw operations and the unsafe contract.
 2. [C interoperability](docs/systems/c-interop.md) — imports, exports, ownership across the ABI and a checked wrapper.
-3. [Concurrency](docs/systems/concurrency.md) — thread transfer, synchronization, scoped access and atomics.
+3. [Concurrency](docs/systems/concurrency.md) and [async programming](docs/systems/async.md) — threads, channels, parallelism, tasks and I/O.
 4. [Embedded and freestanding tep](docs/systems/embedded.md) — fixed storage, startup, device access and a small state machine.
 5. [Standard library](docs/systems/library.md) — library layers, contracts, costs and module inventory.
 

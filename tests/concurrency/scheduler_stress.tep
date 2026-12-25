@@ -1,0 +1,31 @@
+import std.sync
+import std.task
+
+async fn worker(id: i32, shared: sync.Arc[task.AsyncMutex[i32]]) -> i32:
+    for _ in 0..16:
+        await task.yield_now()
+        var g = await (*shared).lock()
+        let before = *g
+        await task.yield_now()
+        *g = before + 1
+    return id
+
+async fn exercise():
+    let shared = sync.Arc.new(task.AsyncMutex.new(0))
+    var tasks: Vec[task.Task[i32]] = []
+    for i in 0..128:
+        tasks.push(task.spawn(worker(i.truncate_i32(), shared.clone())))
+    var total = 0
+    for t in tasks:
+        total += await t.join()
+    assert(total == 128 * 127 / 2)
+    let guard = await (*shared).lock()
+    assert(*guard == 128 * 16)
+
+fn main():
+    let single = task.Runtime.current_thread()
+    single.block_on(exercise())
+    single.shutdown()
+    let multi = task.Runtime.multi_thread(4)
+    multi.block_on(exercise())
+    multi.shutdown()

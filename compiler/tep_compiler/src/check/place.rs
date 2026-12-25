@@ -14,10 +14,29 @@ impl Storage {
             writable: true,
         }
     }
-    pub fn deref(mut self, span: Span, unsafe_ok: bool) -> DResult<Self> {
-        let (m, inner) = match &self.ty {
+    pub fn deref_in(&self, world: &World, span: Span, unsafe_ok: bool) -> DResult<Self> {
+        let mut out = self.clone();
+        let (m, inner) = match &out.ty {
             Ty::Ref(m, t) => (*m, (**t).clone()),
-            Ty::Adt(n, args) if n == "Box" => (self.writable, args[0].clone()),
+            Ty::Adt(n, args) if n == "Box" => (out.writable, args[0].clone()),
+            Ty::Adt(n, args)
+                if args.len() == 1
+                    && matches!(
+                        crate::concurrency::builtin_concurrency_adt(world, n),
+                        Some("MutexGuard" | "RwLockWriteGuard" | "AsyncMutexGuard")
+                    ) =>
+            {
+                (out.writable, args[0].clone())
+            }
+            Ty::Adt(n, args)
+                if args.len() == 1
+                    && matches!(
+                        crate::concurrency::builtin_concurrency_adt(world, n),
+                        Some("RwLockReadGuard" | "Arc" | "Rc")
+                    ) =>
+            {
+                (false, args[0].clone())
+            }
             Ty::Raw(m, t) => {
                 if !unsafe_ok {
                     return Err(Diagnostic::new(
@@ -35,14 +54,45 @@ impl Storage {
                 return Err(Diagnostic::new(
                     "E0301",
                     span,
-                    format!("cannot dereference '{}'", self.ty),
+                    format!("cannot dereference '{}'", out.ty),
                 ));
             }
         };
-        self.place.path.push(Projection::Deref);
-        self.ty = inner;
-        self.writable = m;
-        Ok(self)
+        out.place.path.push(Projection::Deref);
+        out.ty = inner;
+        out.writable = m;
+        Ok(out)
+    }
+    pub fn deref(self, span: Span, unsafe_ok: bool) -> DResult<Self> {
+        let mut out = self;
+        let (m, inner) = match &out.ty {
+            Ty::Ref(m, t) => (*m, (**t).clone()),
+            Ty::Adt(n, args) if n == "Box" => (out.writable, args[0].clone()),
+            Ty::Raw(m, t) => {
+                if !unsafe_ok {
+                    return Err(Diagnostic::new(
+                        "E0601",
+                        span,
+                        "dereferencing a raw pointer requires an unsafe block",
+                    ));
+                }
+                if !t.sized() {
+                    return Err(Diagnostic::unsupported(span, "raw unsized pointers"));
+                }
+                (*m, (**t).clone())
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    "E0301",
+                    span,
+                    format!("cannot dereference '{}'", out.ty),
+                ));
+            }
+        };
+        out.place.path.push(Projection::Deref);
+        out.ty = inner;
+        out.writable = m;
+        Ok(out)
     }
     pub fn auto(mut self, span: Span) -> DResult<Self> {
         while matches!(self.ty, Ty::Ref(..)) || self.ty.is_adt("Box") {
@@ -96,9 +146,10 @@ impl Checker<'_> {
                     writable: self.body.locals[id].mutable,
                 })
             }
-            ExprKind::Unary(op, inner) if op == "*" => self
-                .storage(inner, true)?
-                .deref(span, self.unsafe_depth != 0),
+            ExprKind::Unary(op, inner) if op == "*" => {
+                self.storage(inner, true)?
+                    .deref_in(self.world, span, self.unsafe_depth != 0)
+            }
             ExprKind::Field(base, field) if !self.is_static_path(e) => {
                 let mut obj = self.storage(base, allow_temp)?.auto(span)?;
                 let index = if let Ty::Tuple(ts) = &obj.ty {

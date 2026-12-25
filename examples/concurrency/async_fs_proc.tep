@@ -1,0 +1,60 @@
+import std.fs
+import std.process
+import std.task
+
+async fn run_fs_demo():
+    let path1 = fs.temp_file("tep_async_fs_a_").expect("temp_file 1")
+    let path2 = fs.temp_file("tep_async_fs_b_").expect("temp_file 2")
+
+    (await fs.write_text_async(path1.as_str(), "hello async fs")).expect("write_text_async")
+    let text = (await fs.read_text_async(path1.as_str())).expect("read_text_async")
+    assert(text.as_str() == "hello async fs")
+
+    (
+        await fs.write_bytes_async(path1.as_str(), "bytes-123".bytes())
+    ).expect(
+        "write_bytes_async"
+    )
+    let raw = (await fs.read_bytes_async(path1.as_str())).expect("read_bytes_async")
+    assert(String.from_utf8(raw).expect("utf-8").as_str() == "bytes-123")
+
+    var writer = (await fs.AsyncFile.create(path2.as_str())).expect("AsyncFile.create")
+    (await writer.write_all("streamed ".bytes())).expect("write_all 1")
+    (await writer.write_all("content".bytes())).expect("write_all 2")
+    (await writer.flush()).expect("flush")
+    (await writer.close()).expect("writer close")
+
+    var reader = (await fs.AsyncFile.open(path2.as_str())).expect("AsyncFile.open")
+    let streamed = (await reader.read_to_string()).expect("read_to_string")
+    (await reader.close()).expect("reader close")
+    assert(streamed.as_str() == "streamed content")
+
+    fs.remove_dir_all(path1.as_str()).expect("cleanup path1")
+    fs.remove_dir_all(path2.as_str()).expect("cleanup path2")
+
+async fn run_process_demo():
+    var cmd = process.Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg("printf 'async-proc-ok'")
+    let out = (await cmd.output_async()).expect("output_async")
+    assert(out.status == 0)
+    assert(out.stdout_text().expect("stdout utf-8").as_str() == "async-proc-ok")
+
+    var ok_cmd = process.Command.new("/bin/sh")
+    ok_cmd.arg("-c")
+    ok_cmd.arg("exit 0")
+    let st = (await ok_cmd.status_async()).expect("status_async")
+    assert(st == 0)
+
+    var bg_cmd = process.Command.new("/bin/sh")
+    bg_cmd.arg("-c")
+    bg_cmd.arg("exit 7")
+    var child = (await bg_cmd.spawn_async()).expect("spawn_async")
+    assert(child.id() > 0)
+    let code = (await child.wait()).expect("child wait")
+    assert(code == 7)
+
+async fn main():
+    await run_fs_demo()
+    await run_process_demo()
+    print("async_fs_proc ok")

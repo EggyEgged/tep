@@ -222,3 +222,99 @@ impl Drop for Child:
                 case Err(_):
                     pass
             self.waited = true
+
+# ---------------------------------------------------------------------------
+# Async process execution backed by the runtime's blocking helper pool
+# ---------------------------------------------------------------------------
+
+## Managed async child process handle. Drop kills and reaps if not yet waited.
+pub struct AsyncChild:
+    pid: u64
+    waited: bool
+    exit_status: u64
+
+impl Command:
+    ## Asynchronously run the command and return its exit status (128 + signal on signal exit).
+    pub fn status_async(&self) -> task.Future[Result[u64, IoError]]:
+        var clear: u32 = 0
+        if self.clear_env:
+            clear = 1
+        return aio.process_status(
+            &self.program,
+            &self.args,
+            &self.directory,
+            clear,
+            &self.env_removed,
+            &self.env_set,
+            self.stdin_mode,
+            &self.stdin_data,
+            self.timeout_limit_ms,
+        )
+
+    ## Asynchronously run the command and capture stdout/stderr concurrently.
+    pub async fn output_async(&self) -> Result[Output, IoError]:
+        var clear: u32 = 0
+        if self.clear_env:
+            clear = 1
+        let fut: task.Future[Result[(u64, Vec[u8], Vec[u8]), IoError]] = aio.process_output(
+            &self.program,
+            &self.args,
+            &self.directory,
+            clear,
+            &self.env_removed,
+            &self.env_set,
+            self.stdin_mode,
+            &self.stdin_data,
+            self.max_bytes,
+            self.timeout_limit_ms,
+        )
+        let (code, out, err) = (await fut)?
+        return Ok(Output(status=code, stdout=out, stderr=err))
+
+    ## Asynchronously spawn the child process and return a managed AsyncChild handle.
+    pub fn spawn_async(&self) -> task.Future[Result[AsyncChild, IoError]]:
+        var clear: u32 = 0
+        if self.clear_env:
+            clear = 1
+        return aio.process_spawn(
+            &self.program,
+            &self.args,
+            &self.directory,
+            clear,
+            &self.env_removed,
+            &self.env_set,
+            self.stdin_mode,
+            &self.stdin_data,
+        )
+
+impl AsyncChild:
+    ## Return the OS process identifier of the spawned child.
+    pub fn id(&self) -> u64:
+        return self.pid
+
+    ## Asynchronously wait until the child exits and return its decoded exit status.
+    pub async fn wait(&mut self) -> Result[u64, IoError]:
+        if self.waited:
+            return Ok(self.exit_status)
+        let fut: task.Future[Result[u64, IoError]] = aio.process_wait(self.pid)
+        let code = (await fut)?
+        self.waited = true
+        self.exit_status = code
+        return Ok(code)
+
+    ## Send SIGKILL to the child if it has not already been waited on.
+    pub async fn kill(&mut self) -> Result[(), IoError]:
+        if self.waited:
+            return Ok(())
+        let fut: task.Future[Result[(), IoError]] = aio.process_kill(self.pid)
+        return await fut
+
+impl Drop for AsyncChild:
+    fn drop(&mut self):
+        if not self.waited:
+            match aio.process_reap(self.pid):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+            self.waited = true

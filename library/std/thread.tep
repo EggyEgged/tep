@@ -1,0 +1,264 @@
+## Native POSIX multithreading, scoped threads, thread-local storage, and thread pools.
+
+## Error returned when spawning a thread or submitting work to a thread pool fails.
+pub struct SpawnError:
+    errno_code: i32
+
+impl Copy for SpawnError:
+    pass
+
+impl SpawnError:
+    ## Return the OS errno value reported by the failed operation.
+    pub fn code(&self) -> i32:
+        return self.errno_code
+
+    ## Return a human-readable description of the spawn error.
+    pub fn message(&self) -> String:
+        if self.errno_code == 11:
+            return String.from("resource temporarily unavailable (EAGAIN)")
+        if self.errno_code == 12:
+            return String.from("out of memory (ENOMEM)")
+        if self.errno_code == 22:
+            return String.from("invalid argument (EINVAL)")
+        if self.errno_code == 108:
+            return String.from("thread pool is shutting down (ESHUTDOWN)")
+        return f"thread spawn failed (errno {self.errno_code})"
+
+## Unique identifier for a thread within the current process.
+pub struct ThreadId:
+    id: u64
+
+impl Copy for ThreadId:
+    pass
+
+impl Eq for ThreadId:
+    fn equals(&self, other: &ThreadId) -> bool:
+        return self.id == other.id
+
+impl ThreadId:
+    ## Return the numeric representation of this thread identifier.
+    pub fn as_u64(&self) -> u64:
+        return self.id
+
+## Metadata handle describing a thread and supporting targeted unpark.
+pub struct Thread:
+    raw_id: ThreadId
+    raw_name: Option[String]
+
+impl Thread:
+    ## Return this thread's unique identifier.
+    pub fn id(&self) -> ThreadId:
+        return self.raw_id
+
+    ## Return this thread's optional name.
+    pub fn name(&self) -> Option[String]:
+        return match &self.raw_name:
+            case Some(s):
+                Some(s.clone())
+            case None:
+                None
+
+    ## Atomically make a park token available to this thread.
+    pub fn unpark(&self):
+        host.unpark(self.raw_id.as_u64())
+
+## Owned handle to a spawned thread or submitted pool task.
+## Dropping an unjoined handle detaches a spawned thread or discards a pool task result.
+pub struct JoinHandle[T]:
+    handle: u64
+
+impl[T] JoinHandle[T]:
+    ## Block until the thread or task completes and return its result.
+    pub fn join(self) -> T:
+        return host.join(self)
+
+    ## Return metadata describing the underlying thread (ThreadId(0) for pool tasks).
+    pub fn thread(&self) -> Thread:
+        return host.join_thread(self)
+
+## Owned handle to a thread spawned inside a lexical Scope.
+## Dropping a scoped handle joins the worker and discards its result.
+pub struct ScopedJoinHandle[T]:
+    handle: u64
+
+impl[T] ScopedJoinHandle[T]:
+    ## Block until the scoped thread completes and return its result.
+    pub fn join(self) -> T:
+        return host.scope_join(self)
+
+## Lexical scope that joins all threads spawned within it before returning.
+pub struct Scope:
+    handle: u64
+
+impl Scope:
+    ## Spawn a thread bound to this scope that may borrow data outliving the scope.
+    pub fn spawn[
+        T: Send,
+        F: FnOnce[T] + Send
+    ](
+        &self,
+        f: F
+    ) -> Result[
+        ScopedJoinHandle[T],
+        SpawnError
+    ]:
+        return host.scope_spawn(self, f)
+
+## Builder for configuring a thread's name and stack size before spawning.
+pub struct Builder:
+    thread_name: Option[String]
+    stack_sz: usize
+
+impl Builder:
+    ## Create a new thread builder with default OS settings.
+    pub fn new() -> Builder:
+        return Builder(thread_name=None, stack_sz=0)
+
+    ## Set the name assigned to the spawned thread.
+    pub fn name(self, name: &str) -> Builder:
+        var b = self
+        b.thread_name = Some(String.from(name))
+        return b
+
+    ## Set the stack size in bytes for the spawned thread (0 uses the OS default).
+    pub fn stack_size(self, size: usize) -> Builder:
+        var b = self
+        b.stack_sz = size
+        return b
+
+    ## Spawn a new OS thread configured by this builder.
+    pub fn spawn[
+        T: Send + 'static,
+        F: FnOnce[T] + Send + 'static
+    ](
+        self,
+        f: F
+    ) -> Result[
+        JoinHandle[T],
+        SpawnError
+    ]:
+        match self.thread_name:
+            case Some(n):
+                return host.spawn_named(f, self.stack_sz, n.as_str())
+            case None:
+                return host.spawn_named(f, self.stack_sz, "")
+
+## Spawn a new OS thread running `f` with default settings.
+pub fn spawn[
+    T: Send + 'static,
+    F: FnOnce[T] + Send + 'static
+](
+    f: F
+) -> Result[
+    JoinHandle[T],
+    SpawnError
+]:
+    return host.spawn(f)
+
+## Run `f` with a lexical Scope; all threads spawned on the scope are joined before returning.
+pub fn scope[R: 'static, F: FnOnce[&Scope, R]](f: F) -> R:
+    var func = f
+    let s = host.scope_new()
+    let result = func(&s)
+    host.scope_finish(s)
+    return result
+
+## Return metadata describing the calling thread.
+pub fn current() -> Thread:
+    return Thread(
+        raw_id=ThreadId(id=host.current_id()),
+        raw_name=host.current_name(),
+    )
+
+## Suspend the calling thread for at least `millis` milliseconds.
+pub fn sleep_ms(millis: u64):
+    host.sleep_ms(millis)
+
+## Suspend the calling thread for at least `nanos` nanoseconds.
+pub fn sleep_ns(nanos: u64):
+    host.sleep_ns(nanos)
+
+## Cooperatively yield the calling thread's time slice to the OS scheduler.
+pub fn yield_now():
+    host.yield_now()
+
+## Return the number of hardware threads available to this process (at least 1).
+pub fn available_parallelism() -> usize:
+    return host.available_parallelism()
+
+## Block the calling thread until its park token becomes available.
+pub fn park():
+    host.park()
+
+## Block until a park token is available or `millis` milliseconds elapse.
+## Returns true if unparked before the timeout, false if the timeout elapsed.
+pub fn park_timeout_ms(millis: u64) -> bool:
+    return host.park_timeout_ms(millis)
+
+## Thread-local storage key initialized lazily on each thread via `init`.
+## Recursive access to the same key on one thread panics.
+pub struct LocalKey[T]:
+    handle: u64
+
+impl[T: 'static] LocalKey[T]:
+    ## Create a new thread-local storage key using `init` to create each thread's value.
+    pub fn new[F: Fn[T] + Send + Sync + 'static](init: F) -> LocalKey[T]:
+        return host.tls_create(init)
+
+    ## Borrow the calling thread's instance immutably and pass it to `f`.
+    pub fn with[R: 'static, F: FnOnce[&T, R]](&self, f: F) -> R:
+        var func = f
+        let value = host.tls_get(self)
+        let result = func(value)
+        host.tls_release(self)
+        return result
+
+    ## Borrow the calling thread's instance mutably and pass it to `f`.
+    pub fn with_mut[R: 'static, F: FnOnce[&mut T, R]](&self, f: F) -> R:
+        var func = f
+        let value = host.tls_get_mut(self)
+        let result = func(value)
+        host.tls_release(self)
+        return result
+
+## Fixed-size worker pool backed by OS threads and a FIFO task queue.
+pub struct ThreadPool:
+    handle: u64
+
+impl ThreadPool:
+    ## Create a thread pool with `num_threads` workers (0 uses available parallelism).
+    pub fn new(num_threads: usize) -> ThreadPool:
+        return host.pool_new(num_threads)
+
+    ## Enqueue a fire-and-forget task on the pool.
+    pub fn execute[F: FnOnce[()] + Send + 'static](&self, f: F) -> Result[(), SpawnError]:
+        return host.pool_execute(self, f)
+
+    ## Enqueue a task on the pool and return a handle to wait for its result.
+    pub fn submit[
+        T: Send + 'static,
+        F: FnOnce[T] + Send + 'static
+    ](
+        &self,
+        f: F
+    ) -> Result[
+        JoinHandle[T],
+        SpawnError
+    ]:
+        return host.pool_submit(self, f)
+
+    ## Return the number of tasks currently executing on worker threads.
+    pub fn active_count(&self) -> usize:
+        return host.pool_active(self)
+
+    ## Return the number of tasks waiting in the queue.
+    pub fn queued_count(&self) -> usize:
+        return host.pool_queued(self)
+
+    ## Return the number of worker threads owned by this pool.
+    pub fn num_threads(&self) -> usize:
+        return host.pool_threads(self)
+
+    ## Stop accepting new tasks and wait for all queued and active tasks to finish.
+    pub fn shutdown(&self):
+        host.pool_shutdown(self)

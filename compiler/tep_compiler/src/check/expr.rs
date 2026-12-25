@@ -8,6 +8,14 @@ impl Checker<'_> {
         {
             let key = self.world.canonical(&path, span);
             if let Some(sig) = self.world.functions.get(&key) {
+                if sig.async_ {
+                    return Err(Diagnostic::new(
+                        "E0340",
+                        span,
+                        "async functions cannot be used directly as function values",
+                    )
+                    .help("call the async function directly or wrap it in a closure"));
+                }
                 if sig.unsafe_
                     || sig.import.is_some()
                     || sig.export.is_some()
@@ -119,12 +127,62 @@ impl Checker<'_> {
                 self.value(out, Rvalue::Binary(op.clone(), left, right), span)
             }
             ExprKind::Call(callee, args) => {
-                if let Some(chain) = self.chain(e) {
+                if let Some(chain) = self.par_chain(e) {
+                    self.par_pipeline(chain, span)?
+                } else if let Some(chain) = self.chain(e) {
                     self.pipeline(chain, None, None, span)?
                 } else {
                     self.call(callee, args, expected, span)?
                 }
             }
+            ExprKind::Await(inner) => {
+                if !self.sig.async_ {
+                    return Err(Diagnostic::new(
+                        "E0340",
+                        span,
+                        "await expression is only allowed inside an async fn",
+                    )
+                    .help("mark the enclosing function with 'async fn'"));
+                }
+                let mut fut = self.expr(inner, None)?;
+                let fut_ty = self.ty(fut);
+                let out_ty = match &fut_ty {
+                    Ty::Future(info) => info.output.clone(),
+                    Ty::Adt(n, args)
+                        if crate::concurrency::builtin_concurrency_adt(self.world, n)
+                            == Some("Task")
+                            && args.len() == 1 =>
+                    {
+                        let fut_ty = Ty::adt(
+                            &super::async_rt::sibling_adt(n, "Future"),
+                            vec![args[0].clone()],
+                        );
+                        fut = self.value(
+                            fut_ty,
+                            Rvalue::Builtin(Builtin::Async(AsyncOp::TaskJoin), vec![fut]),
+                            span,
+                        );
+                        args[0].clone()
+                    }
+                    Ty::Adt(n, args)
+                        if matches!(
+                            crate::concurrency::builtin_concurrency_adt(self.world, n),
+                            Some("Future" | "LocalFuture")
+                        ) && args.len() == 1 =>
+                    {
+                        args[0].clone()
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E0301",
+                            inner.span,
+                            format!("cannot await '{fut_ty}': expected a Future"),
+                        ));
+                    }
+                };
+                self.value(out_ty, Rvalue::Await(fut), span)
+            }
+            ExprKind::Match(subj, cases) => self.match_expr(subj, cases, expected, span)?,
             ExprKind::Closure(m, names, body) => self.closure(*m, names, body, expected, span)?,
         };
         if let Some(t) = expected {
@@ -139,6 +197,7 @@ impl Checker<'_> {
                 let table = self.trait_vtable(concrete, trait_name, true, span)?;
                 id = self.value(want.clone(), Rvalue::BoxObject(id, table), span);
             }
+            id = self.async_coerce_future(id, &want, span)?;
             self.expect(id, t, span)?;
         }
         Ok(id)

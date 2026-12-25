@@ -107,9 +107,17 @@ A dynamically usable trait must have callable methods with a borrowed receiver, 
 
 ## Compiler-recognized contracts
 
-`Copy` and `Drop` are mutually exclusive. The prelude also supplies `Display` for references to displayable values, forwarding to the referent. A user requests a structurally valid copy implementation with `impl Copy for Point:` followed by an indented `pass`. Empty marker implementations are the only implementation suites allowing `pass`. `Send` and `Sync` are inferred by the compiler with library-specific rules. User overrides are deferred. `Clone`, `Display`, `Debug`, `Eq`, `Ord` and `Hash` are library traits.
+`Copy` and `Drop` are mutually exclusive. The prelude also supplies `Display` for references to displayable values, forwarding to the referent. A user requests a structurally valid copy implementation with `impl Copy for Point:` followed by an indented `pass`. Empty marker implementations are the only implementation suites allowing `pass`. `Clone`, `Display`, `Debug`, `Eq`, `Ord` and `Hash` are library traits.
 
 Primitive operators are fixed in the first edition. Equality on user types calls `Eq.eq(&self, other: &Self) -> bool` with borrowed operands. Relational comparison uses `Ord.compare` returning `Ordering`. Floating-point comparison is a primitive exception and does not confer total ordering. No automatic fieldwise equality on records. Arithmetic operator overloading is deferred.
+
+## Thread safety markers
+
+`Send` permits ownership transfer and `Sync` permits sharing by reference.
+The compiler derives these traits from fields, variant payloads and closure
+captures. A manual implementation is an error. A separate `'static` bound
+excludes values borrowing short-lived data. See the [transfer rules](../systems/concurrency.md#transfer-and-sharing-rules)
+for the library types with special behavior.
 
 ## Experimental implementation
 

@@ -1,0 +1,37 @@
+import std.thread
+
+fn noop():
+    let _ = 1 + 1
+
+fn square(x: i32) -> i32:
+    return x * x
+
+fn main():
+    let pool = thread.ThreadPool.new(4)
+    print(pool.num_threads())
+
+    # Fire-and-forget tasks
+    for i in 0..4:
+        let _ = i
+        pool.execute(move || noop()).expect("execute")
+
+        # Submitted tasks returning values
+    var handles: Vec[thread.JoinHandle[i32]] = []
+    for i in 0..8:
+        handles.push(pool.submit(move || square(i)).expect("submit"))
+
+    var sum = 0
+    for handle in handles:
+        sum += handle.join()
+    print(sum)
+
+    print(pool.active_count())
+    print(pool.queued_count())
+    pool.shutdown()
+
+    # Submitting after shutdown reports an error
+    match pool.execute(move || noop()):
+        case Ok(_):
+            print("unexpected ok")
+        case Err(err):
+            print(err.code() != 0)

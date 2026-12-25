@@ -1,0 +1,45 @@
+import std.fs
+import std.net
+import std.task
+
+async fn file_read():
+    let first = fs.temp_file("tep-first-").expect("create first")
+    let second = fs.temp_file("tep-second-").expect("create second")
+    (await fs.write_text_async(first.as_str(), "first")).expect("write first")
+    (await fs.write_text_async(second.as_str(), "second")).expect("write second")
+
+    var file = (await fs.AsyncFile.open(first.as_str())).expect("open first")
+    let pending = file.read(64)
+    (await file.close()).expect("close first")
+    var other = (await fs.AsyncFile.open(second.as_str())).expect("open second")
+    fs.remove_dir_all(first.as_str()).expect("unlink first")
+    fs.remove_dir_all(second.as_str()).expect("unlink second")
+
+    # Even if the descriptor number has been reused, each read must target its original file.
+    let original = (await pending).expect("pending read")
+    assert(String.from_utf8(original).expect("utf8").as_str() == "first")
+    let remaining = (await other.read(64)).expect("replacement read")
+    assert(String.from_utf8(remaining).expect("utf8").as_str() == "second")
+    (await other.close()).expect("close second")
+
+async fn udp_exchange():
+    var server = (await net.AsyncUdpSocket.bind("127.0.0.1", 0)).expect("server")
+    let client = (await net.AsyncUdpSocket.bind("127.0.0.1", 0)).expect("client")
+    let port = server.local_port().expect("server port")
+    let origin = client.local_port().expect("client port")
+    let pending = server.recv_from(64)
+    let send = client.send_to("original".bytes(), "127.0.0.1", port)
+    server.close().expect("close server")
+    client.close().expect("close client")
+    let other = (await net.AsyncUdpSocket.bind("127.0.0.1", 0)).expect("replacement")
+    (await send).expect("pending send")
+    let result = (await task.timeout_ms(3000, pending)).expect("pending receive timed out")
+    let (payload, ip, sender) = result.expect("pending receive")
+    assert(ip.as_str() == "127.0.0.1")
+    assert(sender == origin)
+    assert(String.from_utf8(payload).expect("utf8").as_str() == "original")
+    other.close().expect("close replacement")
+
+async fn main():
+    await file_read()
+    await udp_exchange()

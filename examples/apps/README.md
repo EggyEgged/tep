@@ -4,7 +4,7 @@ Build the driver from the repository root with `cargo build --release --locked`
 and run `export PATH="$PWD/target/release:$PATH"` in the same shell.
 The examples target hosted x86-64 Linux. Each directory contains its own
 manifest, lockfile, main function and inline tests. The parent [virtual
-workspace](tep.toml) can drive all nine packages.
+workspace](tep.toml) can drive all fifteen packages.
 
 ```sh
 cd examples/apps
@@ -45,7 +45,7 @@ Clang and LLVM opt. It leaves the user's task list untouched.
 
 - [Loopback HTTP server](server/README.md) — Serve one HTTP/1.1 request on an ephemeral 127.0.0.1 port.
 
-- [Task API (SQLite REST service)](taskapi/README.md) — Full CRUD REST API backed by `libsqlite3` via `@link("sqlite3")`, structured JSON logs, layered config, and 44 end-to-end HTTP/SQLite/restart checks.
+- [Task API (SQLite REST service)](taskapi/README.md) — Full CRUD REST API backed by `libsqlite3` via `@link("sqlite3")`, structured JSON logs, layered config, and end-to-end HTTP/SQLite/restart checks.
 
   ```sh
   tep run -p taskapi --frozen -- --db tasks.db --port 8080
@@ -53,3 +53,15 @@ Clang and LLVM opt. It leaves the user's task list untouched.
   ```
 
   When linking sanitized `taskapi` binaries manually or via `scripts/apps.py --sanitize`, include `-lsqlite3`.
+
+- [Multithreaded file processor](mtproc/README.md) — Scan files with a bounded work queue and count matches, lines, words and bytes.
+
+- [Parallel statistics](parstats/README.md) — Compute descriptive statistics for a numeric CSV or TSV column.
+
+- [Mandelbrot renderer](mandelbrot/README.md) — Render independent rows of an ASCII PPM image in parallel.
+
+- [Async HTTP server](httpserver/README.md) — Handle concurrent HTTP/1.1 connections with keep-alive and a configurable connection limit.
+
+- [Local chat](chat/README.md) — Run a server and clients in separate terminals or try the two-client loopback demo with `tep run -p chat --frozen -- demo`.
+
+- [Task scheduler](scheduler/README.md) — Run a bounded set of asynchronous jobs with retries, cancellation and deadlines.

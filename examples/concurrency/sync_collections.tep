@@ -1,0 +1,77 @@
+import std.sync
+import std.thread
+
+fn queue_producer(q: sync.Arc[sync.ConcurrentQueue[i32]], base: i32):
+    for i in 0..50:
+        (*q).push(base + i.truncate_i32())
+
+fn map_writer(m: sync.Arc[sync.ConcurrentMap[String, i32]], worker_id: i32):
+    for i in 0..10:
+        let key = f"w{worker_id}-k{i}"
+        let _ = (*m).insert(key, worker_id * 100 + i.truncate_i32())
+
+fn main():
+    # Multi-threaded ConcurrentQueue
+    let q: sync.Arc[sync.ConcurrentQueue[i32]] = sync.Arc.new(sync.ConcurrentQueue.new())
+    assert((*q).is_empty())
+    var qhandles: Vec[thread.JoinHandle[()]] = []
+    for w in 0..4:
+        let qc = q.clone()
+        let base = w.truncate_i32() * 50
+        qhandles.push(thread.spawn(move || queue_producer(qc, base)).expect("spawn queue producer"))
+    for h in qhandles:
+        h.join()
+    assert((*q).len() == 200)
+    var qsum: i32 = 0
+    var popped: usize = 0
+    while not (*q).is_empty():
+        match (*q).pop():
+            case Some(v):
+                qsum += v
+                popped += 1
+            case None:
+                break
+    assert(popped == 200)
+    # Sum of 0..200 = 19900
+    assert(qsum == 19900)
+
+    # Multi-threaded ConcurrentMap
+    let map: sync.Arc[sync.ConcurrentMap[String, i32]] = sync.Arc.new(sync.ConcurrentMap.new())
+    assert((*map).is_empty())
+    var mhandles: Vec[thread.JoinHandle[()]] = []
+    for w in 0..4:
+        let mc = map.clone()
+        let wid = w.truncate_i32()
+        mhandles.push(thread.spawn(move || map_writer(mc, wid)).expect("spawn map writer"))
+    for h in mhandles:
+        h.join()
+    assert((*map).len() == 40)
+    let k0 = String.from("w2-k7")
+    assert((*map).contains_key(&k0))
+    assert((*map).get(&k0).expect("present") == 207)
+    assert((*map).remove(&k0).expect("removed") == 207)
+    assert(not (*map).contains_key(&k0))
+    assert((*map).len() == 39)
+
+    # Single-threaded Rc, Cell, and RefCell
+    let rc1: sync.Rc[String] = sync.Rc.new(String.from("local"))
+    let rc2 = rc1.clone()
+    assert(rc1.strong_count() == 2)
+    assert((*rc1).as_str() == (*rc2).as_str())
+    drop(rc2)
+    assert(rc1.strong_count() == 1)
+
+    let cell = sync.Cell.new(10)
+    assert(cell.get() == 10)
+    cell.set(25)
+    assert(cell.get() == 25)
+
+    let rc_vec: sync.RefCell[Vec[i32]] = sync.RefCell.new([1, 2])
+    rc_vec.borrow_mut(|v| v.push(3))
+    let rc_len = rc_vec.borrow(|v| v.len())
+    assert(rc_len == 3)
+
+    print(qsum)
+    print((*map).len())
+    print(cell.get())
+    print(rc_len)

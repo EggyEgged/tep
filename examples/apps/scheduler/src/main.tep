@@ -1,0 +1,355 @@
+import std.env
+import std.process
+import std.sync
+import std.task
+import package.scheduler
+
+const MAX_WORKERS: usize = 64
+
+const MAX_CONCURRENT_LIMIT: usize = 64
+
+struct CliConfig:
+    jobs: Vec[scheduler.JobSpec]
+    workers: usize
+    max_concurrent: usize
+
+fn parse_strict_u64(text: &str) -> Option[u64]:
+    let trimmed = text.trim()
+    if trimmed.is_empty():
+        return None
+    var acc: u64 = 0
+    for b in trimmed.bytes():
+        let c = *b
+        if c < 48 or c > 57:
+            return None
+        let digit = u64.from(c - 48)
+        if acc > (u64.MAX - digit) / 10:
+            return None
+        acc = acc * 10 + digit
+    return Some(acc)
+
+fn next_arg(args: &[String], index: usize, flag: &str) -> Result[String, String]:
+    if index >= args.len():
+        return Err(f"missing value for {flag}")
+    return Ok(String.from(args[index].as_str()))
+
+fn parse_args(args: &[String]) -> Result[CliConfig, String]:
+    var cfg = CliConfig(jobs=[], workers=2, max_concurrent=2)
+    var demo = false
+    var i: usize = 1
+    while i < args.len():
+        let flag = args[i].as_str()
+        if flag == "--demo":
+            demo = true
+            i += 1
+        elif flag == "--exec":
+            let program = next_arg(args, i + 1, flag)?
+            if program.is_empty():
+                return Err(String.from("--exec requires a program"))
+            var cmd = process.Command.new(program.as_str())
+            cmd.stdin_null()
+            cmd.timeout_ms(30000)
+            i += 2
+            while i < args.len() and args[i].as_str() == "--arg":
+                let arg = next_arg(args, i + 1, "--arg")?
+                cmd.arg(arg.as_str())
+                i += 2
+            let id = cfg.jobs.len().truncate_u32() + 1
+            cfg.jobs.push(scheduler.JobSpec(
+                    id=id,
+                    name=program,
+                    delay_ms=0,
+                    interval_ms=0,
+                    max_ticks=1,
+                    timeout_ms=0,
+                    max_retries=0,
+                    backoff_ms=0,
+                    work=scheduler.Work.Command(cmd),
+                ))
+        elif flag == "--workers":
+            let raw = next_arg(args, i + 1, flag)?
+            match parse_strict_u64(raw.as_str()):
+                case Some(n):
+                    match usize.try_from(n):
+                        case Ok(w):
+                            if w > MAX_WORKERS:
+                                return Err(f"--workers must be between 0 and {MAX_WORKERS}")
+                            cfg.workers = w
+                        case Err(_):
+                            return Err(f"value out of range for --workers: {raw}")
+                case None:
+                    return Err(f"invalid integer for --workers: {raw}")
+            i += 2
+        elif flag == "--max-concurrent":
+            let raw = next_arg(args, i + 1, flag)?
+            match parse_strict_u64(raw.as_str()):
+                case Some(n):
+                    match usize.try_from(n):
+                        case Ok(m):
+                            if m == 0 or m > MAX_CONCURRENT_LIMIT:
+                                return Err(f"--max-concurrent must be between 1 and {MAX_CONCURRENT_LIMIT}")
+                            cfg.max_concurrent = m
+                        case Err(_):
+                            return Err(f"value out of range for --max-concurrent: {raw}")
+                case None:
+                    return Err(f"invalid integer for --max-concurrent: {raw}")
+            i += 2
+        else:
+            return Err(f"unknown argument '{flag}' (usage: scheduler [--demo | --exec PROGRAM [--arg ARG] ...] [--workers N] [--max-concurrent M])")
+    if demo and not cfg.jobs.is_empty():
+        return Err(String.from("--demo and --exec cannot be combined"))
+    return Ok(cfg)
+
+async fn cancel_after(ms: u64, token: task.CancellationToken):
+    await task.sleep_ms(ms)
+    token.cancel()
+
+async fn run_demo_schedule(max_concurrent: usize) -> scheduler.ScheduleSummary:
+    let sched = sync.Arc.new(scheduler.Scheduler.new(max_concurrent))
+    let root_token = task.CancellationToken.new()
+    let cancel_token = root_token.child()
+
+    var handles: Vec[task.Task[scheduler.JobOutcome]] = []
+    handles.push(task.spawn(scheduler.run_job(
+                sched.clone(),
+                scheduler.JobSpec(
+                    id=1,
+                    name=String.from("oneshot-fast"),
+                    delay_ms=15,
+                    interval_ms=0,
+                    max_ticks=1,
+                    timeout_ms=2000,
+                    max_retries=0,
+                    backoff_ms=0,
+                    work=scheduler.Work.Demo(10, 0),
+                ),
+                root_token.child(),
+            )))
+    handles.push(task.spawn(scheduler.run_job(
+                sched.clone(),
+                scheduler.JobSpec(
+                    id=2,
+                    name=String.from("periodic-heartbeat"),
+                    delay_ms=5,
+                    interval_ms=15,
+                    max_ticks=3,
+                    timeout_ms=2000,
+                    max_retries=0,
+                    backoff_ms=0,
+                    work=scheduler.Work.Demo(5, 0),
+                ),
+                root_token.child(),
+            )))
+    handles.push(task.spawn(scheduler.run_job(
+                sched.clone(),
+                scheduler.JobSpec(
+                    id=3,
+                    name=String.from("retry-flaky"),
+                    delay_ms=5,
+                    interval_ms=0,
+                    max_ticks=1,
+                    timeout_ms=2000,
+                    max_retries=2,
+                    backoff_ms=10,
+                    work=scheduler.Work.Demo(5, 1),
+                ),
+                root_token.child(),
+            )))
+    handles.push(task.spawn(scheduler.run_job(
+                sched.clone(),
+                scheduler.JobSpec(
+                    id=4,
+                    name=String.from("slow-timeout"),
+                    delay_ms=5,
+                    interval_ms=0,
+                    max_ticks=1,
+                    timeout_ms=15,
+                    max_retries=0,
+                    backoff_ms=0,
+                    work=scheduler.Work.Demo(500, 0),
+                ),
+                root_token.child(),
+            )))
+    handles.push(task.spawn(scheduler.run_job(
+                sched.clone(),
+                scheduler.JobSpec(
+                    id=5,
+                    name=String.from("cancellable-periodic"),
+                    delay_ms=10,
+                    interval_ms=25,
+                    max_ticks=50,
+                    timeout_ms=2000,
+                    max_retries=0,
+                    backoff_ms=0,
+                    work=scheduler.Work.Demo(5, 0),
+                ),
+                cancel_token.child(),
+            )))
+    handles.push(task.spawn(scheduler.run_job(
+                sched.clone(),
+                scheduler.JobSpec(
+                    id=6,
+                    name=String.from("cap-worker-a"),
+                    delay_ms=0,
+                    interval_ms=0,
+                    max_ticks=1,
+                    timeout_ms=500,
+                    max_retries=0,
+                    backoff_ms=0,
+                    work=scheduler.Work.Demo(25, 0),
+                ),
+                root_token.child(),
+            )))
+    handles.push(task.spawn(scheduler.run_job(
+                sched.clone(),
+                scheduler.JobSpec(
+                    id=7,
+                    name=String.from("cap-worker-b"),
+                    delay_ms=0,
+                    interval_ms=0,
+                    max_ticks=1,
+                    timeout_ms=500,
+                    max_retries=0,
+                    backoff_ms=0,
+                    work=scheduler.Work.Demo(25, 0),
+                ),
+                root_token.child(),
+            )))
+
+    let canceller = task.spawn(cancel_after(35, cancel_token))
+    var outcomes: Vec[scheduler.JobOutcome] = []
+    for h in handles:
+        outcomes.push(await h.join())
+    await canceller.join()
+    return scheduler.ScheduleSummary.from_outcomes(outcomes, (*sched).peak_active())
+
+async fn run_schedule(
+    max_concurrent: usize,
+    jobs: Vec[scheduler.JobSpec]
+) -> scheduler.ScheduleSummary:
+    if jobs.is_empty():
+        return await run_demo_schedule(max_concurrent)
+    let sched = sync.Arc.new(scheduler.Scheduler.new(max_concurrent))
+    let token = task.CancellationToken.new()
+    var handles: Vec[task.Task[scheduler.JobOutcome]] = []
+    for job in jobs:
+        handles.push(task.spawn(scheduler.run_job(sched.clone(), job, token.child())))
+    var outcomes: Vec[scheduler.JobOutcome] = []
+    for h in handles:
+        outcomes.push(await h.join())
+    return scheduler.ScheduleSummary.from_outcomes(outcomes, (*sched).peak_active())
+
+fn create_runtime(workers: usize) -> task.Runtime:
+    if workers == 1:
+        return task.Runtime.current_thread()
+    return task.Runtime.multi_thread(workers)
+
+fn main() -> i32:
+    let args = match env.args():
+        case Ok(a):
+            a
+        case Err(err):
+            eprint(f"failed to read arguments: {err}")
+            return 2
+    let cfg = match parse_args(&args):
+        case Ok(c):
+            c
+        case Err(msg):
+            eprint(f"argument error: {msg}")
+            return 2
+    let rt = create_runtime(cfg.workers)
+    let summary = rt.block_on(run_schedule(cfg.max_concurrent, cfg.jobs))
+    rt.shutdown()
+    for out in &summary.outcomes:
+        let st = out.status.as_str()
+        print(f"job={out.name} status={st} attempts={out.attempts} ticks={out.ticks} retried={out.retried}")
+    print(summary.format_line())
+    if summary.failed > 0:
+        return 1
+    if summary.max_active > cfg.max_concurrent:
+        eprint(f"concurrency cap violated: max_active={summary.max_active} > {cfg.max_concurrent}")
+        return 1
+    return 0
+
+async fn run_cap_stress(max_concurrent: usize, job_count: usize) -> scheduler.ScheduleSummary:
+    let sched = sync.Arc.new(scheduler.Scheduler.new(max_concurrent))
+    let token = task.CancellationToken.new()
+    var handles: Vec[task.Task[scheduler.JobOutcome]] = []
+    for i in 0..job_count:
+        handles.push(task.spawn(scheduler.run_job(
+                    sched.clone(),
+                    scheduler.JobSpec(
+                        id=i.truncate_u32() + 1,
+                        name=f"worker-{i}",
+                        delay_ms=0,
+                        interval_ms=0,
+                        max_ticks=1,
+                        timeout_ms=2000,
+                        max_retries=0,
+                        backoff_ms=0,
+                        work=scheduler.Work.Demo(15, 0),
+                    ),
+                    token.child(),
+                )))
+    var outcomes: Vec[scheduler.JobOutcome] = []
+    for h in handles:
+        outcomes.push(await h.join())
+    return scheduler.ScheduleSummary.from_outcomes(outcomes, (*sched).peak_active())
+
+test "cli argument parsing and validation":
+    let defaults = [String.from("scheduler")]
+    let dcfg = parse_args(&defaults).expect("defaults")
+    assert(dcfg.jobs.is_empty())
+    assert(dcfg.workers == 2)
+    assert(dcfg.max_concurrent == 2)
+
+    let custom = [
+        String.from("scheduler"),
+        String.from("--demo"),
+        String.from("--workers"),
+        String.from("4"),
+        String.from("--max-concurrent"),
+        String.from("3"),
+    ]
+    let ccfg = parse_args(&custom).expect("custom")
+    assert(ccfg.workers == 4)
+    assert(ccfg.max_concurrent == 3)
+
+    let bad = [String.from("scheduler"), String.from("--max-concurrent"), String.from("0")]
+    assert(parse_args(&bad).is_err())
+    let unknown = [String.from("scheduler"), String.from("--nope")]
+    assert(parse_args(&unknown).is_err())
+
+test "delayed periodic timeout retry and cancellation jobs":
+    let rt = task.Runtime.multi_thread(2)
+    let summary = rt.block_on(run_demo_schedule(2))
+    rt.shutdown()
+    assert(summary.total == 7)
+    assert(summary.succeeded == 5)
+    assert(summary.timed_out == 1)
+    assert(summary.cancelled == 1)
+    assert(summary.failed == 0)
+    assert(summary.retried == 1)
+    assert(summary.max_active <= 2)
+    assert(summary.outcomes[1].ticks == 3)
+    assert(summary.outcomes[2].attempts == 2)
+    assert(summary.outcomes[2].retried == 1)
+    match &summary.outcomes[3].status:
+        case scheduler.JobStatus.TimedOut:
+            pass
+        case _:
+            panic("expected slow-timeout to time out")
+    match &summary.outcomes[4].status:
+        case scheduler.JobStatus.Cancelled:
+            pass
+        case _:
+            panic("expected cancellable-periodic to be cancelled")
+
+test "concurrency cap strictly bounds peak active jobs":
+    let rt = task.Runtime.multi_thread(4)
+    let summary = rt.block_on(run_cap_stress(2, 6))
+    rt.shutdown()
+    assert(summary.total == 6)
+    assert(summary.succeeded == 6)
+    assert(summary.max_active >= 1)
+    assert(summary.max_active <= 2)

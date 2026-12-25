@@ -7,6 +7,18 @@ pub(super) enum Root {
     Static,
     Raw,
 }
+impl Root {
+    pub fn is_static(&self) -> bool {
+        matches!(self, Self::Static)
+    }
+    pub fn allows_scope(&self, outside_owners: &BTreeSet<Local>) -> bool {
+        match self {
+            Self::Static | Self::Input(..) => true,
+            Self::Owner(owner) => outside_owners.contains(owner),
+            Self::Raw => false,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Target {
     pub root: Root,

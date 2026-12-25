@@ -34,10 +34,10 @@ impl Token {
 }
 
 pub const KEYWORDS: &[&str] = &[
-    "and", "as", "break", "case", "const", "continue", "dyn", "elif", "else", "enum", "extern",
-    "false", "fn", "for", "if", "impl", "import", "in", "let", "match", "move", "mut", "or", "not",
-    "pass", "pub", "return", "self", "struct", "test", "trait", "true", "type", "unsafe", "var",
-    "while",
+    "and", "as", "async", "await", "break", "case", "const", "continue", "dyn", "elif", "else",
+    "enum", "extern", "false", "fn", "for", "if", "impl", "import", "in", "let", "match", "move",
+    "mut", "or", "not", "pass", "pub", "return", "self", "struct", "test", "trait", "true", "type",
+    "unsafe", "var", "while",
 ];
 
 pub fn name_start(c: u8) -> bool {
@@ -427,7 +427,7 @@ impl Lexer<'_> {
         if k == Kind::Format && format_parts(&result).is_none() {
             self.error(
                 t,
-                "invalid format field, use {name.field} or double literal braces",
+                "invalid format field, use {expr} or double literal braces",
             )
         }
         self.push(k, t, Some(result));
@@ -437,16 +437,16 @@ impl Lexer<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormatPart {
     Text(String),
-    Field(Vec<String>),
+    Expr(String, usize),
 }
 
 pub fn format_parts(value: &str) -> Option<Vec<FormatPart>> {
-    let mut chars = value.chars().peekable();
+    let mut chars = value.char_indices().peekable();
     let mut text = String::new();
     let mut parts = vec![];
-    while let Some(c) = chars.next() {
+    while let Some((idx, c)) = chars.next() {
         match c {
-            '{' | '}' if chars.peek() == Some(&c) => {
+            '{' | '}' if chars.peek().is_some_and(|(_, next)| *next == c) => {
                 chars.next();
                 text.push(c)
             }
@@ -455,20 +455,56 @@ pub fn format_parts(value: &str) -> Option<Vec<FormatPart>> {
                 if !text.is_empty() {
                     parts.push(FormatPart::Text(std::mem::take(&mut text)))
                 }
-                let mut name = String::new();
-                loop {
-                    let ch = chars.next()?;
-                    if ch == '}' {
-                        break;
+                let expr_start = idx + 1;
+                let mut depth = 1usize;
+                let mut quote: Option<char> = None;
+                let mut escaped = false;
+                let mut expr_end = None;
+                for (pos, ch) in chars.by_ref() {
+                    if let Some(q) = quote {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == q {
+                            quote = None;
+                        }
+                        continue;
                     }
-                    name.push(ch);
+                    match ch {
+                        '"' | '\'' => {
+                            // Distinguish char literals from lifetimes ('a).
+                            if ch == '\'' {
+                                let after = &value[pos + 1..];
+                                let mut it = after.chars();
+                                let first = it.next();
+                                if first.is_some_and(|x| x.is_ascii_alphabetic() || x == '_')
+                                    && it.find(|x| !x.is_ascii_alphanumeric() && *x != '_')
+                                        != Some('\'')
+                                {
+                                    continue;
+                                }
+                            }
+                            quote = Some(ch);
+                        }
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                expr_end = Some(pos);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-                if name.is_empty() || !name.split('.').all(valid_name) {
+                let end = expr_end?;
+                let raw = &value[expr_start..end];
+                if raw.trim().is_empty() {
                     return None;
                 }
-                parts.push(FormatPart::Field(
-                    name.split('.').map(str::to_owned).collect(),
-                ));
+                let lead = raw.len() - raw.trim_start().len();
+                parts.push(FormatPart::Expr(raw.trim().to_owned(), expr_start + lead));
             }
             _ => text.push(c),
         }

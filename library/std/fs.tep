@@ -277,3 +277,92 @@ pub fn temp_file(prefix: &str) -> Result[String, IoError]:
 ## Atomically create a unique temporary directory with prefix in TMPDIR or /tmp.
 pub fn temp_dir(prefix: &str) -> Result[String, IoError]:
     return host.temp_dir_create(prefix)
+
+# ---------------------------------------------------------------------------
+# Async filesystem operations backed by the runtime's blocking helper pool
+# ---------------------------------------------------------------------------
+
+## Owned async file descriptor whose operations run on the runtime blocking pool.
+pub struct AsyncFile:
+    fd: u64
+
+impl Drop for AsyncFile:
+    fn drop(&mut self):
+        if self.fd != u64.MAX:
+            match host.close(self.fd):
+                case Err(error):
+                    eprint(error)
+                case Ok(_):
+                    pass
+
+## Asynchronously read the entire contents of `path` as raw bytes.
+pub fn read_bytes_async(path: &str) -> task.Future[Result[Vec[u8], IoError]]:
+    return aio.fs_read_bytes(path)
+
+## Asynchronously replace `path` with raw bytes `data`.
+pub fn write_bytes_async(path: &str, data: &[u8]) -> task.Future[Result[(), IoError]]:
+    return aio.fs_write_bytes(path, data)
+
+## Asynchronously read the entire contents of `path` as strict UTF-8 text.
+pub fn read_text_async(path: &str) -> task.Future[Result[String, IoError]]:
+    return aio.fs_read_text(path)
+
+## Asynchronously replace `path` with UTF-8 text `text`.
+pub fn write_text_async(path: &str, text: &str) -> task.Future[Result[(), IoError]]:
+    return aio.fs_write_text(path, text)
+
+impl AsyncFile:
+    ## Asynchronously open an existing file for reading.
+    pub fn open(path: &str) -> task.Future[Result[AsyncFile, IoError]]:
+        return aio.fs_open(path, 1)
+
+    ## Asynchronously create or truncate a file for writing.
+    pub fn create(path: &str) -> task.Future[Result[AsyncFile, IoError]]:
+        return aio.fs_open(path, 42)
+
+    ## Asynchronously open a file using OpenOptions bitmask flags.
+    pub fn open_with_opts(path: &str, opts: u32) -> task.Future[Result[AsyncFile, IoError]]:
+        return aio.fs_open(path, opts)
+
+    ## Asynchronously read up to `limit` bytes; an empty Vec signals EOF.
+    pub fn read(&mut self, limit: usize) -> task.Future[Result[Vec[u8], IoError]]:
+        return aio.fs_read(self.fd, limit)
+
+    ## Asynchronously write up to `bytes.len()` bytes, returning the byte count written.
+    pub fn write(&mut self, bytes: &[u8]) -> task.Future[Result[usize, IoError]]:
+        return aio.fs_write(self.fd, bytes)
+
+    ## Asynchronously write all bytes in `bytes`, retrying partial writes until complete.
+    pub async fn write_all(&mut self, bytes: &[u8]) -> Result[(), IoError]:
+        var at: usize = 0
+        while at < bytes.len():
+            let tail = bytes.get_range(at..bytes.len()).expect("remaining bytes")
+            at += (await self.write(tail))?
+        return Ok(())
+
+    ## Asynchronously read the remainder of the file and decode it as strict UTF-8.
+    pub async fn read_to_string(&mut self) -> Result[String, IoError]:
+        var out: Vec[u8] = []
+        while true:
+            let chunk = (await self.read(65536))?
+            if chunk.is_empty():
+                break
+            for b in &chunk:
+                out.push(*b)
+        match String.from_utf8(out):
+            case Ok(text):
+                return Ok(text)
+            case Err(_):
+                host.io_err(4)?
+                return Ok(String.new())
+
+    ## Asynchronously flush file contents and metadata to storage (fsync).
+    pub fn flush(&mut self) -> task.Future[Result[(), IoError]]:
+        return aio.fs_flush(self.fd)
+
+    ## Asynchronously close the file descriptor and surface any close error.
+    pub fn close(self) -> task.Future[Result[(), IoError]]:
+        var file = self
+        let fd = file.fd
+        file.fd = u64.MAX
+        return aio.fs_close(fd)

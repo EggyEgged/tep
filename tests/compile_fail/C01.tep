@@ -1,0 +1,11 @@
+struct Rc[T]:
+    handle: *mut T
+
+fn send_it[T: Send + 'static](value: T):
+    pass
+
+fn bad(rc: Rc[i32]):
+    send_it(rc)
+
+fn main():
+    pass

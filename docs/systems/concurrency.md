@@ -1,77 +1,46 @@
-# Concurrency
+# Native threads and shared memory
 
-[Handbook](../../README.md) · [Ownership](../reference/ownership.md) · [Standard library](library.md)
+[Handbook](../../README.md) · [Ownership](../reference/ownership.md) · [Async programming](async.md)
 
-The first hosted concurrency model uses native threads, explicit ownership transfer, scoped tasks, blocking channels, locks and atomic operations. A single-threaded freestanding program needs none of the thread runtime.
+The hosted x86-64 Linux implementation uses POSIX threads and C11 atomics. These APIs are experimental. Core-only images need no thread runtime.
 
-## Transfer and sharing
+## Choose a transfer model
 
-The compiler uses two structural properties.
-
-- `Send` means ownership may cross threads. Moving a value to another thread also transfers responsibility for cleanup.
-- `Sync` means shared references to the value may cross threads. Concurrent operations offered through shared access must therefore be safe.
-
-| Value | Transfer rule | Sharing rule |
-| --- | --- | --- |
-| Ordinary scalar | Yes | Yes |
-| Record, tuple or enum | All fields or payloads are `Send` | All fields or payloads are `Sync` |
-| `&T` | `T: Sync` | `T: Sync` |
-| `&mut T` | `T: Send` | `T: Sync`, shared access cannot grant writes |
-| `Box[T]` or `Vec[T]` | `T: Send` | `T: Sync` |
-| `Rc[T]` or raw pointer | No automatic transfer | No automatic sharing |
-| `Arc[T]` | `T: Send + Sync` | `T: Send + Sync` |
-| `Mutex[T]` | `T: Send` | `T: Send` |
-| Lock guard | Thread-local | No cross-thread sharing in the first draft |
-
-The compiler derives these properties recursively through stored fields and captured environments. Library primitives have audited exceptions. A wrapper around a raw pointer does not automatically regain either property. User-provided overrides await a formal unsafe trait design.
-
-## Owned threads
+Use an owned thread when a worker can take everything it needs. This program prints `42`.
 
 ```tep
 import std.thread
 
-fn sum(values: &[i32]) -> i64:
-    var result: i64 = 0
-    for n in values:
-        result += i64.from(*n)
-    return result
-
 fn main():
-    let data = [2, 3, 5]
-    let worker = thread.spawn(move || sum(&data)).expect("start worker")
+    let worker = thread.spawn(move || 42).expect("spawn")
     print(worker.join())
 ```
 
-The proposed output is 10. The closure owns the vector. The temporary borrow is created inside the worker. Spawning accepts a zero-argument callable usable once, whose environment and result are transferable and contain no nonstatic external references. The library uses a dedicated zero-argument callable contract for this operation.
+`spawn` accepts a zero-argument `FnOnce`. The closure and its result must satisfy `Send + 'static`. Moving a reference into a closure preserves the reference's lifetime. On failure, the caller drops the captures. Joining consumes the handle and returns the result. Dropping an owned handle detaches the thread. A detached worker cannot keep the process alive. A panic aborts the process.
 
-Creating a thread returns `Result[Join[T], SpawnError]`. On failure the closure is destroyed by the caller's thread. Joining consumes the handle, waits for the worker and returns its value. Successful join establishes visibility of the worker's completed writes. Dropping an unjoined owned handle detaches it and triggers a lint. A detached worker cannot keep the process alive after termination of the hosted program. A worker panic aborts the process.
+Use [scoped workers](../../examples/concurrency/scoped_threads.tep) to borrow data. Pass the scope and the borrowed inputs to a helper. Split a mutable slice with `split_at_mut` before moving the halves into separate workers. A scoped handle joins on drop and discards an unclaimed result. The scope also tracks all workers and joins outstanding work before returning. Join explicitly when other work must start before a worker can finish. A discarded handle can otherwise block the caller too early. The checker rejects captures of callback-local owners and borrowed results. Scoped borrowing is experimental, especially with nested helpers and reborrows.
 
-**Rejected** · Replace `move ||` with `||` above. The closure would borrow `data` from `main`. Even an immediately following join cannot satisfy an API that permits detaching.
+[Thread configuration](../../examples/concurrency/threads.tep) covers `Builder.name`, stack sizes, current thread IDs, parking, sleep, yield and CPU counts. [ThreadPool](../../examples/concurrency/thread_pool.tep) runs a FIFO work queue on fixed workers. Bound admission with a channel if producers can outrun consumers. [LocalKey](../../examples/concurrency/tls.tep) initializes one value per thread. Return owned results from `with` and `with_mut`. Recursive access to the same key panics.
 
-## Scoped threads
+## Transfer and sharing rules
 
-```tep
-import std.thread
+`Send` permits moving ownership between threads. `Sync` permits sharing a reference. The compiler checks every field, variant payload and closure capture, including private fields. Marker overrides are rejected. Special rules apply to recognized library declarations.
 
-fn parallel_sum(values: &[i32]) -> i64:
-    let middle = values.len() / 2
-    let left = &values[0..middle]
-    let right = &values[middle..values.len()]
-    return thread.scope(|scope| sum_pair(scope, left, right))
+| Value | Send requires | Sync requires |
+| --- | --- | --- |
+| `&T` | `T: Sync` | `T: Sync` |
+| `&mut T` | `T: Send` | `T: Sync` |
+| `Box[T]`, `Vec[T]` | `T: Send` | `T: Sync` |
+| `Rc[T]`, raw pointers, local futures | Never | Never |
+| `Arc[T]`, `Weak[T]` | `T: Send + Sync` | `T: Send + Sync` |
+| `Mutex[T]`, `AsyncMutex[T]` | `T: Send` | `T: Send` |
+| `RwLock[T]`, `OnceLock[T]` | `T: Send` | `T: Send + Sync` |
+| Synchronous lock guards | Never | `T: Sync` |
+| Async mutex guard | `T: Send` | `T: Sync` |
 
-fn sum_pair(scope: &thread.Scope, left: &[i32], right: &[i32]) -> i64:
-    let worker = scope.spawn(move || sum(left)).expect("start worker")
-    let other = sum(right)
-    return worker.join() + other
-```
+The current checker conservatively excludes reference payloads at owned thread, channel and shared storage boundaries. Use owned strings or `Arc` handles. See the [compiler tests](../../compiler/tep_compiler/tests/concurrency.rs).
 
-This example uses `sum` from the previous section. The scope lifetime must be represented in helper signatures. The surface syntax for that relation is **candidate**, pending a design for higher-ranked callbacks. The example states the desired behavior for a future scoped API. Owned threads can ship first.
-
-The scope owns all its workers, including those whose handles were forgotten. It must wait for them on every ordinary exit, including an early failure. Scope handles cannot escape. Each capture must outlive the whole scope. Splitting exclusive slices before spawning permits parallel writes to disjoint regions. Leaking a user handle must never enable a worker to outlive borrowed data.
-
-## Channels and locks
-
-A bounded channel has a capacity chosen at creation. Sending transfers ownership. A full channel blocks the sender until capacity is available or the receiver closes. Capacity zero requires sender and receiver to meet. A failed send returns the original item. A receiver drains buffered values after the last sender closes and then observes `None`. Nonblocking operations distinguish temporary emptiness or fullness from permanent closure.
+## Synchronization
 
 ```tep
 import std.sync
@@ -81,18 +50,38 @@ fn increment(counter: &sync.Mutex[u64]):
     *guard += 1
 ```
 
-The guard grants exclusive access through a compiler-recognized dereference. It releases the lock when dropped. A reference to the protected value cannot outlive the guard. Lock acquisition synchronizes with the previous release. Recursive acquisition, starvation and deadlock are outside the progress guarantee. Avoid blocking calls and callbacks while holding a lock. Use a consistent order for multiple locks. Poison recovery is unnecessary under abort-on-panic semantics.
+A guard keeps the lock allocation alive and releases it on drop. An exclusive guard must be mutable to write. Returning a view into a dropped guard is invalid. Calling `into_inner` with outstanding guards panics. Use `drop(guard)` before blocking or awaiting. A reference count alone grants no permission to mutate the payload.
 
-Shared ownership and shared mutation are different capabilities. `Arc[T]` keeps the value alive. A mutex or an atomic supplies permitted concurrent updates. A reference count alone grants no mutable access.
+- [Arc, Weak and Mutex](../../examples/concurrency/sync_mutex.tep) show shared ownership, downgrade, upgrade and unique extraction.
+- [Coordination](../../examples/concurrency/sync_rwlock_condvar.tep) covers reader/writer exclusion, barriers, permits, initialization and timed waits. Always test a condition variable's predicate under the same mutex in a loop. A notification can arrive before a waiter or another worker can consume the condition.
+- [ConcurrentQueue and ConcurrentMap](../../examples/concurrency/sync_collections.tep) synchronize individual operations. Protect multi-operation invariants separately.
 
-## Memory ordering
+## Message passing
 
-A data race is a pair of unordered conflicting accesses to overlapping storage from different threads, at least one a write, unless both are compatible atomic accesses. Such races are forbidden. Safe interfaces must prevent them. A race between logical operations can still produce an unwanted result, such as two workers independently deciding a queue is empty.
+[MPMC channels](../../examples/concurrency/channels.tep) have cloneable endpoints. `channel.bounded(0)` requires a rendezvous. A positive capacity applies backpressure. An unbounded queue can grow until memory runs out. Sending moves the value. A failed send returns it through `err.into_inner()`. The last sender's departure allows the receiver to drain the queue, then receive a disconnection error. Nonblocking calls distinguish full or empty from disconnected. Timeouts are in milliseconds.
 
-The first public atomic API supports sequential consistency only. Operations on a given atomic have a single modification order. Sequentially consistent operations participate in a total order consistent with program order and synchronization. A read observing a corresponding publishing write acquires prior writes. Thread start, join, successful message transfer and lock release/acquisition are additional synchronization edges.
+[One-shot and broadcast](../../examples/concurrency/channel_oneshot_broadcast.tep) support a single reply or independent cursors over a bounded ring. Blocking broadcast receive reports lagged messages. [Select](../../examples/concurrency/channel_select.tep) returns the index of a ready or disconnected receiver. A registration retains channel storage without keeping an endpoint connected. Readiness reserves no message. Use `try_recv` when consumers compete.
 
-Expose only atomic widths supported by the selected target description. Report whether they are lock-free. Do not silently call a blocking implementation in an interrupt context. Relaxed, acquire, release, fences and mixed-size access rules require a separate validated memory model. Volatile access is for external devices and does not replace atomics.
+## Memory model
 
-## Verification obligations
+Program order and synchronization edges generate a transitive happens-before relation. A data race consists of conflicting unordered accesses to overlapping storage on different threads, at least one a write, unless both are compatible atomic accesses. Data races are forbidden. The implementation has no proof that all safe programs enforce this rule.
 
-Test a dropped receiver while the channel is full, last-sender closure after queued messages, worker creation failure, discarded join handles and nested locking diagnostics. Compile-fail cases must include moving an `Rc` into a worker, sharing an unsynchronized mutable cell, returning a protected reference after the guard drops and passing overlapping slices to simultaneous writers. Run small scheduler-controlled interleaving tests before enabling a primitive by default.
+Work before thread start is visible to the new thread. Completion precedes successful join. Unlock synchronizes with a subsequent acquisition of the same lock. A successful message transfer publishes prior writes to the receiver. A failed or timed-out operation provides no such transfer guarantee. Deadlock freedom, fairness and starvation freedom are outside these guarantees.
+
+[Atomic operations](../../examples/concurrency/sync_atomics.tep) use `sync.Ordering`. Each atomic object has its own modification order. Start with `SeqCst` unless the algorithm has a specific weaker ordering argument.
+
+| Order | Effect |
+| --- | --- |
+| Relaxed | Atomicity and per-object modification order only |
+| Release | Publishes preceding operations |
+| Acquire | A read observing a release or its release sequence acquires those preceding operations |
+| AcqRel | Both effects for read-modify-write |
+| SeqCst | Appropriate acquire/release effects plus a common order for sequentially consistent operations |
+
+Loads allow Relaxed, Acquire or SeqCst. Stores allow Relaxed, Release or SeqCst. Compare-exchange failure is a load and cannot be stronger than success. Invalid combinations panic. Atomic pointer access confers no allocation lifetime. Volatile access supplies no inter-thread fence.
+
+## Parallel collections
+
+[Parallel iterators](../../examples/concurrency/par_iter.tep) operate on arrays, slices and vectors. Use `par_iter` for references, `par_into_iter` for owned elements, and `par_chunks_mut` for disjoint writes. A pipeline ends in a terminal operation such as `sum`, `collect`, `reduce` or `for_each`. Shared callbacks must allow concurrent calls. Use an associative reduction and a neutral identity. Floating-point sums can differ from serial evaluation.
+
+[Parallel sorting](../../examples/concurrency/par_sort.tep) and [fork-join](../../examples/concurrency/par_fork_join.tep) use the active worker pool. Use `par.ParPool.new(n)` and `install` to control parallelism. Avoid waiting for unrelated blocking work inside a parallel callback.

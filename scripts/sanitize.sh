@@ -5,18 +5,18 @@ cd "$(dirname "$0")/.."
 cargo build --locked -q
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-clang -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+clang -pthread -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
         -Xclang -disable-O0-optnone -c runtime/host.c -o "$work/runtime.o"
 instrument() {
     target/debug/tep build "$1" --emit ir > "$work/test.ll"
     opt -passes=verify -disable-output "$work/test.ll"
     sed -E 's/^(define .*) \{$/\1 sanitize_address {/' "$work/test.ll" > "$work/instrumented.ll"
     shift
-    clang -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
+    clang -pthread -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
         "$work/instrumented.ll" "$work/runtime.o" "$@" -lm -o "$work/test"
 }
 export ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1
-for src in examples/*.tep tests/runtime/{drop,guard,watch,failure,process}.tep; do
+for src in examples/*.tep examples/ffi/*.tep tests/runtime/{drop,guard,watch,failure,process}.tep; do
     instrument "$src"
     "$work/test" >/dev/null
     echo "checked $src"

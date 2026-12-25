@@ -2,7 +2,6 @@
 //! the operations emitted for each free binding, before rewriting their places.
 use super::{expr::arity, place::Storage, *};
 use AccessMode::*;
-use tep_frontend::lexer::FormatPart;
 
 fn names(e: &Expr, bound: &mut Vec<String>, out: &mut Vec<Name>) {
     let mut record = |n: &String| {
@@ -12,7 +11,9 @@ fn names(e: &Expr, bound: &mut Vec<String>, out: &mut Vec<Name>) {
     };
     match &e.kind {
         ExprKind::Name(n) => record(n),
-        ExprKind::Field(x, _) | ExprKind::Unary(_, x) | ExprKind::Try(x) => names(x, bound, out),
+        ExprKind::Field(x, _) | ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::Await(x) => {
+            names(x, bound, out)
+        }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             names(a, bound, out);
             names(b, bound, out)
@@ -30,9 +31,23 @@ fn names(e: &Expr, bound: &mut Vec<String>, out: &mut Vec<Name>) {
         }
         ExprKind::Format(parts) => {
             for p in parts {
-                if let FormatPart::Field(path) = p {
-                    record(&path[0])
+                if let FormatItem::Expr(expr) = p {
+                    names(expr, bound, out);
                 }
+            }
+        }
+        ExprKind::Match(subj, cases) => {
+            names(subj, bound, out);
+            for c in cases {
+                let len = bound.len();
+                pat_names(&c.pat, bound);
+                if let Some(g) = &c.guard {
+                    names(g, bound, out);
+                }
+                for s in &c.body {
+                    stmt_names(s, bound, out);
+                }
+                bound.truncate(len);
             }
         }
         ExprKind::Closure(_, args, body) => {
@@ -42,6 +57,93 @@ fn names(e: &Expr, bound: &mut Vec<String>, out: &mut Vec<Name>) {
             bound.truncate(len)
         }
         ExprKind::Lit(_) => {}
+    }
+}
+
+fn pat_names(pat: &Pattern, bound: &mut Vec<String>) {
+    match &pat.kind {
+        PatKind::Bind(n) => bound.push(n.clone()),
+        PatKind::Path(_, Some(ps)) | PatKind::Tuple(ps) | PatKind::Or(ps) => {
+            for p in ps {
+                pat_names(p, bound);
+            }
+        }
+        PatKind::Record(_, fields, _) => {
+            for (_, p) in fields {
+                pat_names(p, bound);
+            }
+        }
+        PatKind::Wild | PatKind::Lit(_) | PatKind::Path(_, None) => {}
+    }
+}
+
+fn stmt_names(stmt: &Stmt, bound: &mut Vec<String>, out: &mut Vec<Name>) {
+    match &stmt.kind {
+        StmtKind::Bind { pat, value, .. } => {
+            names(value, bound, out);
+            pat_names(pat, bound);
+        }
+        StmtKind::Assign(a, _, b) => {
+            names(a, bound, out);
+            names(b, bound, out);
+        }
+        StmtKind::Expr(e) | StmtKind::Return(Some(e)) => names(e, bound, out),
+        StmtKind::If(branches, other) => {
+            for (c, b) in branches {
+                names(c, bound, out);
+                let len = bound.len();
+                for s in b {
+                    stmt_names(s, bound, out);
+                }
+                bound.truncate(len);
+            }
+            if let Some(b) = other {
+                let len = bound.len();
+                for s in b {
+                    stmt_names(s, bound, out);
+                }
+                bound.truncate(len);
+            }
+        }
+        StmtKind::While(c, b) => {
+            names(c, bound, out);
+            let len = bound.len();
+            for s in b {
+                stmt_names(s, bound, out);
+            }
+            bound.truncate(len);
+        }
+        StmtKind::For(p, e, b) => {
+            names(e, bound, out);
+            let len = bound.len();
+            pat_names(p, bound);
+            for s in b {
+                stmt_names(s, bound, out);
+            }
+            bound.truncate(len);
+        }
+        StmtKind::Match(subj, cases) => {
+            names(subj, bound, out);
+            for c in cases {
+                let len = bound.len();
+                pat_names(&c.pat, bound);
+                if let Some(g) = &c.guard {
+                    names(g, bound, out);
+                }
+                for s in &c.body {
+                    stmt_names(s, bound, out);
+                }
+                bound.truncate(len);
+            }
+        }
+        StmtKind::Unsafe(b) => {
+            let len = bound.len();
+            for s in b {
+                stmt_names(s, bound, out);
+            }
+            bound.truncate(len);
+        }
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
     }
 }
 
@@ -148,6 +250,7 @@ impl Checker<'_> {
             inputs: vec![],
             result_life: Regions::new(),
             params: self.sig.params.clone(),
+            async_: false,
         };
         let mut child = Checker::new(self.world, &symbol, &sig);
         child.inf = std::mem::take(&mut self.inf);

@@ -1,0 +1,7 @@
+format = 1
+
+[[package]]
+name = "parstats"
+version = "0.1.0"
+source = "workspace:parstats"
+dependencies = []

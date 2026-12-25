@@ -94,6 +94,18 @@ impl Checker<'_> {
                     self.warnings
                         .push(Diagnostic::new("W0330", expr.span, "unused Option"))
                 }
+                if let Ty::Adt(name, _) = self.ty(id)
+                    && matches!(
+                        crate::concurrency::builtin_concurrency_adt(self.world, &name),
+                        Some("JoinHandle")
+                    )
+                {
+                    self.warnings.push(Diagnostic::new(
+                        "W0401",
+                        expr.span,
+                        "unused JoinHandle; thread will be detached on drop",
+                    ));
+                }
             }
             StmtKind::Return(expr) => {
                 let id = if let Some(e) = expr {

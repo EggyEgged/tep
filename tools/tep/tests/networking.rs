@@ -824,7 +824,7 @@ fn main():
         r#"import std.http
 import std.env
 
-fn main():
+async fn main():
     let args = env.args().expect("args")
     let good_port = args[1].as_str()
     let wrong_port = args[2].as_str()
@@ -852,6 +852,13 @@ fn main():
     # 3. With CA trusted, mismatched hostname/IP SAN (example.invalid) MUST fail.
     assert(trusted.get(w_ip.as_str()).is_err())
     assert(trusted.get(w_dns.as_str()).is_err())
+    let pool = http.ConnectionPool.new(2, 4)
+    let async_trusted = http.AsyncClient.new().with_ca_file(ca).with_pool(pool.clone())
+    let r4 = (await async_trusted.get(g_health.as_str())).expect("async https GET")
+    assert(r4.status == 200 and r4.body_text().expect("text").as_str() == "{\"tls\":true}")
+    let async_default = http.AsyncClient.new().with_pool(pool)
+    assert((await async_default.get(g_health.as_str())).is_err())
+    assert((await async_trusted.get(w_ip.as_str())).is_err())
     print("https ok")
 "#,
     )
@@ -871,7 +878,7 @@ fn main():
         .args([
             server_pem.to_str().unwrap(),
             server_key.to_str().unwrap(),
-            "4",
+            "6",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -888,7 +895,7 @@ fn main():
         .args([
             wrong_pem.to_str().unwrap(),
             wrong_key.to_str().unwrap(),
-            "2",
+            "3",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

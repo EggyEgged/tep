@@ -1,10 +1,17 @@
 mod alloc;
 mod arithmetic;
+mod async_io;
+mod async_rt;
+mod async_sm;
+mod channel;
 mod checked;
 mod cleanup;
 mod data;
 mod ffi;
+mod par;
 mod runtime;
+mod sync;
+mod thread;
 use crate::HOST;
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +38,16 @@ pub fn emit_entry(program: &Program, sources: &Sources, entry: Option<&str>) -> 
         drops: BTreeMap::new(),
     };
     for body in program.functions.values() {
-        emitter.function(body)?;
+        if program
+            .world
+            .functions
+            .get(&body.name)
+            .is_some_and(|sig| sig.async_)
+        {
+            emitter.emit_async_function(body)?;
+        } else {
+            emitter.function(body)?;
+        }
     }
     emitter.emit_drops();
     emitter.bridges();
@@ -42,7 +58,9 @@ pub fn emit_entry(program: &Program, sources: &Sources, entry: Option<&str>) -> 
             emitter.line("  call void @tep_rt_set_args(i32 %argc, ptr %argv)");
         }
         let output = &program.world.functions[entry].output;
-        if output.is_adt("Result") {
+        if program.world.functions[entry].async_ {
+            emitter.emit_async_main(entry, output);
+        } else if output.is_adt("Result") {
             let ty = emitter.ty(output);
             emitter.declare("void @tep_rt_io_error(i32, i32)");
             emitter.line(format!("  %result = call {ty} @tep.{entry}()"));
@@ -127,6 +145,7 @@ impl Emitter<'_> {
             Ty::Ref(_, inner) if matches!(**inner, Ty::Dyn(_)) => "{ ptr, ptr }".into(),
             Ty::Ref(_, inner) if !inner.sized() => format!("{{ ptr, i{} }}", self.ptr_width()),
             Ty::Ref(..) | Ty::Raw(..) | Ty::Fn(..) => "ptr".into(),
+            Ty::Future(_) => "{ ptr, ptr }".into(),
             Ty::Array(t, n) => format!("[{n} x {}]", self.ty(t)),
             Ty::Closure(env) => self.ty(&Ty::Tuple(env.fields.clone())),
             Ty::Tuple(fields) => format!(
@@ -141,7 +160,102 @@ impl Emitter<'_> {
             Ty::Adt(n, args) if n == "Box" && matches!(args.first(), Some(Ty::Dyn(_))) => {
                 "{ ptr, ptr }".into()
             }
+            Ty::Adt(n, _)
+                if matches!(
+                    tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n),
+                    Some(
+                        "Future"
+                            | "LocalFuture"
+                            | "MutexGuard"
+                            | "RwLockReadGuard"
+                            | "RwLockWriteGuard"
+                            | "AsyncMutexGuard"
+                    )
+                ) =>
+            {
+                "{ ptr, ptr }".into()
+            }
             Ty::Adt(n, _) if n == "Box" => "ptr".into(),
+            Ty::Adt(n, _)
+                if matches!(
+                    tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n),
+                    Some(
+                        "Arc"
+                            | "Weak"
+                            | "Rc"
+                            | "Mutex"
+                            | "RwLock"
+                            | "Condvar"
+                            | "Barrier"
+                            | "Semaphore"
+                            | "SemaphorePermit"
+                            | "Once"
+                            | "OnceLock"
+                            | "JoinHandle"
+                            | "ScopedJoinHandle"
+                            | "Scope"
+                            | "ThreadPool"
+                            | "LocalKey"
+                            | "Sender"
+                            | "Receiver"
+                            | "OneshotSender"
+                            | "OneshotReceiver"
+                            | "Select"
+                            | "Runtime"
+                            | "Task"
+                            | "CancellationToken"
+                            | "AsyncMutex"
+                            | "AsyncSender"
+                            | "AsyncReceiver"
+                            | "ParPool"
+                    )
+                ) =>
+            {
+                "ptr".into()
+            }
+            Ty::Adt(n, _)
+                if tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n)
+                    == Some("AtomicBool") =>
+            {
+                "i1".into()
+            }
+            Ty::Adt(n, _)
+                if matches!(
+                    tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n),
+                    Some("AtomicI32" | "AtomicU32")
+                ) =>
+            {
+                "i32".into()
+            }
+            Ty::Adt(n, _)
+                if matches!(
+                    tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n),
+                    Some("AtomicI64" | "AtomicU64" | "AtomicIsize" | "AtomicUsize")
+                ) =>
+            {
+                "i64".into()
+            }
+            Ty::Adt(n, _)
+                if tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n)
+                    == Some("AtomicPtr") =>
+            {
+                "ptr".into()
+            }
+            Ty::Adt(n, args)
+                if tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n)
+                    == Some("Cell")
+                    && args.len() == 1 =>
+            {
+                self.ty(&args[0])
+            }
+            Ty::Adt(n, args)
+                if tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n)
+                    == Some("RefCell")
+                    && args.len() == 1 =>
+            {
+                format!("{{ i64, {} }}", self.ty(&args[0]))
+            }
+            Ty::Adt(n, _) if n == "SliceIterMut" => "{ ptr, i64, i64 }".into(),
             Ty::Adt(n, _) if n == "VecIntoIter" => "{ ptr, i64, i64, i64 }".into(),
             Ty::Adt(..) if t.is_buffer() => "{ ptr, i64, i64 }".into(),
             Ty::Adt(..) => self.nominal(t),

@@ -1,0 +1,29 @@
+import std.sync
+import std.thread
+
+# Both threads hold their first permit before trying to acquire the second.
+# Neither releases until both timeouts fire, even if one thread runs far ahead.
+
+fn contend(
+    first: sync.Arc[sync.Semaphore],
+    second: sync.Arc[sync.Semaphore],
+    gate: sync.Arc[sync.Barrier]
+):
+    let permit = (*first).acquire()
+    let _ = (*gate).wait()
+    assert((*second).acquire_timeout_ms(5).is_none())
+    let _ = (*gate).wait()
+    drop(permit)
+
+fn main():
+    let left = sync.Arc.new(sync.Semaphore.new(1))
+    let right = sync.Arc.new(sync.Semaphore.new(1))
+    let gate = sync.Arc.new(sync.Barrier.new(2))
+    let a = left.clone()
+    let b = right.clone()
+    let start = gate.clone()
+    let worker = thread.spawn(move || contend(a, b, start)).expect("spawn")
+    contend(right.clone(), left.clone(), gate)
+    worker.join()
+    assert((*left).available() == 1)
+    assert((*right).available() == 1)

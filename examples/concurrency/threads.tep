@@ -1,0 +1,58 @@
+import std.thread
+
+fn make_greeting(who: String) -> String:
+    return f"hello, {who}"
+
+fn make_numbers(count: i32) -> Vec[i32]:
+    var out: Vec[i32] = []
+    for i in 0..count:
+        out.push(i * 10)
+    return out
+
+fn parked_worker() -> i32:
+    thread.park()
+    return 7
+
+fn main():
+    # Exact target syntax
+    let worker = thread.spawn(move || 42).expect("spawn")
+    let result = worker.join()
+    print(result)
+
+    # Available parallelism, sleep, and cooperative yield
+    let cpus = thread.available_parallelism()
+    assert(cpus >= 1)
+    thread.sleep_ms(1)
+    thread.yield_now()
+
+    # Named thread with explicit stack size
+    let builder = thread.Builder.new().name("worker-1").stack_size(262144)
+    let named = builder.spawn(
+        move || thread.current().name().unwrap_or(String.from("unnamed"))
+    ).expect(
+        "named spawn"
+    )
+    let observed_name = named.thread().name().unwrap_or(String.from("none"))
+    print(observed_name)
+    print(named.join())
+
+    # Park / unpark synchronization
+    let parker = thread.spawn(move || parked_worker()).expect("parker spawn")
+    parker.thread().unpark()
+    print(parker.join())
+
+    # Self unpark with park_timeout_ms
+    let me = thread.current()
+    me.unpark()
+    print(thread.park_timeout_ms(100))
+    print(thread.park_timeout_ms(5))
+
+    # Returning owned String and Vec from spawned threads
+    let name = String.from("tep")
+    let greeter = thread.spawn(move || make_greeting(name)).expect("greeter spawn")
+    print(greeter.join())
+
+    let vec_worker = thread.spawn(move || make_numbers(4)).expect("vec spawn")
+    let nums = vec_worker.join()
+    print(nums.len())
+    print(nums[3])

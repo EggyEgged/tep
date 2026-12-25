@@ -17,7 +17,7 @@ Good early pilots include a bounded parser, fixed-size numerical transform, data
 | C cleanup labels | Owners with `Drop` and fallible `finish` | Early returns clean up, panic aborts |
 | C preprocessor configuration | Manifest features, target settings or a shim | Avoid changing the ABI under a feature |
 | Rust owned buffer or slice | `Vec[T]` or `&[T]` | Check indexing, sizing and conversion semantics |
-| Rust match expression | `match` statement with explicit returns | Preserve every guard and fallback |
+| Rust match expression | `match` expression with indented case values | Preserve every guard and fallback |
 | Rust trait bounds | `[T: Trait]` and `impl Trait for Type` | Coherence and dynamic dispatch restrictions differ |
 | Rust error propagation | `?` with explicit `map_err` when needed | No implicit conversion of error type |
 | Rust closure taking ownership | `move \|x\| ...` | Check capture size and surviving borrows |

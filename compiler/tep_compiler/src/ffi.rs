@@ -66,7 +66,10 @@ impl World {
             .is_some_and(|(d, _)| d.repr.as_deref() == Some("C"))
     }
     fn compatible(&self, t: &Ty) -> bool {
-        scalar(t) || self.compatible_ptr(t, 16)
+        self.compatible_inner(t, 16)
+    }
+    fn compatible_inner(&self, t: &Ty, depth: usize) -> bool {
+        scalar(t) || self.compatible_ptr(t, depth) || self.compatible_fn(t, depth)
     }
     fn compatible_ptr(&self, t: &Ty, depth: usize) -> bool {
         if depth == 0 {
@@ -75,6 +78,18 @@ impl World {
         match t {
             Ty::Raw(_, inner) => {
                 scalar(inner) || self.c_record(inner) || self.compatible_ptr(inner, depth - 1)
+            }
+            _ => false,
+        }
+    }
+    fn compatible_fn(&self, t: &Ty, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match t {
+            Ty::Fn(args, ret) => {
+                args.iter().all(|a| self.compatible_inner(a, depth - 1))
+                    && (**ret == Ty::Unit || self.compatible_inner(ret, depth - 1))
             }
             _ => false,
         }
@@ -126,8 +141,18 @@ impl World {
         text: &mut String,
     ) {
         let mut ty = ty;
-        while let Ty::Raw(_, t) | Ty::Array(t, _) = ty {
-            ty = t
+        loop {
+            match ty {
+                Ty::Raw(_, t) | Ty::Array(t, _) => ty = t,
+                Ty::Fn(args, ret) => {
+                    for arg in args {
+                        self.emit_record(arg, seen, text);
+                    }
+                    self.emit_record(ret, seen, text);
+                    return;
+                }
+                _ => break,
+            }
         }
         let Ty::Adt(name, _) = ty else { return };
         if !seen.insert(name.clone()) {
@@ -147,13 +172,7 @@ impl World {
         }
         let _ = writeln!(text, "{} {{", spelling(ty));
         for field in &def.fields {
-            let mut declarator = field.name.clone();
-            let mut inner = &field.ty;
-            while let Ty::Array(t, n) = inner {
-                let _ = write!(declarator, "[{n}]");
-                inner = t;
-            }
-            let _ = writeln!(text, "    {} {declarator};", spelling(inner));
+            let _ = writeln!(text, "    {};", declarator(&field.ty, &field.name));
         }
         text.push_str("};\n\n");
     }
@@ -246,15 +265,22 @@ impl World {
                 continue;
             }
             for m in &self.defs[&name].fields {
-                let mut ty = &m.ty;
-                while let Ty::Array(t, _) | Ty::Raw(_, t) = ty {
-                    ty = t
-                }
-                if self.c_record(ty) {
-                    let before = seen.len();
-                    self.emit_record(ty, &mut seen, &mut text);
-                    if seen.len() > before {
-                        pending.extend(seen.difference(&expanded).cloned());
+                let mut stack = vec![&m.ty];
+                while let Some(ty) = stack.pop() {
+                    match ty {
+                        Ty::Array(t, _) | Ty::Raw(_, t) => stack.push(t),
+                        Ty::Fn(args, ret) => {
+                            stack.extend(args);
+                            stack.push(ret);
+                        }
+                        _ if self.c_record(ty) => {
+                            let before = seen.len();
+                            self.emit_record(ty, &mut seen, &mut text);
+                            if seen.len() > before {
+                                pending.extend(seen.difference(&expanded).cloned());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -274,9 +300,9 @@ impl World {
                 .zip(&f.args)
                 .map(|(ty, (n, _))| {
                     if c_keyword(&n.kind) {
-                        spelling(ty)
+                        declarator(ty, "")
                     } else {
-                        format!("{} {}", spelling(ty), n.kind)
+                        declarator(ty, &n.kind)
                     }
                 })
                 .collect::<Vec<_>>()
@@ -284,11 +310,52 @@ impl World {
             if params.is_empty() {
                 params.push_str("void")
             }
-            let _ = writeln!(text, "{} {symbol}({params});", spelling(&sig.output));
+            let _ = writeln!(
+                text,
+                "{};",
+                declarator(&sig.output, &format!("{symbol}({params})"))
+            );
         }
         text
     }
 }
+fn declarator(ty: &Ty, name: &str) -> String {
+    match ty {
+        Ty::Array(..) => {
+            let mut dims = String::new();
+            let mut inner = ty;
+            while let Ty::Array(t, n) = inner {
+                let _ = write!(dims, "[{n}]");
+                inner = t;
+            }
+            declarator(inner, &format!("{name}{dims}"))
+        }
+        Ty::Fn(args, ret) => {
+            let params = if args.is_empty() {
+                "void".into()
+            } else {
+                args.iter()
+                    .map(|a| declarator(a, ""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let inner = if name.is_empty() {
+                "(*)".into()
+            } else {
+                format!("(*{name})")
+            };
+            declarator(ret, &format!("{inner}({params})"))
+        }
+        _ => {
+            if name.is_empty() {
+                spelling(ty)
+            } else {
+                format!("{} {name}", spelling(ty))
+            }
+        }
+    }
+}
+
 fn spelling(ty: &Ty) -> String {
     match ty {
         Ty::Unit => "void".into(),

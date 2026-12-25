@@ -1,0 +1,35 @@
+import std.par
+
+fn sum_slice(values: &[i32]) -> i32:
+    var total = 0
+    for v in values:
+        total += *v
+    return total
+
+fn double_chunk(chunk: &mut [i32]):
+    for i in 0..chunk.len():
+        chunk[i] = chunk[i] * 2
+
+fn main():
+    let data = [1, 2, 3, 4, 5, 6, 7, 8]
+    let mid = data.len() / 2
+    let left = &data[0..mid]
+    let right = &data[mid..data.len()]
+    let (a, b) = par.join(
+        move || sum_slice(left),
+        move || sum_slice(right),
+    )
+    print(a + b)
+
+    let pool = par.ParPool.new(2).expect("create pool")
+    print(pool.threads())
+
+    let total = pool.install(|| data.par_iter().map(|x| *x * 3).sum())
+    print(total)
+
+    var work = [1, 2, 3, 4, 5, 6]
+    par.chunks_mut(&mut work, 2, |chunk| double_chunk(chunk))
+    print(work[0])
+    print(work[5])
+
+    pool.shutdown()

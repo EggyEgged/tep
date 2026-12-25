@@ -1,0 +1,79 @@
+import std.task
+
+async fn producer(tx: task.AsyncSender[String], prefix: String, count: i32):
+    for i in 0..count:
+        let msg = f"{prefix}-{i}"
+        (await tx.send(msg)).expect("async send")
+    tx.close()
+
+async fn consumer(rx: task.AsyncReceiver[String]) -> usize:
+    var total_bytes: usize = 0
+    while true:
+        match await rx.recv():
+            case Ok(msg):
+                total_bytes += msg.len()
+            case Err(_):
+                return total_bytes
+    return total_bytes
+
+async fn run_channels():
+    # 1. Bounded channel: backpressure, Full recovery, clone, and drain after close.
+    let (tx, rx): (task.AsyncSender[String], task.AsyncReceiver[String]) = task.bounded(2)
+    assert(tx.len() == 0)
+    assert(not tx.is_closed())
+
+    tx.try_send(String.from("a")).expect("try_send a")
+    tx.try_send(String.from("b")).expect("try_send b")
+    assert(tx.len() == 2)
+
+    let recovered = match tx.try_send(String.from("overflow")):
+        case Ok(_):
+            panic("expected Full")
+        case Err(err):
+            match err:
+                case task.TrySendError.Full(val):
+                    val
+                case task.TrySendError.Disconnected(_):
+                    panic("unexpected Disconnected")
+    assert(recovered.as_str() == "overflow")
+
+    let first = (await rx.recv()).expect("recv a")
+    let second = (await rx.recv()).expect("recv b")
+    assert(first.as_str() == "a")
+    assert(second.as_str() == "b")
+
+    let p1 = task.spawn(producer(tx.clone(), String.from("p1"), 5))
+    let p2 = task.spawn(producer(tx, String.from("p2"), 5))
+    let c = task.spawn(consumer(rx))
+
+    await p1.join()
+    await p2.join()
+    let bytes = await c.join()
+    assert(bytes == 40)
+
+    # 2. Unbounded channel and Disconnect value recovery.
+    let (utx, urx): (task.AsyncSender[String], task.AsyncReceiver[String]) = task.unbounded()
+    (await utx.send(String.from("hello"))).expect("unbounded send")
+    assert(utx.len() == 1)
+    let got = utx.is_closed()
+    assert(not got)
+    let popped = urx.try_recv().expect("try_recv hello")
+    assert(popped.as_str() == "hello")
+    match urx.try_recv():
+        case Err(task.TryRecvError.Empty):
+            pass
+        case _:
+            panic("expected Empty")
+
+    urx.close()
+    assert(utx.is_closed())
+    let unsent = match await utx.send(String.from("keep-me")):
+        case Ok(_):
+            panic("expected Disconnected")
+        case Err(err):
+            err.into_inner()
+    assert(unsent.as_str() == "keep-me")
+
+async fn main():
+    await run_channels()
+    print("async_channels ok")

@@ -148,6 +148,24 @@ impl World {
                     budget,
                 )?;
             }
+            (TypeKind::Path(_, actual), Ty::Adt(name, actual_tys)) if name == "SliceIterMut" => {
+                let Some(TypeKind::Lifetime(life)) = actual.first().map(|a| &a.kind) else {
+                    return Err(unsupported());
+                };
+                if actual.len() != 2 || actual_tys.len() != 1 {
+                    return Err(unsupported());
+                }
+                out.insert(child(0), lookup(life)?);
+                self.named_regions(
+                    &actual[1],
+                    &actual_tys[0],
+                    scope,
+                    child(usize::MAX),
+                    elision,
+                    out,
+                    budget,
+                )?;
+            }
             (TypeKind::Path(raw_path, actual), Ty::Adt(name, _)) => {
                 let canonical = self.canonical(&dotted(raw_path), t.span);
                 let def_item = self
@@ -466,6 +484,13 @@ impl Signature {
                         let mut p = path;
                         p.push(usize::MAX);
                         todo.push((args[0].clone(), p));
+                    }
+                    Ty::Adt(_, args) if t.is_adt("SliceIterMut") => {
+                        if !args.is_empty() && world.has_ref(&args[0]) {
+                            let mut p = path;
+                            p.push(usize::MAX);
+                            todo.push((args[0].clone(), p));
+                        }
                     }
                     _ if t.sequence_item().is_some() => {
                         let mut p = path;

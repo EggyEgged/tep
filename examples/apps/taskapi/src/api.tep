@@ -5,17 +5,27 @@ import package.sqlite
 import package.log
 
 const ROUTE_HEALTH: u64 = 1
+
 const ROUTE_LIST_TASKS: u64 = 2
+
 const ROUTE_CREATE_TASK: u64 = 3
+
 const ROUTE_GET_TASK: u64 = 4
+
 const ROUTE_PUT_TASK: u64 = 5
+
 const ROUTE_PATCH_TASK: u64 = 6
+
 const ROUTE_DELETE_TASK: u64 = 7
 
 const MAX_TITLE_CHARS: usize = 200
+
 const MAX_DESC_CHARS: usize = 2000
+
 const DEFAULT_LIST_LIMIT: i64 = 100
+
 const MAX_LIST_LIMIT: i64 = 1000
+
 const MAX_LIST_OFFSET: i64 = 1000000000
 
 ## Build the HTTP router for all taskapi endpoints.
@@ -270,7 +280,12 @@ fn handle_list_tasks(db: &sqlite.Database, req: &http.Request) -> http.Response:
                     return error_response(400, "offset must be a non-negative integer")
         case Ok(None):
             pass
-    match db.list_tasks(opt_as_str(&status_filter), opt_as_str(&priority_filter), limit, offset):
+    match db.list_tasks(
+        opt_as_str(&status_filter),
+        opt_as_str(&priority_filter),
+        limit,
+        offset
+    ):
         case Err(_):
             return error_response(500, "failed to list tasks")
         case Ok(tasks):
@@ -359,7 +374,13 @@ fn handle_create_task(db: &sqlite.Database, req: &http.Request) -> http.Response
                 case Ok(body):
                     let tid = task.id
                     let location = f"/tasks/{tid}"
-                    match http.Response.json(201, body.as_str()).with_header("Location", location.as_str()):
+                    match http.Response.json(
+                        201,
+                        body.as_str()
+                    ).with_header(
+                        "Location",
+                        location.as_str()
+                    ):
                         case Ok(resp):
                             return resp
                         case Err(_):
@@ -395,7 +416,11 @@ fn handle_get_task(db: &sqlite.Database, params: &[(String, String)]) -> http.Re
                 case Err(_):
                     return error_response(500, "failed to encode task")
 
-fn handle_put_task(db: &sqlite.Database, params: &[(String, String)], req: &http.Request) -> http.Response:
+fn handle_put_task(
+    db: &sqlite.Database,
+    params: &[(String, String)],
+    req: &http.Request
+) -> http.Response:
     var id: i64 = 0
     match parse_id_param(params):
         case Err(resp):
@@ -483,7 +508,11 @@ fn handle_put_task(db: &sqlite.Database, params: &[(String, String)], req: &http
                 case Err(_):
                     return error_response(500, "failed to encode task")
 
-fn handle_patch_task(db: &sqlite.Database, params: &[(String, String)], req: &http.Request) -> http.Response:
+fn handle_patch_task(
+    db: &sqlite.Database,
+    params: &[(String, String)],
+    req: &http.Request
+) -> http.Response:
     var id: i64 = 0
     match parse_id_param(params):
         case Err(resp):
@@ -599,12 +628,41 @@ fn handle_delete_task(db: &sqlite.Database, params: &[(String, String)]) -> http
             return http.Response.empty(204)
 
 ## Dispatch a parsed HTTP request through `router` against `db`.
-pub fn handle_request(router: &http.Router, db: &sqlite.Database, req: &http.Request) -> http.Response:
+pub fn handle_request(
+    router: &http.Router,
+    db: &sqlite.Database,
+    req: &http.Request
+) -> http.Response:
+    if db.rollback_if_active().is_err():
+        return error_response(503, "database unavailable")
+    let method = req.method.as_str()
+    if method != "POST" and method != "PUT" and method != "PATCH" and method != "DELETE":
+        return dispatch(router, db, req)
+        # The entire update, including the read before PATCH and the row returned
+        # after INSERT/UPDATE, belongs to one transaction. Never wait on I/O here.
+    if db.begin_write().is_err():
+        return error_response(503, "database write unavailable")
+    let response = dispatch(router, db, req)
+    if response.status < 400 and db.commit().is_ok():
+        return response
+    if db.rollback_if_active().is_err():
+        return error_response(500, "database rollback failed")
+    if response.status < 400:
+        return error_response(500, "database commit failed")
+    return response
+
+fn dispatch(router: &http.Router, db: &sqlite.Database, req: &http.Request) -> http.Response:
     match router.match_route(req.method.as_str(), req.path.as_str()):
         case http.RouteMatch.NotFound:
             return error_response(404, "route not found")
         case http.RouteMatch.MethodNotAllowed(allow):
-            match error_response(405, "method not allowed").with_header("Allow", allow.as_str()):
+            match error_response(
+                405,
+                "method not allowed"
+            ).with_header(
+                "Allow",
+                allow.as_str()
+            ):
                 case Ok(resp):
                     return resp
                 case Err(_):

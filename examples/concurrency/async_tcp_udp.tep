@@ -1,0 +1,90 @@
+import std.net
+import std.task
+
+async fn handle_echo(stream: net.AsyncTcpStream) -> usize:
+    var conn = stream
+    var echoed: usize = 0
+    while true:
+        let chunk = (await conn.read(1024)).expect("tcp read")
+        if chunk.is_empty():
+            break
+        (await conn.write_all(&chunk)).expect("tcp write_all")
+        echoed += chunk.len()
+    (await conn.shutdown()).expect("tcp shutdown")
+    return echoed
+
+async fn tcp_client_task(port: u64, id: i32) -> String:
+    var client = (await net.AsyncTcpStream.connect("127.0.0.1", port)).expect("tcp connect")
+    client.set_nodelay(true).expect("set_nodelay")
+    let msg = f"ping-{id}"
+    (await client.write_all(msg.bytes())).expect("client write_all")
+    var reply: Vec[u8] = []
+    while reply.len() < msg.len():
+        let part = (await client.read(1024)).expect("client read")
+        if part.is_empty():
+            break
+        for b in &part:
+            reply.push(*b)
+    (await client.shutdown()).expect("client shutdown")
+    return String.from_utf8(reply).expect("valid utf-8 echo")
+
+async fn run_tcp_echo():
+    let listener = (await net.AsyncTcpListener.bind("127.0.0.1", 0)).expect("tcp bind")
+    let port = listener.local_port().expect("local_port")
+
+    let server_task = task.spawn(async_serve_four(listener))
+
+    var clients: Vec[task.Task[String]] = []
+    for i in 0..4:
+        clients.push(task.spawn(tcp_client_task(port, i.truncate_i32())))
+
+    for i in 0..4:
+        let got = await clients.remove(0).join()
+        let want = f"ping-{i}"
+        assert(got.as_str() == want.as_str())
+
+    let total_bytes = await server_task.join()
+    assert(total_bytes == 24)
+
+async fn async_serve_four(listener: net.AsyncTcpListener) -> usize:
+    var handlers: Vec[task.Task[usize]] = []
+    for _ in 0..4:
+        let stream = (await listener.accept()).expect("tcp accept")
+        handlers.push(task.spawn(handle_echo(stream)))
+    var total: usize = 0
+    for h in handlers:
+        total += await h.join()
+    listener.close().expect("listener close")
+    return total
+
+async fn run_udp_ping_pong():
+    var server = (await net.AsyncUdpSocket.bind("127.0.0.1", 0)).expect("udp server bind")
+    var client = (await net.AsyncUdpSocket.bind("127.0.0.1", 0)).expect("udp client bind")
+    let server_port = server.local_port().expect("udp server port")
+    let client_port = client.local_port().expect("udp client port")
+
+    (await client.send_to("ping".bytes(), "127.0.0.1", server_port)).expect("udp send ping")
+    let (
+        ping_bytes,
+        from_ip,
+        from_port
+    ) = (
+        await server.recv_from(1024)
+    ).expect(
+        "udp recv ping"
+    )
+    assert(from_ip.as_str() == "127.0.0.1")
+    assert(from_port == client_port)
+    assert(String.from_utf8(ping_bytes).expect("utf-8").as_str() == "ping")
+
+    (await server.send_to("pong".bytes(), from_ip.as_str(), from_port)).expect("udp send pong")
+    let (pong_bytes, _, _) = (await client.recv_from(1024)).expect("udp recv pong")
+    assert(String.from_utf8(pong_bytes).expect("utf-8").as_str() == "pong")
+
+    server.close().expect("udp server close")
+    client.close().expect("udp client close")
+
+async fn main():
+    await run_tcp_echo()
+    await run_udp_ping_pong()
+    print("async_tcp_udp ok")

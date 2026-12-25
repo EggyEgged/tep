@@ -1,0 +1,4 @@
+error[E0501] 'Send' is a compiler-derived marker trait and cannot be implemented manually
+    --> C04.tep:4:6
+  4 | impl Send for Token:
+    |      ^^^^

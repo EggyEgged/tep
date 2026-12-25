@@ -79,7 +79,7 @@ fn malformed_tokens() {
         "'\\u{d800}'",
         "\"unfinished",
         "f\"{a\"",
-        "f\"{a()}\"",
+        "f\"{}\"",
         "f\"}\"",
         "[a)",
         "(",
@@ -211,4 +211,20 @@ fn malformed_generated_sources_terminate() {
             parse(&src, &t);
         }
     }
+}
+
+#[test]
+fn method_docs_follow_the_declaration_indent() {
+    let code = "impl Key:
+    fn first():
+        if true:
+            pass
+
+    ## Access the current thread's key.
+    ## Return an owned value.
+    fn second():
+        pass
+";
+    let src = Source::new(0, "methods.tep", code);
+    assert_eq!(tep_frontend::format::format_source(&src).unwrap(), code);
 }

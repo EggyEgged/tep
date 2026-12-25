@@ -25,6 +25,9 @@ pub(super) fn expand(world: &mut World, bodies: &mut BTreeMap<String, Body>) -> 
                 let key = (name.clone(), subs.clone());
                 if let Some(symbol) = instances.get(&key) {
                     name.clone_from(symbol);
+                    if let Ty::Future(info) = &mut body.locals[dst.base].ty {
+                        info.symbol = symbol.clone();
+                    }
                     continue;
                 }
                 let item = world.items[name].clone();
@@ -39,7 +42,7 @@ pub(super) fn expand(world: &mut World, bodies: &mut BTreeMap<String, Body>) -> 
                     }
                     e
                 };
-                if chain.len() >= 32 || instances.len() >= 1024 {
+                if chain.len() >= 32 || instances.len() >= 4096 {
                     return Err(explain(Diagnostic::new(
                         "E0501",inst.span,format!("specialization limit reached in '{}'", item.name.kind),
                     ).help("check whether recursive calls keep adding another container to a type argument")));
@@ -68,6 +71,9 @@ pub(super) fn expand(world: &mut World, bodies: &mut BTreeMap<String, Body>) -> 
                 bodies.insert(symbol.clone(), concrete);
                 work.push_back((symbol.clone(), trail));
                 *name = symbol;
+                if let Ty::Future(info) = &mut body.locals[dst.base].ty {
+                    info.symbol = name.clone();
+                }
             }
         }
         bodies.insert(caller, body);

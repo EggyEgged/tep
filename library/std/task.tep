@@ -1,0 +1,322 @@
+## Optional native epoll + monotonic timer async runtime, tasks, combinators,
+## cancellation tokens, async mutexes, and async MPMC channels.
+
+# ---------------------------------------------------------------------------
+# Error and combinator result types
+# ---------------------------------------------------------------------------
+
+## Error returned by timeout_ms when the deadline expires before the future completes.
+pub enum TimeoutError:
+    Elapsed
+
+impl Copy for TimeoutError:
+    pass
+
+## Outcome returned by select when one of two concurrent futures finishes first.
+pub enum Either[A, B]:
+    First(A)
+    Second(B)
+
+## Error returned by AsyncSender.send when no receiver remains.
+pub enum SendError[T]:
+    Disconnected(T)
+
+impl[T] SendError[T]:
+    ## Recover the original unsent value.
+    pub fn into_inner(self) -> T:
+        match self:
+            case SendError.Disconnected(val):
+                return val
+
+## Error returned by AsyncSender.try_send when the channel is full or disconnected.
+pub enum TrySendError[T]:
+    Full(T)
+    Disconnected(T)
+
+impl[T] TrySendError[T]:
+    ## Recover the original unsent value.
+    pub fn into_inner(self) -> T:
+        match self:
+            case TrySendError.Full(val):
+                return val
+            case TrySendError.Disconnected(val):
+                return val
+
+## Error returned by AsyncReceiver.recv when no sender remains.
+pub enum RecvError:
+    Disconnected
+
+impl Copy for RecvError:
+    pass
+
+## Error returned by AsyncReceiver.try_recv when no value is ready or no sender remains.
+pub enum TryRecvError:
+    Empty
+    Disconnected
+
+impl Copy for TryRecvError:
+    pass
+
+## Error classification for cancelled tasks.
+pub enum TaskError:
+    Cancelled
+
+impl Copy for TaskError:
+    pass
+
+# ---------------------------------------------------------------------------
+# Future handle wrappers
+# ---------------------------------------------------------------------------
+
+## Uniform pinned, Send-capable Future handle ({ state, vtable }, 16 bytes).
+pub struct Future[T]:
+    state: *mut u8
+    vtable: *mut u8
+
+## Uniform pinned, single-threaded (!Send) Future handle ({ state, vtable }, 16 bytes).
+pub struct LocalFuture[T]:
+    state: *mut u8
+    vtable: *mut u8
+
+## Convert an async fn future value into a uniform Future[T] handle without copying.
+pub fn box_future[T](fut: Future[T]) -> Future[T]:
+    return host.box_future(fut)
+
+# ---------------------------------------------------------------------------
+# Runtime and Task handles
+# ---------------------------------------------------------------------------
+
+## Handle to a single-threaded or multi-threaded epoll async runtime.
+pub struct Runtime:
+    raw: *mut u8
+
+## Handle to a spawned asynchronous task yielding T when joined.
+## Dropping a Task detaches it; shutting down the runtime cancels remaining tasks.
+pub struct Task[T]:
+    raw: *mut u8
+
+impl Runtime:
+    ## Create a single-threaded epoll + timer runtime supporting spawn and spawn_local.
+    pub fn current_thread() -> Runtime:
+        return host.rt_current_thread()
+
+    ## Create a multi-threaded runtime with worker threads and a dedicated epoll + timer reactor.
+    ## Passing 0 selects the host's online CPU count (clamped to [1, 64]).
+    pub fn multi_thread(workers: usize) -> Runtime:
+        return host.rt_multi_thread(workers)
+
+    ## Drive fut to completion on this runtime and return its output.
+    pub fn block_on[T](&self, fut: Future[T]) -> T:
+        return host.rt_block_on(self, fut)
+
+    ## Spawn a Send + 'static future onto this runtime.
+    pub fn spawn[T: Send + 'static](&self, fut: Future[T]) -> Task[T]:
+        return host.spawn(self, fut)
+
+    ## Spawn a 'static (possibly !Send) future onto a current_thread runtime.
+    pub fn spawn_local[T: 'static](&self, fut: LocalFuture[T]) -> Task[T]:
+        return host.spawn_local(self, fut)
+
+    ## Shut down workers, cancel unfinished tasks, and release reactor resources.
+    pub fn shutdown(&self):
+        host.rt_shutdown(self)
+
+## Drive a future to completion using a fresh scoped current_thread epoll runtime.
+pub fn block_on[T](fut: Future[T]) -> T:
+    return host.block_on(fut)
+
+## Drive a !Send future to completion using a fresh scoped current_thread epoll runtime.
+pub fn block_on_local[T](fut: LocalFuture[T]) -> T:
+    return host.block_on_local(fut)
+
+## Spawn a Send + 'static future onto the currently active runtime.
+pub fn spawn[T: Send + 'static](fut: Future[T]) -> Task[T]:
+    return host.spawn(fut)
+
+## Spawn a 'static (possibly !Send) future onto the currently active current_thread runtime.
+pub fn spawn_local[T: 'static](fut: LocalFuture[T]) -> Task[T]:
+    return host.spawn_local(fut)
+
+impl[T] Task[T]:
+    ## Return a future that resolves to this task's output when it completes.
+    ## Panics if the task was cancelled before completing.
+    pub fn join(self) -> Future[T]:
+        return host.task_join(self)
+
+    ## Request cooperative cancellation of this task.
+    pub fn cancel(&self):
+        host.task_cancel(self)
+
+    ## Alias for cancel; schedules deterministic dropping of the task's future.
+    pub fn abort(&self):
+        host.task_cancel(self)
+
+    ## Return true once the task has completed or finished being cancelled.
+    pub fn is_finished(&self) -> bool:
+        return host.task_is_finished(self)
+
+# ---------------------------------------------------------------------------
+# Timers and structured combinators
+# ---------------------------------------------------------------------------
+
+## Yield execution once back to the executor so other ready tasks can make progress.
+pub fn yield_now() -> Future[()]:
+    return host.yield_now()
+
+## Sleep for at least ms milliseconds using the runtime's monotonic timer min-heap.
+pub fn sleep_ms(ms: u64) -> Future[()]:
+    return host.sleep_ms(ms)
+
+## Sleep for at least ns nanoseconds using the runtime's monotonic timer min-heap.
+pub fn sleep_ns(ns: u64) -> Future[()]:
+    return host.sleep_ns(ns)
+
+## Poll fut with a deadline of ms milliseconds; drops fut deterministically on timeout.
+pub fn timeout_ms[T](ms: u64, fut: Future[T]) -> Future[Result[T, TimeoutError]]:
+    return host.timeout_ms(ms, fut)
+
+## Poll futures a and b concurrently until both complete, returning (A, B).
+pub fn join[A, B](a: Future[A], b: Future[B]) -> Future[(A, B)]:
+    return host.join2(a, b)
+
+## Poll every future in futs concurrently and collect their outputs in input order.
+pub fn join_all[T](futs: Vec[Future[T]]) -> Future[Vec[T]]:
+    return host.join_all(futs)
+
+## Poll futures a and b concurrently, returning the first completion and dropping the loser.
+pub fn select[A, B](a: Future[A], b: Future[B]) -> Future[Either[A, B]]:
+    return host.select2(a, b)
+
+# ---------------------------------------------------------------------------
+# CancellationToken
+# ---------------------------------------------------------------------------
+
+## Hierarchical cooperative cancellation token.
+pub struct CancellationToken:
+    raw: *mut u8
+
+impl CancellationToken:
+    ## Create a new root cancellation token.
+    pub fn new() -> CancellationToken:
+        return host.cancel_new()
+
+    ## Create a child token that is cancelled automatically when this token is cancelled.
+    pub fn child(&self) -> CancellationToken:
+        return host.cancel_child(self)
+
+    ## Cancel this token and all living descendant tokens, waking any waiters.
+    pub fn cancel(&self):
+        host.cancel_cancel(self)
+
+    ## Return true if this token has been cancelled.
+    pub fn is_cancelled(&self) -> bool:
+        return host.cancel_is_cancelled(self)
+
+    ## Return a future that resolves once this token is cancelled.
+    pub fn cancelled(&self) -> Future[()]:
+        return host.cancel_cancelled(self)
+
+# ---------------------------------------------------------------------------
+# AsyncMutex and AsyncMutexGuard
+# ---------------------------------------------------------------------------
+
+## Fair FIFO asynchronous mutual exclusion lock. Guards may be held across await points.
+pub struct AsyncMutex[T]:
+    raw: *mut u8
+
+## RAII guard granting exclusive access to an AsyncMutex payload. Unlocks and wakes next waiter on drop.
+pub struct AsyncMutexGuard[T]:
+    lock: *mut u8
+    data: *mut u8
+
+impl[T: 'static] AsyncMutex[T]:
+    ## Create a new unlocked AsyncMutex owning value.
+    pub fn new(value: T) -> AsyncMutex[T]:
+        return host.mutex_new(value)
+
+    ## Acquire the mutex asynchronously in fair FIFO order.
+    pub fn lock(&self) -> Future[AsyncMutexGuard[T]]:
+        return host.mutex_lock(self)
+
+    ## Attempt to acquire the mutex immediately without awaiting.
+    pub fn try_lock(&self) -> Option[AsyncMutexGuard[T]]:
+        return host.mutex_try_lock(self)
+
+# ---------------------------------------------------------------------------
+# Async MPMC Channels
+# ---------------------------------------------------------------------------
+
+## Async sending half of a multi-producer, multi-consumer channel.
+pub struct AsyncSender[T]:
+    raw: *mut u8
+
+## Async receiving half of a multi-producer, multi-consumer channel.
+pub struct AsyncReceiver[T]:
+    raw: *mut u8
+
+## Create a bounded async MPMC channel. A capacity of 0 creates a rendezvous channel.
+pub fn bounded[T: Send + 'static](cap: usize) -> (AsyncSender[T], AsyncReceiver[T]):
+    return host.chan_bounded(cap)
+
+## Create an unbounded async MPMC channel.
+pub fn unbounded[T: Send + 'static]() -> (AsyncSender[T], AsyncReceiver[T]):
+    return host.chan_unbounded()
+
+impl[T] Clone for AsyncSender[T]:
+    fn clone(&self) -> AsyncSender[T]:
+        return host.chan_sender_clone(self)
+
+impl[T] Clone for AsyncReceiver[T]:
+    fn clone(&self) -> AsyncReceiver[T]:
+        return host.chan_receiver_clone(self)
+
+impl[T: Send] AsyncSender[T]:
+    ## Send val asynchronously, waiting while full and returning it on Disconnected.
+    pub fn send(&self, val: T) -> Future[Result[(), SendError[T]]]:
+        return host.chan_send(self, val)
+
+    ## Attempt to send val without waiting, returning it on Full or Disconnected.
+    pub fn try_send(&self, val: T) -> Result[(), TrySendError[T]]:
+        return host.chan_try_send(self, val)
+
+impl[T] AsyncSender[T]:
+    ## Return the number of buffered values currently queued.
+    pub fn len(&self) -> usize:
+        return host.chan_len(self)
+
+    ## Return true if all senders or all receivers have been dropped.
+    pub fn is_closed(&self) -> bool:
+        return host.chan_is_closed(self)
+
+    ## Alias for is_closed.
+    pub fn is_disconnected(&self) -> bool:
+        return host.chan_is_closed(self)
+
+    ## Consume and close this sender handle.
+    pub fn close(self):
+        drop(self)
+
+impl[T] AsyncReceiver[T]:
+    ## Receive the next value asynchronously, or Err(Disconnected) once all senders drop.
+    pub fn recv(&self) -> Future[Result[T, RecvError]]:
+        return host.chan_recv(self)
+
+    ## Attempt to receive the next value without waiting.
+    pub fn try_recv(&self) -> Result[T, TryRecvError]:
+        return host.chan_try_recv(self)
+
+    ## Return the number of buffered values currently queued.
+    pub fn len(&self) -> usize:
+        return host.chan_len(self)
+
+    ## Return true if all senders or all receivers have been dropped.
+    pub fn is_closed(&self) -> bool:
+        return host.chan_is_closed(self)
+
+    ## Alias for is_closed.
+    pub fn is_disconnected(&self) -> bool:
+        return host.chan_is_closed(self)
+
+    ## Consume and close this receiver handle.
+    pub fn close(self):
+        drop(self)

@@ -109,6 +109,14 @@ impl Environment {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub struct FutureInfo {
+    pub symbol: String,
+    pub output: Ty,
+    pub send: bool,
+    pub static_: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub enum Ty {
     Unit,
     Never,
@@ -126,6 +134,7 @@ pub enum Ty {
     Adt(String, Vec<Ty>),
     Fn(Vec<Ty>, Box<Ty>),
     Closure(Box<Environment>),
+    Future(Box<FutureInfo>),
     Param(String),
     Var(usize),
 }
@@ -194,6 +203,7 @@ impl Ty {
             Self::Ref(_, t) | Self::Raw(_, t) | Self::Array(t, _) | Self::Slice(t) => vec![t],
             Self::Tuple(ts) | Self::Adt(_, ts) => ts.iter().collect(),
             Self::Closure(env) => env.fields.iter().chain([&env.signature]).collect(),
+            Self::Future(info) => vec![&info.output],
             Self::Fn(args, r) => args.iter().chain([&**r]).collect(),
             _ => vec![],
         }
@@ -210,6 +220,10 @@ impl Ty {
                 signature: f(&env.signature),
                 fields: env.fields.iter().map(f).collect(),
                 ..(**env).clone()
+            })),
+            Self::Future(info) => Self::Future(Box::new(FutureInfo {
+                output: f(&info.output),
+                ..(**info).clone()
             })),
             Self::Fn(args, r) => Self::Fn(args.iter().map(&mut f).collect(), Box::new(f(r))),
             _ => self.clone(),
@@ -264,6 +278,7 @@ impl Display for Ty {
                 write!(f, ") -> {r}")
             }
             Self::Closure(env) => write!(f, "{} closure", env.capability()),
+            Self::Future(info) => write!(f, "Future[{}]", info.output),
             Self::Param(n) => write!(f, "{}", n.rsplit("::").next().unwrap_or(n)),
             Self::Var(_) => write!(f, "_"),
         }

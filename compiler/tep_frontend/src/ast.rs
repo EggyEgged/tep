@@ -1,6 +1,5 @@
 //! Source-level syntax. Names are unresolved here. Tokens and source retain trivia.
 use crate::Span;
-use crate::lexer::FormatPart;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node<T> {
@@ -80,6 +79,7 @@ pub struct Function {
     pub output: Type,
     pub body: Option<Block>,
     pub unsafe_: bool,
+    pub async_: bool,
     pub abi: Option<String>,
 }
 
@@ -128,7 +128,7 @@ impl Type {
 pub type Block = Vec<Stmt>;
 pub type Stmt = Node<StmtKind>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum StmtKind {
     Bind {
         mutable: bool,
@@ -148,7 +148,7 @@ pub enum StmtKind {
     Match(Expr, Vec<Case>),
     Unsafe(Block),
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Case {
     pub pat: Pattern,
     pub guard: Option<Expr>,
@@ -156,7 +156,7 @@ pub struct Case {
 }
 
 pub type Pattern = Node<PatKind>;
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PatKind {
     Wild,
     Bind(String),
@@ -165,6 +165,12 @@ pub enum PatKind {
     Record(Path, Vec<(Name, Pattern)>, bool),
     Tuple(Vec<Pattern>),
     Or(Vec<Pattern>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FormatItem {
+    Text(String),
+    Expr(Expr),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -181,7 +187,7 @@ pub type Expr = Node<ExprKind>;
 pub enum ExprKind {
     Name(String),
     Lit(Literal),
-    Format(Vec<FormatPart>),
+    Format(Vec<FormatItem>),
     List(Vec<Expr>),
     Tuple(Vec<Expr>),
     Unary(String, Box<Expr>),
@@ -190,6 +196,8 @@ pub enum ExprKind {
     Field(Box<Expr>, Name),
     Index(Box<Expr>, Box<Expr>),
     Try(Box<Expr>),
+    Await(Box<Expr>),
+    Match(Box<Expr>, Vec<Case>),
     Closure(bool, Vec<Name>, Box<Expr>),
 }
 

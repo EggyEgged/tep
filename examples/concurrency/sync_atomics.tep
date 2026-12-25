@@ -1,0 +1,103 @@
+import core.ptr
+import std.sync
+import std.thread
+
+fn add_worker(counter: sync.Arc[sync.AtomicU64], iters: u64):
+    for _ in 0..iters:
+        let _ = (*counter).fetch_add(1, sync.Ordering.AcqRel)
+
+fn main():
+    assert(sync.AtomicBool.is_lock_free())
+    assert(sync.AtomicI32.is_lock_free())
+    assert(sync.AtomicI64.is_lock_free())
+    assert(sync.AtomicU32.is_lock_free())
+    assert(sync.AtomicU64.is_lock_free())
+    assert(sync.AtomicIsize.is_lock_free())
+    assert(sync.AtomicUsize.is_lock_free())
+
+    # AtomicBool
+    let flag = sync.AtomicBool.new(false)
+    assert(not flag.load(sync.Ordering.Acquire))
+    flag.store(true, sync.Ordering.Release)
+    assert(flag.swap(false, sync.Ordering.SeqCst))
+    match flag.compare_exchange(false, true, sync.Ordering.AcqRel, sync.Ordering.Acquire):
+        case Ok(prev):
+            assert(not prev)
+        case Err(_):
+            panic("expected bool CAS Ok")
+    match flag.compare_exchange_weak(
+        false,
+        false,
+        sync.Ordering.Relaxed,
+        sync.Ordering.Relaxed
+    ):
+        case Ok(_):
+            panic("expected bool CAS weak Err")
+        case Err(actual):
+            assert(actual)
+
+            # AtomicI32 fetch_* suite
+    let ai = sync.AtomicI32.new(10)
+    assert(ai.fetch_add(5, sync.Ordering.SeqCst) == 10)
+    assert(ai.fetch_sub(3, sync.Ordering.SeqCst) == 15)
+    assert(ai.fetch_and(14, sync.Ordering.AcqRel) == 12)
+    assert(ai.fetch_or(1, sync.Ordering.AcqRel) == 12)
+    assert(ai.fetch_xor(3, sync.Ordering.AcqRel) == 13)
+    assert(ai.fetch_min(7, sync.Ordering.AcqRel) == 14)
+    assert(ai.fetch_max(20, sync.Ordering.AcqRel) == 7)
+    assert(ai.load(sync.Ordering.SeqCst) == 20)
+
+    # AtomicIsize / AtomicUsize / AtomicU32 / AtomicI64
+    let isz = sync.AtomicIsize.new(-5)
+    assert(isz.fetch_add(8, sync.Ordering.Relaxed) == -5)
+    assert(isz.load(sync.Ordering.Relaxed) == 3)
+
+    let usz = sync.AtomicUsize.new(1)
+    assert(usz.fetch_add(41, sync.Ordering.AcqRel) == 1)
+    assert(usz.load(sync.Ordering.Acquire) == 42)
+
+    let u32a = sync.AtomicU32.new(100)
+    assert(u32a.swap(200, sync.Ordering.SeqCst) == 100)
+    assert(u32a.load(sync.Ordering.Acquire) == 200)
+
+    let i64a = sync.AtomicI64.new(50)
+    assert(i64a.fetch_sub(8, sync.Ordering.SeqCst) == 50)
+    assert(i64a.load(sync.Ordering.SeqCst) == 42)
+
+    # AtomicPtr
+    var value: i32 = 99
+    let p_val = ptr.from_mut(&mut value)
+    let p_null: *mut i32 = ptr.null_mut()
+    let ap: sync.AtomicPtr[i32] = sync.AtomicPtr.new(p_null)
+    assert(ap.is_lock_free())
+    assert(ap.load(sync.Ordering.Acquire).is_null())
+    ap.store(p_val, sync.Ordering.Release)
+    let loaded = ap.load(sync.Ordering.Acquire)
+    assert(not loaded.is_null())
+    unsafe:
+        assert(ptr.read(loaded) == 99)
+    assert(not ap.swap(p_null, sync.Ordering.SeqCst).is_null())
+    match ap.compare_exchange(p_null, p_val, sync.Ordering.SeqCst, sync.Ordering.SeqCst):
+        case Ok(prev):
+            assert(prev.is_null())
+        case Err(_):
+            panic("expected ptr CAS Ok")
+
+            # Fences
+    sync.fence(sync.Ordering.SeqCst)
+    sync.compiler_fence(sync.Ordering.Release)
+
+    # Multi-threaded AtomicU64 accumulation
+    let counter: sync.Arc[sync.AtomicU64] = sync.Arc.new(sync.AtomicU64.new(0))
+    var handles: Vec[thread.JoinHandle[()]] = []
+    for _ in 0..4:
+        let c = counter.clone()
+        handles.push(thread.spawn(move || add_worker(c, 500)).expect("spawn atomic worker"))
+    for h in handles:
+        h.join()
+    let final_val = (*counter).load(sync.Ordering.SeqCst)
+    assert(final_val == 2000)
+
+    print(final_val)
+    print(ai.load(sync.Ordering.SeqCst))
+    print(usz.load(sync.Ordering.SeqCst))

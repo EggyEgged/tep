@@ -1,0 +1,4 @@
+error[E0505] 'Handle' cannot be sent across threads
+    --> C02.tep:8:5
+  8 |     send_it(h)
+    |     ^^^^^^^^^^

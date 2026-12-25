@@ -1,0 +1,162 @@
+import std.channel
+import std.thread
+
+fn producer(tx: channel.Sender[String], id: i32, count: i32):
+    for i in 0..count:
+        tx.send(f"p{id}-m{i}").expect("producer send")
+
+fn consumer(rx: channel.Receiver[String]) -> (usize, usize):
+    var count: usize = 0
+    var bytes: usize = 0
+    while true:
+        match rx.recv():
+            case Ok(msg):
+                count += 1
+                bytes += msg.len()
+            case Err(_):
+                return (count, bytes)
+    return (count, bytes)
+
+fn rdv_sender(tx: channel.Sender[String]):
+    thread.sleep_ms(10)
+    tx.send(String.from("rendezvous-payload")).expect("rdv send")
+
+fn delayed_sender(tx: channel.Sender[String]):
+    thread.sleep_ms(15)
+    tx.send(String.from("delayed-ok")).expect("delayed send")
+
+fn main():
+    # 1. Bounded channel: capacity, len, Full recovery of owned String, and drain after close.
+    let (btx, brx): (channel.Sender[String], channel.Receiver[String]) = channel.bounded(2)
+    assert(btx.capacity() == 2)
+    assert(btx.len() == 0)
+    btx.send(String.from("first")).expect("send 1")
+    btx.send(String.from("second")).expect("send 2")
+    assert(btx.len() == 2)
+    let full_recovered = match btx.try_send(String.from("overflow")):
+        case Ok(_):
+            panic("expected Full")
+        case Err(err):
+            match err:
+                case channel.TrySendError.Full(s):
+                    s
+                case channel.TrySendError.Disconnected(_):
+                    panic("expected Full, got Disconnected")
+    assert(full_recovered.as_str() == "overflow")
+    let timeout_recovered = match btx.send_timeout_ms(String.from("wait-fail"), 15):
+        case Ok(_):
+            panic("expected Timeout")
+        case Err(err):
+            match err:
+                case channel.SendTimeoutError.Timeout(s):
+                    s
+                case channel.SendTimeoutError.Disconnected(_):
+                    panic("expected Timeout, got Disconnected")
+    assert(timeout_recovered.as_str() == "wait-fail")
+    btx.close()
+    assert(brx.is_disconnected())
+    assert(brx.recv().expect("drain 1").as_str() == "first")
+    assert(brx.recv().expect("drain 2").as_str() == "second")
+    match brx.recv():
+        case Ok(_):
+            panic("expected Disconnected after drain")
+        case Err(_):
+            pass
+
+            # 2. Failed sends after receiver closes recover the exact owned String.
+    let (dtx, drx): (channel.Sender[String], channel.Receiver[String]) = channel.bounded(1)
+    drx.close()
+    assert(dtx.is_disconnected())
+    let r1 = match dtx.send(String.from("keep-send")):
+        case Ok(_):
+            panic("expected Disconnected")
+        case Err(e):
+            e.into_inner()
+    let r2 = match dtx.try_send(String.from("keep-try")):
+        case Ok(_):
+            panic("expected Disconnected")
+        case Err(e):
+            e.into_inner()
+    let r3 = match dtx.send_timeout_ms(String.from("keep-timeout"), 25):
+        case Ok(_):
+            panic("expected Disconnected")
+        case Err(e):
+            e.into_inner()
+    assert(r1.as_str() == "keep-send")
+    assert(r2.as_str() == "keep-try")
+    assert(r3.as_str() == "keep-timeout")
+
+    # 3. Rendezvous channel (cap == 0).
+    let (rtx, rrx): (channel.Sender[String], channel.Receiver[String]) = channel.bounded(0)
+    assert(rtx.capacity() == 0)
+    match rtx.try_send(String.from("no-waiter")):
+        case Ok(_):
+            panic("expected rendezvous try_send Full")
+        case Err(e):
+            assert(e.into_inner().as_str() == "no-waiter")
+    match rrx.try_recv():
+        case Ok(_):
+            panic("expected rendezvous try_recv Empty")
+        case Err(channel.TryRecvError.Empty):
+            pass
+        case Err(channel.TryRecvError.Disconnected):
+            panic("unexpected Disconnected")
+    match rtx.send_timeout_ms(String.from("rdv-timeout"), 15):
+        case Ok(_):
+            panic("expected rendezvous send timeout")
+        case Err(e):
+            assert(e.into_inner().as_str() == "rdv-timeout")
+    let rdv_t = thread.spawn(move || rdv_sender(rtx)).expect("spawn rdv")
+    let rdv_msg = rrx.recv().expect("rdv recv")
+    rdv_t.join()
+    assert(rdv_msg.as_str() == "rendezvous-payload")
+
+    # 4. Unbounded channel and recv_timeout_ms.
+    let (utx, urx): (channel.Sender[String], channel.Receiver[String]) = channel.unbounded()
+    assert(utx.capacity() == usize.MAX)
+    match urx.recv_timeout_ms(15):
+        case Ok(_):
+            panic("expected recv timeout")
+        case Err(channel.RecvTimeoutError.Timeout):
+            pass
+        case Err(channel.RecvTimeoutError.Disconnected):
+            panic("unexpected Disconnected")
+    for i in 0..8:
+        utx.send(f"u{i}").expect("unbounded send")
+    assert(utx.len() == 8)
+    for i in 0..8:
+        assert(urx.recv().expect("unbounded recv").as_str() == f"u{i}".as_str())
+    let dt = thread.spawn(move || delayed_sender(utx)).expect("spawn delayed")
+    assert(urx.recv_timeout_ms(500).expect("delayed recv").as_str() == "delayed-ok")
+    dt.join()
+
+    # 5. MPMC 4x4 ownership transfer of String.
+    let (mtx, mrx): (channel.Sender[String], channel.Receiver[String]) = channel.bounded(4)
+    var producers: Vec[thread.JoinHandle[()]] = []
+    for p in 0..4:
+        let tx = mtx.clone()
+        let pid = p.truncate_i32()
+        producers.push(thread.spawn(move || producer(tx, pid, 10)).expect("spawn producer"))
+    drop(mtx)
+
+    var consumers: Vec[thread.JoinHandle[(usize, usize)]] = []
+    for _ in 0..4:
+        let rx = mrx.clone()
+        consumers.push(thread.spawn(move || consumer(rx)).expect("spawn consumer"))
+    drop(mrx)
+
+    for ph in producers:
+        ph.join()
+    var total_count: usize = 0
+    var total_bytes: usize = 0
+    for ch in consumers:
+        let (c, b) = ch.join()
+        total_count += c
+        total_bytes += b
+        # Each "p{0..3}-m{0..9}" is 5 bytes long; 4 * 10 = 40 messages, 200 bytes.
+    assert(total_count == 40)
+    assert(total_bytes == 200)
+
+    print(total_count)
+    print(total_bytes)
+    print(rdv_msg)

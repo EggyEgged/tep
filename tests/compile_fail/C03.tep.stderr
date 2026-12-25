@@ -1,0 +1,4 @@
+error[E0411] 'Fn closure' does not satisfy the 'static bound
+    --> C03.tep:6:13
+  6 |     let y = spawn_like(|| x)
+    |             ^^^^^^^^^^^^^^^^

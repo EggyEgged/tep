@@ -513,9 +513,12 @@ impl BuildPlan<'_> {
             missing_docs,
             is_lint,
         } = self;
-        // Pre-frontend incremental cache check for project builds that write an artifact file.
-        let planned_exec = graph.is_some_and(|g| file == g.root.join("src/main.tep"))
-            && !common.lib
+        // Pre-frontend incremental cache check for builds that write an artifact file.
+        let planned_exec = if let Some(g) = graph {
+            file == g.root.join("src/main.tep")
+        } else {
+            true
+        } && !common.lib
             && !matches!(emit, Some(Emit::Header | Emit::Staticlib | Emit::Cdylib));
         let planned_is_lib = !planned_exec;
         let planned_emit = emit.or_else(|| {
@@ -537,14 +540,22 @@ impl BuildPlan<'_> {
             Some(Emit::Asm) => Artifact::Assembly,
             _ => Artifact::Executable,
         };
-        let planned_path = graph.map(|g| {
+        let planned_path = if let Some(g) = graph {
             let dir = common
                 .project
                 .build_root(g)
                 .join(HOST)
                 .join(common.profile())
                 .join(if planned_is_lib { "lib" } else { "bin" });
-            let mut p = out_dir.unwrap_or(&dir).join(&g.node().name);
+            Some(out_dir.unwrap_or(&dir).join(&g.node().name))
+        } else {
+            file.file_stem().map(|stem| {
+                out_dir
+                    .unwrap_or_else(|| file.parent().unwrap_or(Path::new(".")))
+                    .join(stem)
+            })
+        }
+        .map(|mut p| {
             if let Some(ext) = match planned_emit {
                 Some(Emit::Obj) => Some("o"),
                 Some(Emit::Staticlib) => Some("a"),
@@ -573,10 +584,14 @@ impl BuildPlan<'_> {
                 && output.is_none()
                 && out_dir.is_none());
         let cache_key = if cache_eligible
-            && let (Some(g), Some(p)) = (graph, planned_path.as_deref())
+            && let Some(p) = planned_path.as_deref()
             && p != file
         {
-            let ck = cache::CacheKey::compute(common, g, file, p, planned_emit, planned_exec)?;
+            let ck = if let Some(g) = graph {
+                cache::CacheKey::compute(common, g, file, p, planned_emit, planned_exec)?
+            } else {
+                cache::CacheKey::compute_single(common, file, p, planned_emit, planned_exec)?
+            };
             if ck.try_hit(p, planned_kind, common)? {
                 if common.verbose {
                     eprintln!("Fresh {}", p.display());

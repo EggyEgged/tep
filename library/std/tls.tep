@@ -106,3 +106,101 @@ impl TlsAcceptor:
         if handle == u64.MAX:
             return Ok(())
         return host.close(handle)
+
+# ---------------------------------------------------------------------------
+# Non-blocking epoll-driven async TLS 1.2+ streams and acceptors
+# ---------------------------------------------------------------------------
+
+## Non-blocking TLS 1.2+ stream backed by OpenSSL and the active async runtime's epoll reactor.
+## Client connections unconditionally enforce SSL_VERIFY_PEER and hostname/IP verification.
+pub struct AsyncTlsStream:
+    handle: u64
+
+## Non-blocking TLS 1.2+ server acceptor backed by OpenSSL and epoll.
+pub struct AsyncTlsAcceptor:
+    handle: u64
+
+fn release_async(handle: u64):
+    if handle == u64.MAX:
+        return
+    match aio.tls_close(handle):
+        case Err(error):
+            eprint(error)
+        case Ok(_):
+            pass
+
+impl Drop for AsyncTlsStream:
+    fn drop(&mut self):
+        release_async(self.handle)
+
+impl Drop for AsyncTlsAcceptor:
+    fn drop(&mut self):
+        release_async(self.handle)
+
+impl AsyncTlsStream:
+    ## Asynchronously connect to a TLS server using system trust roots and strict verification.
+    pub fn connect(address: &str, port: u64) -> task.Future[Result[AsyncTlsStream, IoError]]:
+        return aio.tls_connect(address, port, 0, "")
+
+    ## Asynchronously connect to a TLS server verifying against a custom PEM CA bundle.
+    pub fn connect_with_ca(address: &str, port: u64, ca_path: &str) -> task.Future[Result[AsyncTlsStream, IoError]]:
+        return aio.tls_connect(address, port, 1, ca_path)
+
+    ## Asynchronously read up to `limit` decrypted bytes; an empty Vec signals clean close_notify EOF.
+    pub fn read(&mut self, limit: usize) -> task.Future[Result[Vec[u8], IoError]]:
+        return aio.tls_read(self.handle, limit)
+
+    ## Asynchronously write all bytes in `data` over the TLS session.
+    pub fn write_all(&mut self, data: &[u8]) -> task.Future[Result[(), IoError]]:
+        return aio.tls_write_all(self.handle, data)
+
+    ## Return the local TCP port.
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return aio.tls_port(self.handle)
+
+    ## Return the local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return aio.tls_local_addr(self.handle)
+
+    ## Return the remote peer socket address as `ip:port` or `[ipv6]:port`.
+    pub fn peer_addr(&self) -> Result[String, IoError]:
+        return aio.tls_peer_addr(self.handle)
+
+    ## Asynchronously send a TLS close_notify alert.
+    pub fn shutdown(&mut self) -> task.Future[Result[(), IoError]]:
+        return aio.tls_shutdown(self.handle)
+
+    ## Close the async TLS stream explicitly and release its OpenSSL state and fd.
+    pub fn close(self) -> Result[(), IoError]:
+        var stream = self
+        let handle = stream.handle
+        stream.handle = u64.MAX
+        if handle == u64.MAX:
+            return Ok(())
+        return aio.tls_close(handle)
+
+impl AsyncTlsAcceptor:
+    ## Bind a non-blocking TLS 1.2+ server listener using a PEM certificate chain and private key.
+    pub fn bind(addr: &str, port: u64, cert_pem: &str, key_pem: &str) -> Result[AsyncTlsAcceptor, IoError]:
+        return Ok(AsyncTlsAcceptor(handle=aio.tls_bind(addr, port, cert_pem, key_pem)?))
+
+    ## Return the bound local TCP port.
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return aio.tls_port(self.handle)
+
+    ## Return the bound local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return aio.tls_local_addr(self.handle)
+
+    ## Asynchronously accept an incoming connection and complete the TLS handshake.
+    pub fn accept(&self) -> task.Future[Result[AsyncTlsStream, IoError]]:
+        return aio.tls_accept(self.handle)
+
+    ## Close the async TLS acceptor explicitly and release its SSL_CTX and listening socket.
+    pub fn close(self) -> Result[(), IoError]:
+        var acceptor = self
+        let handle = acceptor.handle
+        acceptor.handle = u64.MAX
+        if handle == u64.MAX:
+            return Ok(())
+        return aio.tls_close(handle)

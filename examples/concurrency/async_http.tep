@@ -1,0 +1,70 @@
+import std.http
+import std.task
+
+fn route_request(req: http.Request) -> http.Response:
+    if req.method.as_str() == "GET" and req.path.as_str() == "/health":
+        return http.Response.ok("ok")
+    if req.method.as_str() == "POST" and req.path.as_str() == "/echo":
+        match req.body_text():
+            case Ok(text):
+                return http.Response.text(200, text.as_str())
+            case Err(err):
+                return http.Response.text(400, err.message().as_str())
+    return http.Response.text(404, "not found")
+
+async fn fetch_health(client: http.AsyncClient, url: String) -> String:
+    let resp = (await client.get(url.as_str())).expect("GET /health")
+    assert(resp.status == 200)
+    return resp.body_text().expect("health text")
+
+async fn main():
+    let limits = http.Limits.default().with_timeout(5000)
+    let server = (
+        await http.AsyncServer.with_limits("127.0.0.1", 0, limits, 16)
+    ).expect(
+        "server bind"
+    )
+    let port = server.local_port().expect("server port")
+    let shutdown = task.CancellationToken.new()
+
+    let server_task = task.spawn(server.serve(shutdown.child(), route_request))
+
+    let pool = http.ConnectionPool.new(4, 16)
+    let client = http.AsyncClient.new().with_pool(pool.clone()).with_timeout(5000)
+
+    let health_url = f"http://127.0.0.1:{port}/health"
+    let echo_url = f"http://127.0.0.1:{port}/echo"
+    let missing_url = f"http://127.0.0.1:{port}/missing"
+
+    # Sequential keep-alive requests should leave an idle reusable connection in the pool.
+    let r1 = (await client.get(health_url.as_str())).expect("first GET")
+    assert(r1.status == 200)
+    assert(r1.body_text().expect("r1 text").as_str() == "ok")
+    assert(pool.idle_count() >= 1)
+
+    let r2 = (
+        await client.post(echo_url.as_str(), "hello async http".bytes(), "text/plain")
+    ).expect(
+        "POST /echo"
+    )
+    assert(r2.status == 200)
+    assert(r2.body_text().expect("r2 text").as_str() == "hello async http")
+
+    let r3 = (await client.get(missing_url.as_str())).expect("GET /missing")
+    assert(r3.status == 404)
+
+    # Concurrent client tasks share the connection pool safely.
+    var tasks: Vec[task.Task[String]] = []
+    for _ in 0..4:
+        let c = http.AsyncClient.new().with_pool(pool.clone()).with_timeout(5000)
+        tasks.push(task.spawn(fetch_health(c, health_url.clone())))
+    for t in tasks:
+        let body = await t.join()
+        assert(body.as_str() == "ok")
+
+    pool.clear()
+    assert(pool.idle_count() == 0)
+
+    shutdown.cancel()
+    (await server_task.join()).expect("server shutdown cleanly")
+    print("async_http ok")

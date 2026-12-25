@@ -135,7 +135,7 @@ fingerprint cache (`tools/tep/src/cache.rs`) keyed by compiler version, host
 object digest, Clang version, dependency graph, profile, emit kind, target
 paths, and source digests. An unchanged rebuild skips parsing, checking, IR
 emission, and Clang (15.97 ms warm vs 307.04 ms cold on `examples/apps/jsonfmt`).
-Single-file builds still run the frontend before artifact reuse.
+In 0.4.0-dev.1 single-file builds also check a receipt before running the frontend. Metadata lives under `$XDG_CACHE_HOME/tep/incremental`, falling back to `$HOME/.cache/tep/incremental` or the temporary directory. The output and its receipt must both match. Package tests discover inline tests in imported submodules.
 
 For cross-compilation validate the target library, linker and ABI configuration before expensive code generation. A build can succeed without a runner. `run` and `test` on a non-host target require a configured runner or `test --no-run`. Never silently run a host substitute.
 
