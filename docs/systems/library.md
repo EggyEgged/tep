@@ -4,7 +4,14 @@
 
 The library is part of the language plan. This chapter sets the minimum intended contracts for common operations. Signatures in tables abbreviate receivers. `T` denotes an element, `E` an error and `n` a collection length. Costs exclude user callbacks, comparison, formatting and destruction unless stated.
 
-## Implemented modules in 0.5.0-dev.1
+## Implemented modules in 0.6.0-dev.1
+
+See [platform services](platform-runtime.md) for the Linux, Windows, Darwin
+and WASI adapters, error handling and unsafe `std.dynamic.Library` contract.
+Portable source uses the same import and function names. Target-specific
+services can be selected with [cfg declarations](../reference/constants.md).
+The browser and board runtimes have separate [linear memory](webassembly.md)
+and [heap provider](embedded.md) contracts.
 
 All interfaces are experimental. The tables later in this chapter include
 design targets. The following guides describe the running code and examples.

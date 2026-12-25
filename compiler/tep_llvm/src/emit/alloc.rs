@@ -8,27 +8,34 @@ impl Emitter<'_> {
         slot
     }
     pub(super) fn stride(&self, t: &Ty) -> String {
+        let word = self.word();
         let ty = self.ty(t);
-        format!("ptrtoint (ptr getelementptr ({ty}, ptr null, i32 1) to i64)")
+        format!("ptrtoint (ptr getelementptr ({ty}, ptr null, i32 1) to {word})")
     }
     fn alloc_check(&mut self, ok: &str, span: Span) {
         let bad = self.reg(format!("icmp eq i32 {ok}, 0"));
         self.guard(&bad, span, "allocation failed");
     }
     pub(super) fn buffer(&mut self, t: &Ty, cap: &str, span: Span) -> String {
+        let int_result = self.runtime_result("i32");
+        let word = self.word();
         let stride = self.stride(t.sequence_item().unwrap_or(&Ty::U8));
         let slot = self.scratch(&self.ty(t));
-        self.declare("i32 @tep_rt_buffer(ptr, i64, i64)");
+        self.declare(format!("{int_result} @tep_rt_buffer(ptr, {word}, {word})"));
         let ok = self.reg(format!(
-            "call i32 @tep_rt_buffer(ptr {slot}, i64 {cap}, i64 {stride})"
+            "call {int_result} @tep_rt_buffer(ptr {slot}, {word} {cap}, {word} {stride})"
         ));
         self.alloc_check(&ok, span);
         slot
     }
     pub(super) fn append(&mut self, slot: &str, source: &str, len: &str, stride: &str, span: Span) {
-        self.declare("i32 @tep_rt_append(ptr, ptr, i64, i64)");
+        let int_result = self.runtime_result("i32");
+        let word = self.word();
+        self.declare(format!(
+            "{int_result} @tep_rt_append(ptr, ptr, {word}, {word})"
+        ));
         let ok = self.reg(format!(
-            "call i32 @tep_rt_append(ptr {slot}, ptr {source}, i64 {len}, i64 {stride})"
+            "call {int_result} @tep_rt_append(ptr {slot}, ptr {source}, {word} {len}, {word} {stride})"
         ));
         self.alloc_check(&ok, span)
     }
@@ -49,13 +56,16 @@ impl Emitter<'_> {
         x: &str,
         span: Span,
     ) -> Result<String> {
+        let int_arg = self.runtime_arg("i32");
+        let int_result = self.runtime_result("i32");
+        let word = self.word();
         let ty = self.ty(out);
         match op {
             Builtin::BoxNew => {
                 let stride = self.stride(body.ty(args[0]));
-                self.declare("ptr @tep_rt_box(ptr, i64)");
+                self.declare(format!("ptr @tep_rt_box(ptr, {word})"));
                 let ptr = self.reg(format!(
-                    "call ptr @tep_rt_box(ptr %l{}, i64 {stride})",
+                    "call ptr @tep_rt_box(ptr %l{}, {word} {stride})",
                     args[0]
                 ));
                 let bad = self.reg(format!("icmp eq ptr {ptr}, null"));
@@ -84,7 +94,7 @@ impl Emitter<'_> {
                 };
                 let item = buffer.sequence_item().unwrap_or(&Ty::U8);
                 let stride = self.stride(item);
-                let view = self.reg(format!("load {{ ptr, i64 }}, ptr {x}"));
+                let view = self.reg(format!("load {{ ptr, {word} }}, ptr {x}"));
                 let (data, len) = self.view(&view);
                 if *op == Builtin::Clear {
                     if !buffer.is_adt("String") {
@@ -94,29 +104,33 @@ impl Emitter<'_> {
                         "getelementptr {}, ptr {x}, i32 0, i32 1",
                         self.ty(buffer)
                     ));
-                    self.line(format!("  store i64 0, ptr {ptr}"));
+                    self.line(format!("  store {word} 0, ptr {ptr}"));
                     return Ok("zeroinitializer".into());
                 }
                 let ok = if *op == Builtin::TryPush {
-                    self.declare("i32 @tep_rt_append(ptr, ptr, i64, i64)");
+                    self.declare(format!(
+                        "{int_result} @tep_rt_append(ptr, ptr, {word}, {word})"
+                    ));
                     self.reg(format!(
-                        "call i32 @tep_rt_append(ptr {x}, ptr %l{}, i64 1, i64 {stride})",
+                        "call {int_result} @tep_rt_append(ptr {x}, ptr %l{}, {word} 1, {word} {stride})",
                         args[1]
                     ))
                 } else {
                     let count = self.load(body, args[1]);
                     if *op == Builtin::Insert {
-                        let invalid = self.reg(format!("icmp ugt i64 {count}, {len}"));
+                        let invalid = self.reg(format!("icmp ugt {word} {count}, {len}"));
                         self.guard(&invalid, span, "index out of bounds");
-                        self.declare("i32 @tep_rt_insert(ptr, i64, ptr, i64)");
+                        self.declare(format!(
+                            "{int_result} @tep_rt_insert(ptr, {word}, ptr, {word})"
+                        ));
                         self.reg(format!(
-                            "call i32 @tep_rt_insert(ptr {x}, i64 {count}, ptr %l{}, i64 {stride})",
+                            "call {int_result} @tep_rt_insert(ptr {x}, {word} {count}, ptr %l{}, {word} {stride})",
                             args[2]
                         ))
                     } else {
-                        self.declare("i32 @tep_rt_reserve(ptr, i64, i64)");
+                        self.declare(format!("{int_result} @tep_rt_reserve(ptr, {word}, {word})"));
                         self.reg(format!(
-                            "call i32 @tep_rt_reserve(ptr {x}, i64 {count}, i64 {stride})"
+                            "call {int_result} @tep_rt_reserve(ptr {x}, {word} {count}, {word} {stride})"
                         ))
                     }
                 };
@@ -143,8 +157,10 @@ impl Emitter<'_> {
             }
             Builtin::PushChar => {
                 let ch = self.load(body, args[1]);
-                self.declare("i32 @tep_rt_push_char(ptr, i32)");
-                let ok = self.reg(format!("call i32 @tep_rt_push_char(ptr {x}, i32 {ch})"));
+                self.declare(format!("{int_result} @tep_rt_push_char(ptr, {int_arg})"));
+                let ok = self.reg(format!(
+                    "call {int_result} @tep_rt_push_char(ptr {x}, {int_arg} {ch})"
+                ));
                 self.alloc_check(&ok, span)
             }
             Builtin::PushStr => {
@@ -157,7 +173,7 @@ impl Emitter<'_> {
                     "getelementptr {}, ptr {x}, i32 0, i32 2",
                     self.ty(&Ty::string())
                 ));
-                return Ok(self.reg(format!("load i64, ptr {p}")));
+                return Ok(self.reg(format!("load {word}, ptr {p}")));
             }
             Builtin::VecIntoIterNew => {
                 let buf = self.ty(&Ty::string());
@@ -165,38 +181,38 @@ impl Emitter<'_> {
                 let len = self.reg(format!("extractvalue {buf} {x}, 1"));
                 let cap = self.reg(format!("extractvalue {buf} {x}, 2"));
                 let a = self.reg(format!("insertvalue {ty} zeroinitializer, ptr {data}, 0"));
-                let b = self.reg(format!("insertvalue {ty} {a}, i64 0, 1"));
-                let c = self.reg(format!("insertvalue {ty} {b}, i64 {len}, 2"));
-                return Ok(self.reg(format!("insertvalue {ty} {c}, i64 {cap}, 3")));
+                let b = self.reg(format!("insertvalue {ty} {a}, {word} 0, 1"));
+                let c = self.reg(format!("insertvalue {ty} {b}, {word} {len}, 2"));
+                return Ok(self.reg(format!("insertvalue {ty} {c}, {word} {cap}, 3")));
             }
             Builtin::VecIntoIterNext | Builtin::VecIntoIterNextBack => {
                 let Ty::Adt(_, elems) = out else {
                     bail!("expected Option output for VecIntoIter")
                 };
                 let elem_ty = self.ty(&elems[0]);
-                let cur_ty = "{ ptr, i64, i64, i64 }";
+                let cur_ty = &format!("{{ ptr, {word}, {word}, {word} }}");
                 let cur = self.reg(format!("load {cur_ty}, ptr {x}"));
                 let data = self.reg(format!("extractvalue {cur_ty} {cur}, 0"));
                 let start = self.reg(format!("extractvalue {cur_ty} {cur}, 1"));
                 let end = self.reg(format!("extractvalue {cur_ty} {cur}, 2"));
-                let has = self.reg(format!("icmp ult i64 {start}, {end}"));
+                let has = self.reg(format!("icmp ult {word} {start}, {end}"));
                 let id = self.id();
                 self.line(format!(
                     "  br i1 {has}, label %vi_some{id}, label %vi_none{id}"
                 ));
                 self.line(format!("vi_some{id}:"));
                 let idx = if *op == Builtin::VecIntoIterNext {
-                    let next = self.reg(format!("add i64 {start}, 1"));
+                    let next = self.reg(format!("add {word} {start}, 1"));
                     let p = self.reg(format!("getelementptr {cur_ty}, ptr {x}, i32 0, i32 1"));
-                    self.line(format!("  store i64 {next}, ptr {p}"));
+                    self.line(format!("  store {word} {next}, ptr {p}"));
                     start
                 } else {
-                    let prev = self.reg(format!("sub i64 {end}, 1"));
+                    let prev = self.reg(format!("sub {word} {end}, 1"));
                     let p = self.reg(format!("getelementptr {cur_ty}, ptr {x}, i32 0, i32 2"));
-                    self.line(format!("  store i64 {prev}, ptr {p}"));
+                    self.line(format!("  store {word} {prev}, ptr {p}"));
                     prev
                 };
-                let addr = self.reg(format!("getelementptr {elem_ty}, ptr {data}, i64 {idx}"));
+                let addr = self.reg(format!("getelementptr {elem_ty}, ptr {data}, {word} {idx}"));
                 let item = self.reg(format!("load {elem_ty}, ptr {addr}"));
                 let tagged = self.reg(format!("insertvalue {ty} zeroinitializer, i8 1, 0"));
                 let some_val =
@@ -210,24 +226,24 @@ impl Emitter<'_> {
                 )));
             }
             Builtin::VecIntoIterLen => {
-                let cur_ty = "{ ptr, i64, i64, i64 }";
+                let cur_ty = &format!("{{ ptr, {word}, {word}, {word} }}");
                 let cur = self.reg(format!("load {cur_ty}, ptr {x}"));
                 let start = self.reg(format!("extractvalue {cur_ty} {cur}, 1"));
                 let end = self.reg(format!("extractvalue {cur_ty} {cur}, 2"));
-                return Ok(self.reg(format!("sub i64 {end}, {start}")));
+                return Ok(self.reg(format!("sub {word} {end}, {start}")));
             }
             Builtin::IntoCursor => {
-                return Ok(self.reg(format!("insertvalue {ty} {x}, i64 0, 2")));
+                return Ok(self.reg(format!("insertvalue {ty} {x}, {word} 0, 2")));
             }
             Builtin::CursorNext => {
                 // Commit the transfer before executing callbacks or user code.
                 let buf = self.ty(&Ty::string());
                 let data = self.reg(format!("load ptr, ptr {x}"));
                 let cursor = self.reg(format!("getelementptr {buf}, ptr {x}, i32 0, i32 2"));
-                let index = self.reg(format!("load i64, ptr {cursor}"));
-                let offset = self.reg(format!("getelementptr {ty}, ptr {data}, i64 {index}"));
-                let next = self.reg(format!("add i64 {index}, 1"));
-                self.line(format!("  store i64 {next}, ptr {cursor}"));
+                let index = self.reg(format!("load {word}, ptr {cursor}"));
+                let offset = self.reg(format!("getelementptr {ty}, ptr {data}, {word} {index}"));
+                let next = self.reg(format!("add {word} {index}, 1"));
+                self.line(format!("  store {word} {next}, ptr {cursor}"));
                 return Ok(self.reg(format!("load {ty}, ptr {offset}")));
             }
             Builtin::Remove(_) | Builtin::Pop => {
@@ -243,13 +259,15 @@ impl Emitter<'_> {
                     self.line(format!("  store {elem} zeroinitializer, ptr {slot}"));
                     let view = self.reg(format!("load {}, ptr {x}", self.ty(&Ty::text())));
                     let len = self.view(&view).1;
-                    self.reg(format!("sub i64 {len}, 1"))
+                    self.reg(format!("sub {word} {len}, 1"))
                 } else {
                     self.load(body, args[1])
                 };
                 let swap = u32::from(*op == Builtin::Remove(true));
-                self.declare("i32 @tep_rt_remove(ptr, i64, i64, ptr, i32)");
-                let ok=self.reg(format!("call i32 @tep_rt_remove(ptr {x}, i64 {index}, i64 {stride}, ptr {slot}, i32 {swap})"));
+                self.declare(format!(
+                    "{int_result} @tep_rt_remove(ptr, {word}, {word}, ptr, {int_arg})"
+                ));
+                let ok=self.reg(format!("call {int_result} @tep_rt_remove(ptr {x}, {word} {index}, {word} {stride}, ptr {slot}, {int_arg} {swap})"));
                 if !pop {
                     let bad = self.reg(format!("icmp eq i32 {ok}, 0"));
                     self.guard(&bad, span, "index out of bounds");

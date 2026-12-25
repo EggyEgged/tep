@@ -1,4 +1,14 @@
 #define _GNU_SOURCE
+#ifdef __linux__
+#define _FILE_OFFSET_BITS 64
+#define _TIME_BITS 64
+#elif defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 #define _POSIX_C_SOURCE 200809L
 // Hosted primitives. All arguments at this boundary are scalars or explicit byte spans.
 // The caller supplies valid UTF-8 except where an API explicitly requests raw bytes.
@@ -32,35 +42,12 @@ int tep_rt_equal(const char *a, size_t an, const char *b, size_t bn) {
     return an == bn && (!an || !memcmp(a, b, an));
 }
 
-static size_t encode(char *s, uint32_t c) {
-    if (c < 0x80) { s[0] = (char)c; return 1; }
-    size_t len = c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
-    for (size_t i = len - 1; i; --i) {
-        s[i] = (char)(0x80 | (c & 63));
-        c >>= 6;
-    }
-    s[0] = (char)((len == 2 ? 0xc0 : len == 3 ? 0xe0 : 0xf0) | c);
-    return len;
-}
+#include "numeric.inc"
 
 void tep_rt_char(unsigned err, uint32_t c) {
     char buf[4];
     size_t n = encode(buf, c);
     write_line(err, buf, n);
-}
-
-// Pass the magnitude as two words to avoid target ABI classification of i128.
-static size_t decimal(char *buf, uint64_t low, uint64_t high, unsigned negative) {
-    __uint128_t n = ((__uint128_t)high << 64) | low;
-    char tmp[40];
-    size_t i = 0, j = 0;
-    do {
-        tmp[i++] = (char)('0' + n % 10);
-        n /= 10;
-    } while (n);
-    if (negative) buf[j++] = '-';
-    while (i) buf[j++] = tmp[--i];
-    return j;
 }
 
 void tep_rt_int(unsigned err, uint64_t low, uint64_t high, unsigned negative) {
@@ -78,6 +65,19 @@ void tep_rt_float(unsigned err, double x, unsigned single) {
 #include "alloc.inc"
 #include "text.inc"
 #include "io.inc"
+#if defined(_WIN32)
+static long tep_online_cpus(void) { return (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS); }
+#elif !defined(__wasi__)
+static long tep_online_cpus(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
+#endif
+#if defined(_WIN32)
+#include "windows.inc"
+#elif !defined(__wasi__)
+#ifdef __APPLE__
+#include "darwin.inc"
+#else
+#define tep_cond_wait_until pthread_cond_timedwait
+#endif
 #include "net.inc"
 #include "tls.inc"
 #include "process.inc"
@@ -87,3 +87,7 @@ void tep_rt_float(unsigned err, double x, unsigned single) {
 #include "async.inc"
 #include "par.inc"
 #include "async_io.inc"
+#endif
+#ifndef __wasi__
+#include "dynamic.inc"
+#endif

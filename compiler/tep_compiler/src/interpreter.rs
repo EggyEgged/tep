@@ -32,14 +32,22 @@ pub fn interpret_with_buffer_limit(
     limit: usize,
 ) -> DResult<Output> {
     let mut vm = Machine::new(program, steps, limit);
-    let main_span = program.world.functions["main"].span;
-    let mut result = vm.call_function("main", vec![], 0, Span::default())?;
-    if program
+    // Browser modules and bare images may legitimately have only exports.
+    // They have no implicit entry point for the interpreter to call.
+    let main = program
         .world
         .functions
         .get("main")
-        .is_some_and(|sig| sig.async_)
-    {
+        .ok_or_else(|| failure(Span::default(), "interpret requires a root function 'main'"))?;
+    let main_span = main.span;
+    if !main.args.is_empty() || main.unsafe_ || !program.functions.contains_key("main") {
+        return Err(failure(
+            main_span,
+            "interpret requires a safe main without arguments",
+        ));
+    }
+    let mut result = vm.call_function("main", vec![], 0, Span::default())?;
+    if main.async_ {
         result = vm.drive_future(result, 0, main_span)?;
     }
     if let Value::Scalar(Constant::Int(code)) = result {
@@ -417,7 +425,14 @@ impl Machine<'_> {
                         if let Some((def, i)) = self.program.world.record_field(body, p)
                             && def.storage.overlaps()
                         {
-                            representation::write(self.slot(&dst, span)?, def, i, value, span)?;
+                            representation::write(
+                                self.program.world.config.pointer_width,
+                                self.slot(&dst, span)?,
+                                def,
+                                i,
+                                value,
+                                span,
+                            )?;
                         } else {
                             *self.slot(&dst, span)? = value;
                         }
@@ -499,7 +514,7 @@ impl Machine<'_> {
                 if let Some((def, i)) = world.record_field(f.body, p)
                     && def.storage.overlaps()
                 {
-                    representation::read(value, def, i, span)?
+                    representation::read(ptr, value, def, i, span)?
                 } else {
                     value
                 }
@@ -611,7 +626,7 @@ impl Machine<'_> {
                 {
                     let mut word = Value::Scalar(Constant::Int(0));
                     for (i, v) in values.into_iter().enumerate() {
-                        representation::write(&mut word, def, tag.unwrap_or(i), v, span)?;
+                        representation::write(ptr, &mut word, def, tag.unwrap_or(i), v, span)?;
                     }
                     word
                 } else if let Some(tag) = tag {

@@ -47,7 +47,7 @@ const_assert(align_of(Header) == 4)
 const_assert(offset_of(Header, count) == 4)
 ```
 
-These layout assertions describe the current x86-64 targets. A memory layout can include padding. Encode each field explicitly when defining a file format.
+These layout assertions hold for the targets in the [platform matrix](../project/platforms.md). A memory layout can include padding. Encode each field explicitly when defining a file format.
 
 ## Constant parameters
 
@@ -68,9 +68,46 @@ fn main():
     print(size_of(Word))
 ```
 
-Run this file with `tep run example.tep` for 4 or `tep run example.tep --cfg wide` for 8. Repeat `--cfg` for more flags. Flags are exact strings consisting of ASCII letters, digits, underscores, dots, hyphens and equals signs. The compiler reserves the `target_` prefix. The current target keys are `target_arch=x86_64`, `target_pointer_width=64`, `target_endian=little` and either `target_os=linux` or `target_os=none` for a freestanding specification. Absent flags evaluate to false.
+Run this file with `tep run example.tep` for 4 or `tep run example.tep --cfg wide` for 8.
+Repeat `--cfg` for more flags. Flags are exact strings consisting of ASCII letters,
+digits, underscores, dots, hyphens and equals signs. The compiler reserves the
+`target_` prefix. Absent flags evaluate to false.
 
-Use `@cfg` or `@cfg_not` on module declarations, including imports. The frontend parses both choices. The loader filters inactive declarations before opening imported files or checking for duplicate names. A regular `if cfg("wide")` still requires both branches to type check. The incremental build fingerprint includes the flag list. Editor snapshots use the default hosted configuration.
+### Target facts
+
+The [selected compilation target](../tools/cross-compilation.md) determines
+the built-in flags, including when the compiler runs on a different CPU.
+Use `tep target info wasm32-wasip1` to inspect a description.
+
+| Key | Values and meaning |
+| --- | --- |
+| `target_triple` | Canonical name from `tep target list`, such as `aarch64-unknown-linux-gnu` |
+| `target_arch` | `x86_64`, `x86` (i686), `arm` (including Thumb), `aarch64`, `riscv64` or `wasm32` |
+| `target_os` | `linux`, `windows`, `macos`, `wasi`, `unknown` (browser module) or `none` (freestanding) |
+| `target_family` | `unix` (Linux or macOS), `windows` or `wasm`. Absent on freestanding targets |
+| `target_env`, `target_abi` | Environment and calling convention from the description, e.g. `gnu` and `aapcs64` on AArch64 Linux |
+| `target_pointer_width`, `target_endian` | `32` or `64` bits and `little` for all current targets |
+| `target_feature` | Baseline CPU features plus those selected by `--target-cpu`, e.g. `neon`, `simd128` or `v` |
+| `target_has_atomic` | Supported atomic widths among `8`, `16`, `32`, `64`, and `ptr` for pointer width. Thread APIs also require runtime support |
+
+Use `@cfg` or `@cfg_not` on module declarations, including imports. The
+frontend parses both choices. The loader filters inactive declarations
+before opening imported files or checking for duplicate names. A regular
+`if cfg("wide")` still requires both branches to type check. Use declaration
+attributes to exclude a host operation unavailable on the selected target.
+
+```tep
+@cfg("target_pointer_width=32")
+const WIDTH: usize = 4
+
+@cfg_not("target_pointer_width=32")
+const WIDTH: usize = 8
+
+const_assert(size_of(usize) == WIDTH)
+```
+
+The build fingerprint includes the selected target, CPU and flag list.
+Project editor snapshots read the target and flags from project settings.
 
 ## Limits and failures
 

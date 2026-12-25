@@ -1,14 +1,34 @@
 use super::*;
-pub(super) fn extension(t: &Ty) -> &'static str {
-    if let Ty::Int(i) = t
-        && matches!(i.bits, 8 | 16)
-    {
-        if i.signed { "signext " } else { "zeroext " }
-    } else {
-        ""
-    }
-}
 impl Emitter<'_> {
+    pub(super) fn extension(&self, t: &Ty) -> &'static str {
+        if let Ty::Int(i) = t {
+            self.program
+                .world
+                .config
+                .target
+                .c_extension(i.width(self.ptr_width()), i.signed)
+        } else {
+            ""
+        }
+    }
+    // Private runtime signatures use uint8_t, signed/unsigned 32-bit
+    // words, larger scalars and pointers. Only the first two may need
+    // ABI extension. Keep declaration and call site attributes identical.
+    pub(super) fn runtime_arg<'t>(&self, ty: &'t str) -> &'t str {
+        match ty {
+            "i8" if self.extension(&Ty::U8) == "zeroext " => "i8 zeroext",
+            "i32" if self.extension(&Ty::I32) == "signext " => "i32 signext",
+            _ => ty,
+        }
+    }
+
+    pub(super) fn runtime_result<'t>(&self, ty: &'t str) -> &'t str {
+        match ty {
+            "i8" if self.extension(&Ty::U8) == "zeroext " => "zeroext i8",
+            "i32" if self.extension(&Ty::I32) == "signext " => "signext i32",
+            _ => ty,
+        }
+    }
     // Function pointers share a uniform ABI even when stored in an aggregate,
     // passed through a generic helper, or returned by an imported function.
     // Adapt address-taken tep functions with ABI-sensitive signatures.
@@ -17,8 +37,8 @@ impl Emitter<'_> {
             unreachable!("function pointer type")
         };
         if **out != Ty::Unit
-            && extension(out).is_empty()
-            && args.iter().all(|t| extension(t).is_empty())
+            && self.extension(out).is_empty()
+            && args.iter().all(|t| self.extension(t).is_empty())
         {
             return format!("@tep.{name}");
         }
@@ -26,7 +46,7 @@ impl Emitter<'_> {
         let params = args
             .iter()
             .enumerate()
-            .map(|(i, t)| format!("{} {}%a{i}", self.ty(t), extension(t)))
+            .map(|(i, t)| format!("{} {}%a{i}", self.ty(t), self.extension(t)))
             .collect::<Vec<_>>()
             .join(", ");
         let native = args
@@ -39,7 +59,10 @@ impl Emitter<'_> {
         let (result, finish) = if **out == Ty::Unit {
             ("void".to_owned(), "ret void".to_owned())
         } else {
-            (format!("{}{ret}", extension(out)), format!("ret {ret} %r"))
+            (
+                format!("{}{ret}", self.extension(out)),
+                format!("ret {ret} %r"),
+            )
         };
         self.decls.insert(format!("define internal {result} {target}({params}){} {{\n  %r = call {ret} @tep.{name}({native})\n  {finish}\n}}",self.attributes));
         target
@@ -52,15 +75,16 @@ impl Emitter<'_> {
         } else {
             self.reg(format!(
                 "call {}{} {target}({params})",
-                extension(out),
+                self.extension(out),
                 self.ty(out)
             ))
         }
     }
 
     // Use tiny thunks so the native convention inside the graph stays independent
-    // of System V integer argument extension and C's void result.
-    pub(super) fn bridges(&mut self) {
+    // of target-specific integer extension and C's void result.
+    pub(super) fn bridges(&mut self) -> Result<()> {
+        let target = self.program.world.config.target;
         for (name, sig) in &self.program.world.functions {
             if let Some(symbol) = self
                 .program
@@ -69,11 +93,19 @@ impl Emitter<'_> {
                 .get(name)
                 .and_then(|i| i.attr("interrupt"))
             {
-                // The no-error-code x86 interrupt frame is consumed by iretq.
-                self.line(format!(
-                    "define x86_intrcc void @{symbol}(ptr byval([5 x i64]) %frame){} {{",
-                    self.section(name)
-                ));
+                // The x86 gate pushes a no-error-code frame. Cortex-M uses
+                // exception return via LR. RISC-V uses a machine-mode trap.
+                let header = match (target.os, target.arch) {
+                    ("none", "x86_64") => {
+                        format!("x86_intrcc void @{symbol}(ptr byval([5 x i64]) %frame)")
+                    }
+                    ("none", "arm") => {
+                        format!(r#"void @{symbol}() alignstack(8) "interrupt"="IRQ""#)
+                    }
+                    ("none", "riscv64") => format!(r#"void @{symbol}() "interrupt"="machine""#),
+                    _ => bail!("unsupported interrupt convention for {}", target.triple),
+                };
+                self.line(format!("define {header}{} {{", self.section(name)));
                 self.line(format!("  call {{}} @tep.{name}()"));
                 self.line("  ret void");
                 self.line("}");
@@ -93,7 +125,7 @@ impl Emitter<'_> {
                 .args
                 .iter()
                 .enumerate()
-                .map(|(i, t)| format!("{} {}%arg{i}", self.ty(t), extension(t)))
+                .map(|(i, t)| format!("{} {}%arg{i}", self.ty(t), self.extension(t)))
                 .collect::<Vec<_>>()
                 .join(", ");
             let native = self.ty(&sig.output);
@@ -101,14 +133,21 @@ impl Emitter<'_> {
             let ret = if unit {
                 "void".into()
             } else {
-                format!("{}{native}", extension(&sig.output))
+                format!("{}{native}", self.extension(&sig.output))
             };
             if sig.import.is_some() {
                 if self.program.world.items[name].attr("variadic").is_some() {
                     self.declare(format!("{ret} @{symbol}({cargs}, ...)"));
                     continue;
                 }
-                self.declare(format!("{ret} @{symbol}({cargs})"));
+                // Explicit browser imports may remain unresolved at link time.
+                // Missing runtime capabilities must still be link errors.
+                let import = if target.os == "unknown" && target.arch == "wasm32" {
+                    format!(r#" "wasm-import-module"="env" "wasm-import-name"="{symbol}""#)
+                } else {
+                    String::new()
+                };
+                self.declare(format!("{ret} @{symbol}({cargs}){import}"));
                 self.line(format!("define internal {native} @tep.{name}({args}) {{"));
                 if unit {
                     self.line(format!("  call void @{symbol}({cargs})"));
@@ -118,8 +157,13 @@ impl Emitter<'_> {
                     self.line(format!("  ret {native} %result"))
                 }
             } else {
+                let visibility = if target.os == "windows" {
+                    "dllexport "
+                } else {
+                    ""
+                };
                 self.line(format!(
-                    "define {ret} @{symbol}({cargs}){} {{",
+                    "define {visibility}{ret} @{symbol}({cargs}){} {{",
                     self.section(name)
                 ));
                 self.line(format!("  %result = call {native} @tep.{name}({args})"));
@@ -131,5 +175,6 @@ impl Emitter<'_> {
             }
             self.line("}")
         }
+        Ok(())
     }
 }

@@ -56,13 +56,14 @@ impl Emitter<'_> {
     // The caller has checked the extent separately. Never dereference the
     // one-past-the-end pointer, even for a zero-length string.
     fn boundary(&mut self, ptr: &str, len: &str, pos: &str) -> String {
+        let word = self.word();
         let id = self.id();
-        let inside = self.reg(format!("icmp ult i64 {pos}, {len}"));
+        let inside = self.reg(format!("icmp ult {word} {pos}, {len}"));
         self.line(format!(
             "  br i1 {inside}, label %byte{id}, label %skip{id}"
         ));
         self.line(format!("byte{id}:"));
-        let at = self.reg(format!("getelementptr i8, ptr {ptr}, i64 {pos}"));
+        let at = self.reg(format!("getelementptr i8, ptr {ptr}, {word} {pos}"));
         let byte = self.reg(format!("load i8, ptr {at}"));
         let top = self.reg(format!("and i8 {byte}, 192"));
         let start = self.reg(format!("icmp ne i8 {top}, 128"));
@@ -81,6 +82,7 @@ impl Emitter<'_> {
         args: &[Local],
         view: &str,
     ) -> Result<String> {
+        let word = self.word();
         let Ty::Adt(_, fields) = out else {
             bail!("expected Option output")
         };
@@ -96,8 +98,8 @@ impl Emitter<'_> {
         let lo = self.load(body, args[1]);
         let (ok, count) = if let Some(&end) = args.get(2) {
             let hi = self.load(body, end);
-            let ordered = self.reg(format!("icmp ule i64 {lo}, {hi}"));
-            let fits = self.reg(format!("icmp ule i64 {hi}, {len}"));
+            let ordered = self.reg(format!("icmp ule {word} {lo}, {hi}"));
+            let fits = self.reg(format!("icmp ule {word} {hi}, {len}"));
             let mut ok = self.reg(format!("and i1 {ordered}, {fits}"));
             if **seq == Ty::Str {
                 for pos in [&lo, &hi] {
@@ -105,15 +107,15 @@ impl Emitter<'_> {
                     ok = self.reg(format!("and i1 {ok}, {valid}"));
                 }
             }
-            let extent = self.reg(format!("sub i64 {hi}, {lo}"));
+            let extent = self.reg(format!("sub {word} {hi}, {lo}"));
             (ok, Some(extent))
         } else {
-            (self.reg(format!("icmp ult i64 {lo}, {len}")), None)
+            (self.reg(format!("icmp ult {word} {lo}, {len}")), None)
         };
-        let offset = self.reg(format!("select i1 {ok}, i64 {lo}, i64 0"));
-        let at = self.reg(format!("getelementptr {elem}, ptr {ptr}, i64 {offset}"));
+        let offset = self.reg(format!("select i1 {ok}, {word} {lo}, {word} 0"));
+        let at = self.reg(format!("getelementptr {elem}, ptr {ptr}, {word} {offset}"));
         let value = if let Some(count) = count {
-            let size = self.reg(format!("select i1 {ok}, i64 {count}, i64 0"));
+            let size = self.reg(format!("select i1 {ok}, {word} {count}, {word} 0"));
             self.pair(&at, &size)
         } else {
             at

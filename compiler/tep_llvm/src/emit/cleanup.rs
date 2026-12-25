@@ -12,6 +12,7 @@ impl Emitter<'_> {
         self.line(format!("  call void {function}(ptr {ptr})"));
     }
     pub(super) fn destroy(&mut self, body: &Body, place: &Place, flag: Option<usize>) {
+        let word = self.word();
         let id = self.id();
         if let Some(flag) = flag {
             let initialized = self.reg(format!("load i1, ptr %flag{flag}"));
@@ -32,9 +33,9 @@ impl Emitter<'_> {
                 let buffer = self.reg(format!("load {ty}, ptr {ptr}"));
                 let len = self.reg(format!("extractvalue {ty} {buffer}, 1"));
                 let start = self.reg(format!("extractvalue {ty} {buffer}, 2"));
-                let rest = self.reg(format!("sub i64 {len}, {start}"));
+                let rest = self.reg(format!("sub {word} {len}, {start}"));
                 let suffix = self.reg(format!(
-                    "getelementptr {}, ptr {data}, i64 {start}",
+                    "getelementptr {}, ptr {data}, {word} {start}",
                     self.ty(elem)
                 ));
                 self.drop_sequence(elem, &suffix, &rest);
@@ -75,6 +76,7 @@ impl Emitter<'_> {
         }
     }
     fn drop_contents(&mut self, t: &Ty) {
+        let word = self.word();
         if self.drop_sync_contents(t) {
             return;
         }
@@ -102,16 +104,16 @@ impl Emitter<'_> {
                     ));
                     self.line(format!("jh_drop{id}:"));
                     let kind_ptr = self.reg(format!(
-                        "getelementptr {{ i64, ptr }}, ptr {box_ptr}, i32 0, i32 0"
+                        "getelementptr {{ {word}, ptr }}, ptr {box_ptr}, i32 0, i32 0"
                     ));
-                    let tag = self.reg(format!("load i64, ptr {kind_ptr}"));
+                    let tag = self.reg(format!("load {word}, ptr {kind_ptr}"));
                     let raw_ptr = self.reg(format!(
-                        "getelementptr {{ i64, ptr }}, ptr {box_ptr}, i32 0, i32 1"
+                        "getelementptr {{ {word}, ptr }}, ptr {box_ptr}, i32 0, i32 1"
                     ));
                     let raw = self.reg(format!("load ptr, ptr {raw_ptr}"));
                     self.declare("void @tep_rt_free(ptr)");
                     self.line(format!("  call void @tep_rt_free(ptr {box_ptr})"));
-                    let is_os = self.reg(format!("icmp eq i64 {tag}, 0"));
+                    let is_os = self.reg(format!("icmp eq {word} {tag}, 0"));
                     self.line(format!(
                         "  br i1 {is_os}, label %jh_os{id}, label %jh_pool{id}"
                     ));
@@ -186,9 +188,9 @@ impl Emitter<'_> {
             let end = self.reg(format!("extractvalue {ty} {cursor}, 2"));
             let elem = &args[0];
             if world.needs_drop(elem) {
-                let rest = self.reg(format!("sub i64 {end}, {start}"));
+                let rest = self.reg(format!("sub {word} {end}, {start}"));
                 let suffix = self.reg(format!(
-                    "getelementptr {}, ptr {data}, i64 {start}",
+                    "getelementptr {}, ptr {data}, {word} {start}",
                     self.ty(elem)
                 ));
                 self.drop_sequence(elem, &suffix, &rest);
@@ -201,7 +203,7 @@ impl Emitter<'_> {
             let data = self.reg("load ptr, ptr %self");
             if let Some(elem) = t.sequence_item() {
                 let ptr = self.reg(format!("getelementptr {ty}, ptr %self, i32 0, i32 1"));
-                let len = self.reg(format!("load i64, ptr {ptr}"));
+                let len = self.reg(format!("load {word}, ptr {ptr}"));
                 self.drop_sequence(elem, &data, &len)
             } else if let Ty::Adt(name, ts) = t
                 && name == "Box"

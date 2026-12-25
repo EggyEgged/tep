@@ -1,8 +1,8 @@
 fn mix_hash(raw: usize) -> usize:
-    var z = raw.wrapping_add(11400714819323198485)
+    var z = raw.truncate_u64().wrapping_add(11400714819323198485)
     z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929)
     z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931)
-    return z ^ (z >> 31)
+    return (z ^ (z >> 31)).truncate_usize()
 
 enum Slot[K, V]:
     Empty

@@ -22,11 +22,11 @@ fn main():
 
 This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
 
-**Status · Experimental compiler 0.5.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+**Status · Experimental compiler 0.6.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
 
 ## Build and run
 
-The initial host is x86-64 Linux with stable Rust 1.91 or newer, Clang/LLVM 23 and a C toolchain. From this directory run the following commands.
+The verified compiler host is x86-64 Linux with stable Rust 1.91 or newer, Clang/LLVM 23 and a C toolchain. From this directory run the following commands.
 
 ```sh
 cargo build --locked
@@ -47,6 +47,29 @@ For an optimized compiler, run `cargo build --release --locked` and use
 `target/release/tep`. The score report reads `scores.txt` relative to the current
 working directory. The [compiler notes](IMPLEMENTATION.md) cover verification,
 the [byte benchmark](benchmarks/count/README.md), and the core-only link example.
+
+## Cross-compilation and WebAssembly in 0.6
+
+Select a compilation target independently of the compiler host. Inspect a
+foreign object without installing a foreign C library, or try a complete
+browser module with Clang, LLD, LLVM tools and Node.
+
+```sh
+tep target list
+tep target info aarch64-unknown-linux-gnu
+tep build examples/hello.tep --target aarch64-unknown-linux-gnu --emit obj -v
+(cd examples/portable/browser && tep build --release --frozen && node test.mjs)
+python3 -m http.server --bind 127.0.0.1 --directory examples/portable/browser 8000
+```
+
+Open [the local Julia explorer and calculator](http://127.0.0.1:8000/).
+The [portable examples](examples/portable/README.md) also cover file processing,
+JSON, SIMD, dynamic dispatch, a C shared library and a standalone WASI command.
+
+* [Cross-compilation guide](docs/tools/cross-compilation.md) covers local toolchains, runners, target profiles and conditional dependencies.
+* [WebAssembly guide](docs/systems/webassembly.md) explains host imports, JS bindings, byte ownership and filesystem grants.
+* [Embedded guide](docs/systems/embedded.md) covers the PC kernel and three [emulated ARM and RISC-V boards](examples/systems/boards/README.md).
+* [Platform matrix](docs/project/platforms.md) separates execution evidence from linking and [runtime availability](docs/systems/platform-runtime.md). Linux cross tests used QEMU, Windows x64 used Wine, and Darwin builds used Zig stubs. Native Windows and Apple testing remains open.
 
 ## Try systems programming in 0.5
 
@@ -72,7 +95,7 @@ Use `scripts/kernel.py --interactive` for a VGA console.
 
 Read [explicit layout](docs/systems/layout.md), [storage and allocators](docs/systems/allocators.md),
 [SIMD and hardware](docs/systems/hardware.md) and [constant evaluation](docs/reference/constants.md).
-The initial targets are little-endian x86-64. Native unchecked operations
+The original PC examples require little-endian x86-64. Native unchecked operations
 remain the caller's responsibility. See [current limits](PROGRESS.md).
 
 ## Try hosted applications and concurrency

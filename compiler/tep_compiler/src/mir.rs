@@ -562,6 +562,8 @@ pub enum SystemOp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VectorOp {
+    SaturatingAdd,
+    SaturatingSub,
     Add,
     Sub,
     Mul,

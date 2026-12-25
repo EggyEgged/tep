@@ -1,11 +1,37 @@
-# Explicit record layout on x86-64
+# Target data layout and explicit records
 
 [Memory](memory.md) · [C interoperability](c-interop.md) · [Data declarations](../reference/data.md)
 
 Run `tep run examples/systems/layout.tep` or `tep interpret examples/systems/layout.tep`.
-The implementation targets little-endian x86-64 with the System V C ABI.
+The [compilation target](../tools/cross-compilation.md) determines the data model and C ABI.
 Use `@repr(C)` on each record that crosses the C boundary. Pass records by
 pointer. A C ABI for aggregate parameters and results by value is still open.
+
+## Data model
+
+A word is four bytes on i686, 32-bit ARM (including Thumb) and wasm32.
+It is eight bytes on x86-64, AArch64 and RV64. All targets in the
+[platform matrix](../project/platforms.md) use little-endian storage.
+Each object, including padding, must fit a signed word in bytes. This
+bounds layout independently of the available stack, heap or linear memory.
+
+| Type | Storage in this compiler |
+| --- | --- |
+| `usize`, `isize`, thin pointer or reference, function pointer | One word |
+| Slice reference, `&str` | Address and length, two words |
+| Borrowed or boxed trait object | Data and vtable pointers, two words |
+| `String`, `Vec[T]` | Pointer, length and capacity, three words |
+| Closure | Aggregate of captures in the compiler's chosen order |
+| Ordinary enum | Tag followed by separately aligned payload slots |
+| Integer-represented fieldless enum | The chosen integer type |
+
+These are private representations. Pass a typed pointer and a separate
+length to C. Use [configuration flags](../reference/constants.md) to
+select width-dependent declarations. A layout test should check alignment
+as well as pointer width. An ordinary `u64` or `f64` has four-byte ABI
+alignment on i686 and eight-byte alignment on the other targets. An i686
+64-bit atomic retains eight-byte alignment. On 32-bit ARM the 128-bit
+integer types have eight-byte alignment.
 
 ## Selecting storage
 
@@ -18,8 +44,8 @@ pointer. A C ABI for aggregate parameters and results by value is still open.
 
 Choose one of these four forms per declaration. Alignment can be raised
 on ordinary structs, including structs containing records. The current
-limit of 16 bytes keeps the required alignment within the default
-allocator's guarantee. Packed structs and unions require non-generic
+maximum explicit alignment is 8 bytes on 32-bit ARM and 16 elsewhere.
+Packed structs and unions require non-generic
 declarations with integer or floating fields of at most 64 bits.
 Overlapping storage excludes references, pointers and owners.
 
@@ -78,6 +104,9 @@ The [C probe](../../tests/ffi/representation.c) declares its own equivalent
 types and compares sizes, alignment, offsets, field writes and bit patterns
 with the [tep library](../../tests/ffi/representation.tep). Run
 `cargo test --locked -p tep --test ffi` to build and execute the probes.
-The generated header uses GCC-compatible packed and aligned attributes.
+Generated headers use GCC-compatible packed and aligned attributes or
+MSVC packing pragmas and alignment declarations. A C11 compiler checks
+record size, alignment and ordinary field offsets against the emitted
+assertions.
 C bitfield ordering depends on the ABI and compiler settings. Use explicit
 byte encoding for persistent or network formats.

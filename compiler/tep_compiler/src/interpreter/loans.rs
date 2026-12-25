@@ -471,9 +471,9 @@ impl Machine<'_> {
         }
         let limit = self
             .buffer_limit
-            .min(isize::MAX as usize)
+            .min(self.program.world.config.target.max_object_size() as usize)
             .checked_div(stride)
-            .unwrap_or(usize::MAX);
+            .unwrap_or((self.program.world.config.target.max_object_size() * 2 + 1) as usize);
         if need > limit {
             return Ok(false);
         }

@@ -1,4 +1,5 @@
-// Process execution for the Linux host.
+// Process execution with shared entry points and platform-specific adapters.
+#ifndef _WIN32
 // Synchronous capture uses nonblocking pipe2(O_CLOEXEC|O_NONBLOCK) + poll(2)
 // to feed stdin and drain stdout/stderr concurrently with byte caps and deadlines.
 #include <fcntl.h>
@@ -6,6 +7,8 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
+
+#endif
 
 // Matches the LLVM tuple (u64, Vec[u8], Vec[u8]) in check/host.rs.
 typedef struct {
@@ -19,6 +22,11 @@ typedef struct {
     uint64_t status;
 } TepWaitResult;
 
+#ifdef _WIN32
+typedef DWORD TepProcessId;
+#include "winprocess.inc"
+#else
+typedef pid_t TepProcessId;
 static void close_fd_quiet(int *fd) {
     if (*fd >= 0) {
         close(*fd);
@@ -61,7 +69,11 @@ static int monotonic_now_ns(uint64_t *out) {
 }
 
 static int make_pipe(int fds[2]) {
+#ifdef __APPLE__
+    if (darwin_pipe(fds)) return io_failure();
+#else
     if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return io_failure();
+#endif
     return 0;
 }
 
@@ -262,7 +274,14 @@ static int setup_spawn_common(const unsigned char *program, size_t n,
         error = posix_spawnattr_setsigdefault(attr, &defset);
         if (!error) error = posix_spawnattr_setsigmask(attr, &childmask);
         if (!error) {
-            error = posix_spawnattr_setflags(attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
+            short flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
+#ifdef __APPLE__
+            flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+            error = posix_spawn_file_actions_addinherit_np(actions, STDIN_FILENO);
+            if (!error) error = posix_spawn_file_actions_addinherit_np(actions, STDOUT_FILENO);
+            if (!error) error = posix_spawn_file_actions_addinherit_np(actions, STDERR_FILENO);
+#endif
+            if (!error) error = posix_spawnattr_setflags(attr, flags);
         }
     }
     if (error) {
@@ -507,12 +526,21 @@ static int process_run_ex(const unsigned char *program, size_t n,
 
 restore_sig:
     if (!had_sigpipe_pending && sigismember(&oldmask, SIGPIPE) == 0) {
+#ifdef __APPLE__
+        sigset_t pending;
+        int sig;
+        if (!sigpending(&pending) && sigismember(&pending, SIGPIPE))
+            (void)sigwait(&pipe_mask, &sig);
+#else
         struct timespec zero = {0, 0};
         while (sigtimedwait(&pipe_mask, NULL, &zero) == -1 && errno == EINTR) {}
+#endif
     }
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
     return error;
 }
+
+#endif
 
 int tep_rt_process_status(const unsigned char *p, size_t n, const TepBuffer *args,
                           size_t count, const unsigned char *dir, size_t len,
@@ -589,7 +617,7 @@ int tep_rt_process_spawn(const unsigned char *p, size_t n,
                          const unsigned char *stdin_data, size_t stdin_len,
                          uint64_t *out_pid) {
     *out_pid = 0;
-    pid_t child = -1;
+    TepProcessId child = 0;
     int error = process_run_ex(p, n, args, count, dir, dir_len,
                                clear_env, removed, rem_count, set_env, set_count,
                                stdin_mode, stdin_data, stdin_len,
@@ -598,6 +626,7 @@ int tep_rt_process_spawn(const unsigned char *p, size_t n,
     return error;
 }
 
+#ifndef _WIN32
 static int check_pid(uint64_t pid, pid_t *out) {
     if (pid == 0 || pid > (uint64_t)INT_MAX) return EINVAL;
     *out = (pid_t)pid;
@@ -662,8 +691,4 @@ int tep_rt_child_kill(uint64_t pid) {
     if (kill(p, SIGKILL) != 0) return io_failure();
     return 0;
 }
-
-int tep_rt_decode_output(const unsigned char *data, size_t n, TepBuffer *out) {
-    tep_rt_buffer(out, 0, 1);
-    return finish_bytes(out, 1, n && !tep_rt_append(out, data, n, 1) ? ENOMEM : 0);
-}
+#endif

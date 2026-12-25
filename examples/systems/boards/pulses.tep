@@ -1,0 +1,160 @@
+import core.arch
+import core.ptr
+
+extern "C" fn counter() -> *mut u32
+
+extern "C" fn pulse()
+
+@cfg("long_trace")
+const EVENTS: i32 = 13
+
+@cfg_not("long_trace")
+const EVENTS: i32 = 6
+
+# The emulator supplies these exact peripheral mappings. All accesses are
+# aligned. A single CPU owns the UART and handles one event at a time.
+
+unsafe fn read32(address: usize) -> u32:
+    unsafe:
+        let p: *const u32 = ptr.from_addr(address)
+        return ptr.read_volatile(p)
+
+unsafe fn write32(address: usize, value: u32):
+    unsafe:
+        let p: *mut u32 = ptr.from_addr_mut(address)
+        ptr.write_volatile(p, value)
+
+@cfg("target_arch=arm")
+unsafe fn serial_start():
+    unsafe:
+        write32(0x40004010, 217)
+        write32(0x40004008, 1)
+
+@cfg("target_arch=arm")
+unsafe fn send(byte: u8):
+    unsafe:
+        while (read32(0x40004004) & 1) != 0:
+            pass
+        write32(0x40004000, u32.from(byte))
+
+@cfg("target_arch=aarch64")
+unsafe fn serial_start():
+    unsafe:
+        write32(0x09000030, 0)
+        write32(0x09000024, 13)
+        write32(0x0900002c, 0x60)
+        write32(0x09000030, 0x301)
+
+@cfg("target_arch=aarch64")
+unsafe fn send(byte: u8):
+    unsafe:
+        while (read32(0x09000018) & 32) != 0:
+            pass
+        write32(0x09000000, u32.from(byte))
+
+@cfg("target_arch=riscv64")
+unsafe fn serial_start():
+    unsafe:
+        let control: *mut u8 = ptr.from_addr_mut(0x10000003)
+        ptr.write_volatile(control, 3)
+
+@cfg("target_arch=riscv64")
+unsafe fn send(byte: u8):
+    unsafe:
+        let status: *const u8 = ptr.from_addr(0x10000005)
+        let data: *mut u8 = ptr.from_addr_mut(0x10000000)
+        while (ptr.read_volatile(status) & 32) == 0:
+            pass
+        ptr.write_volatile(data, byte)
+
+fn text(s: &str):
+    for byte in s.bytes():
+        unsafe:
+            send(*byte)
+
+fn number(n: u32):
+    if n >= 10:
+        number(n / 10)
+    unsafe:
+        send(48 + (n % 10).truncate_u8())
+
+@cfg("target_arch=riscv64")
+@interrupt("pulse_handler")
+pub unsafe fn machine_software():
+    unsafe:
+        write32(0x02000000, 0)
+        arch.fence()
+        increment()
+
+@cfg("target_arch=arm")
+@interrupt("pulse_handler")
+pub unsafe fn pendsv():
+    unsafe:
+        increment()
+
+@cfg("target_arch=aarch64")
+@export("pulse_handler")
+pub unsafe extern "C" fn service():
+    unsafe:
+        increment()
+
+unsafe fn increment():
+    unsafe:
+        let p = counter()
+        ptr.write_volatile(p, ptr.read_volatile(p) + 1)
+
+@export("fault")
+pub extern "C" fn fail():
+    text("panic\n")
+    while true:
+        pass
+
+# Exercise a bounded foreground allocator. The largest reservation must
+# fail without changing the live elements or their ownership.
+
+@cfg("heap_demo")
+fn check_heap():
+    var total: u32 = 0
+    for round in 0..64:
+        var samples: Vec[u32] = Vec.new()
+        for i in 0..32:
+            samples.push((round + i).truncate_u32())
+        assert(samples.try_reserve(4096).is_err())
+        for value in samples:
+            total += value
+    text("heap checksum ")
+    number(total)
+    text("\n")
+
+@cfg_not("heap_demo")
+fn check_heap():
+    pass
+
+@export("board_main")
+pub unsafe extern "C" fn start():
+    unsafe:
+        serial_start()
+        let p = counter()
+        ptr.write_volatile(p, 0)
+        text("pointer bits ")
+        number((size_of(usize) * 8).truncate_u32())
+        text("\nevents")
+        var sum: u32 = 0
+        for i in 0..EVENTS:
+            let before = ptr.read_volatile(p)
+            pulse()
+            while ptr.read_volatile(p) == before:
+                arch.compiler_barrier()
+            let event = ptr.read_volatile(p)
+            sum += event
+            text(" ")
+            number(event)
+        text("\nsum ")
+        number(sum)
+        text("\n")
+        check_heap()
+        if cfg("test_panic"):
+            panic("board panic test")
+        text("done\n")
+        while true:
+            arch.asm("wfi", "")

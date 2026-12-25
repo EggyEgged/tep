@@ -3,7 +3,7 @@
 use super::*;
 use crate::data::Definition;
 
-fn range(def: &Definition, index: usize, span: Span) -> DResult<(u8, u128)> {
+fn range(ptr: u8, def: &Definition, index: usize, span: Span) -> DResult<(u8, u128)> {
     let Some(member) = def.fields.get(index) else {
         return Err(failure(span, "invalid overlapping field"));
     };
@@ -11,7 +11,7 @@ fn range(def: &Definition, index: usize, span: Span) -> DResult<(u8, u128)> {
         *range
     } else {
         let width = match member.ty {
-            Ty::Int(i) => i.width(64),
+            Ty::Int(i) => i.width(ptr),
             Ty::Float(w) => w,
             _ => return Err(failure(span, "invalid union member")),
         };
@@ -21,13 +21,14 @@ fn range(def: &Definition, index: usize, span: Span) -> DResult<(u8, u128)> {
 }
 
 pub(super) fn write(
+    ptr: u8,
     dst: &mut Value,
     def: &Definition,
     index: usize,
     value: Value,
     span: Span,
 ) -> DResult<()> {
-    let (shift, mask) = range(def, index, span)?;
+    let (shift, mask) = range(ptr, def, index, span)?;
     let Value::Scalar(Constant::Int(word)) = dst else {
         return Err(failure(span, "uninitialized overlapping storage"));
     };
@@ -41,8 +42,14 @@ pub(super) fn write(
     Ok(())
 }
 
-pub(super) fn read(storage: Value, def: &Definition, index: usize, span: Span) -> DResult<Value> {
-    let (shift, mask) = range(def, index, span)?;
+pub(super) fn read(
+    ptr: u8,
+    storage: Value,
+    def: &Definition,
+    index: usize,
+    span: Span,
+) -> DResult<Value> {
+    let (shift, mask) = range(ptr, def, index, span)?;
     let Value::Scalar(Constant::Int(word)) = storage else {
         return Err(failure(span, "uninitialized overlapping storage"));
     };

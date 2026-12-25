@@ -1,5 +1,7 @@
 // All views use byte lengths. Only the file reader accepts unvalidated bytes.
+#ifndef TEP_BROWSER
 #include <errno.h>
+#endif
 typedef struct { const unsigned char *data; size_t len; } TepView;
 
 static int ascii_space(unsigned char c) {
@@ -42,6 +44,7 @@ uint32_t tep_rt_char_next(const unsigned char *data, size_t n, size_t *cursor) {
     return scalar;
 }
 
+#ifndef TEP_BROWSER
 void tep_rt_io_error(unsigned err, int code) {
     const char *s = strerror(code);
     write_line(err, s, strlen(s));
@@ -50,3 +53,4 @@ void tep_rt_fmt_io_error(TepBuffer *v, int code) {
     const char *s = strerror(code);
     tep_rt_fmt_text(v, s, strlen(s));
 }
+#endif

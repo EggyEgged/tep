@@ -88,7 +88,9 @@ static void tep_sync_cond_init_monotonic(pthread_cond_t *cv) {
     pthread_condattr_t attr;
     int rc = pthread_condattr_init(&attr);
     if (rc != 0) tep_sync_panic("condvar", "condattr_init failed");
+#if !defined(__APPLE__) && !defined(_WIN32)
     rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
     if (rc != 0) {
         pthread_condattr_destroy(&attr);
         tep_sync_panic("condvar", "condattr_setclock failed");
@@ -531,7 +533,7 @@ int tep_rt_condvar_wait_timeout_ms(void *cv, void *mutex, uint64_t ms) {
     TepCondvar *c = (TepCondvar *)cv;
     struct timespec ts;
     tep_sync_deadline(ms, &ts);
-    int rc = pthread_cond_timedwait(&c->cv, tep_rt_mutex_raw(mutex), &ts);
+    int rc = tep_cond_wait_until(&c->cv, tep_rt_mutex_raw(mutex), &ts);
     if (rc == 0) return 0;
     if (rc == ETIMEDOUT) return 1;
     tep_sync_panic("condvar", "cond_timedwait failed");
@@ -682,7 +684,7 @@ int tep_rt_semaphore_acquire_timeout_ms(void *s, uint64_t ms) {
     if (pthread_mutex_lock(&sem->mu) != 0)
         tep_sync_panic("semaphore", "mutex_lock failed");
     while (sem->permits == 0) {
-        int rc = pthread_cond_timedwait(&sem->cv, &sem->mu, &ts);
+        int rc = tep_cond_wait_until(&sem->cv, &sem->mu, &ts);
         if (rc == ETIMEDOUT) {
             if (sem->permits > 0) break;
             pthread_mutex_unlock(&sem->mu);

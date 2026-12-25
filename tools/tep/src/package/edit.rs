@@ -50,7 +50,7 @@ pub fn edit(manifest: Option<&Path>, name: &str, add: Option<(&Path, Option<&str
         );
     }
     let proposal = doc.to_string();
-    let (_, lock) = Graph::prepare(root.clone(), false, Some(&proposal))?;
+    let (graph, lock) = Graph::prepare(root.clone(), false, Some(&proposal), None)?;
     let stage = |text: &str| -> Result<NamedTempFile> {
         let mut temp = NamedTempFile::new_in(&root)?;
         temp.write_all(text.as_bytes())?;
@@ -67,7 +67,7 @@ pub fn edit(manifest: Option<&Path>, name: &str, add: Option<(&Path, Option<&str
     );
     new_file.persist(&file)?;
     if let Some(lock) = lock
-        && let Err(error) = lock.persist(root.join("tep.lock"))
+        && let Err(error) = lock.persist(graph.lock_path())
     {
         backup
             .persist(&file)

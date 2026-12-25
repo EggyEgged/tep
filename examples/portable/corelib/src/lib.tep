@@ -1,0 +1,4 @@
+## Interpolate two unsigned intensities with round-to-nearest at 50 percent.
+@export("midpoint")
+pub extern "C" fn midpoint(a: u32, b: u32) -> u32:
+    return (a | b).wrapping_sub((a ^ b) >> 1)

@@ -13,7 +13,6 @@ mod runtime;
 mod sync;
 mod systems;
 mod thread;
-use crate::HOST;
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -51,16 +50,33 @@ fn emit_target(
     cpu: Option<&str>,
     panic: Option<&str>,
 ) -> Result<String> {
+    let target = program.world.config.target;
     let bare = program.world.config.freestanding;
+    if target.pointer_width != program.world.config.pointer_width || bare != (target.os == "none") {
+        bail!("inconsistent compiler configuration for {}", target.triple);
+    }
     let mut attributes = String::new();
     if bare {
-        attributes.push_str(" noredzone");
-    }
-    if let Some(cpu) = cpu {
-        if !matches!(cpu, "x86-64" | "x86-64-v2" | "x86-64-v3" | "x86-64-v4") {
-            bail!("unsupported target CPU");
+        // Panic aborts. Bare images have no exception unwinder (in
+        // particular no ARM EHABI personality functions).
+        attributes.push_str(" nounwind");
+        if target.arch == "x86_64" {
+            attributes.push_str(" noredzone");
         }
-        attributes.push_str(&format!(r#" "target-cpu"="{cpu}""#));
+    }
+    if let Some(cpu) = cpu.or(program.world.config.cpu.as_deref()) {
+        if !target.supports_cpu(cpu) {
+            bail!("unsupported target CPU '{cpu}' for {}", target.triple);
+        }
+        // Features select the instructions LLVM may use on the same array
+        // representation as scalar lowering. Never infer them from the host.
+        match cpu {
+            "baseline" => (),
+            "simd128" => attributes.push_str(r#" "target-features"="+simd128""#),
+            "neon" => attributes.push_str(r#" "target-features"="+neon""#),
+            "rv64gcv" => attributes.push_str(r#" "target-features"="+v""#),
+            _ => attributes.push_str(&format!(r#" "target-cpu"="{cpu}""#)),
+        }
     }
     let mut emitter = Emitter {
         attributes,
@@ -86,7 +102,7 @@ fn emit_target(
         }
     }
     emitter.emit_drops();
-    emitter.bridges();
+    emitter.bridges()?;
     if let Some(symbol) = panic {
         let valid = program.world.functions.values().any(|sig| {
             sig.export.as_deref() == Some(symbol) && sig.args.is_empty() && sig.output == Ty::Unit
@@ -94,35 +110,55 @@ fn emit_target(
         if !bare || !valid {
             bail!("panic_handler must name an exported void function with no parameters");
         }
-        emitter
-            .decls
-            .remove("declare void @tep_rt_panic(ptr, ptr, i64) noreturn");
+        let word = emitter.word();
+        emitter.decls.remove(&format!(
+            "declare void @tep_rt_panic(ptr, ptr, {word}) noreturn"
+        ));
         emitter.declare("void @llvm.trap()");
-        emitter.line("define internal void @tep_rt_panic(ptr, ptr, i64) noreturn {");
+        emitter.line(format!(
+            "define void @tep_rt_panic(ptr, ptr, {word}) noreturn {{"
+        ));
         emitter.line(format!("  call void @{symbol}()"));
         emitter.line("  call void @llvm.trap()");
         emitter.line("  unreachable");
         emitter.line("}");
     }
     if let Some(entry) = entry {
-        emitter.line("define i32 @main(i32 %argc, ptr %argv) {");
-        if emitter.decls.contains("declare i32 @tep_rt_args(ptr)") {
-            emitter.declare("void @tep_rt_set_args(i32, ptr)");
-            emitter.line("  call void @tep_rt_set_args(i32 %argc, ptr %argv)");
+        // wasi-libc's command CRT dispatches argc/argv mains via this symbol.
+        let main = if target.os == "wasi" {
+            "__main_argc_argv"
+        } else {
+            "main"
+        };
+        let int_arg = emitter.runtime_arg("i32");
+        let int_result = emitter.runtime_result("i32");
+        emitter.line(format!(
+            "define {int_result} @{main}({int_arg} %argc, ptr %argv) {{"
+        ));
+        if emitter
+            .decls
+            .contains(&format!("declare {int_result} @tep_rt_args(ptr)"))
+        {
+            emitter.declare(format!("void @tep_rt_set_args({int_arg}, ptr)"));
+            emitter.line(format!(
+                "  call void @tep_rt_set_args({int_arg} %argc, ptr %argv)"
+            ));
         }
         let output = &program.world.functions[entry].output;
         if program.world.functions[entry].async_ {
             emitter.emit_async_main(entry, output);
         } else if output.is_adt("Result") {
             let ty = emitter.ty(output);
-            emitter.declare("void @tep_rt_io_error(i32, i32)");
+            emitter.declare(format!("void @tep_rt_io_error({int_arg}, {int_arg})"));
             emitter.line(format!("  %result = call {ty} @tep.{entry}()"));
             emitter.line(format!("  %tag = extractvalue {ty} %result, 0"));
             emitter.line("  %ok = icmp eq i8 %tag, 0");
             emitter.line("  br i1 %ok, label %success, label %failure");
             emitter.line("success:\n  ret i32 0\nfailure:");
             emitter.line(format!("  %err = extractvalue {ty} %result, 2, 0"));
-            emitter.line("  call void @tep_rt_io_error(i32 1, i32 %err)");
+            emitter.line(format!(
+                "  call void @tep_rt_io_error({int_arg} 1, {int_arg} %err)"
+            ));
             emitter.line("  ret i32 1");
         } else if *output == Ty::Unit {
             emitter.line(format!("  call {{}} @tep.{entry}()"));
@@ -133,8 +169,10 @@ fn emit_target(
         }
         emitter.line("}");
     }
-    let triple = if bare { crate::BARE } else { HOST };
-    let mut ir = format!("; tep native module\ntarget triple = \"{triple}\"\n");
+    let mut ir = format!(
+        "; tep native module\ntarget datalayout = \"{}\"\ntarget triple = \"{}\"\n",
+        target.data_layout, target.llvm_triple
+    );
     for (bytes, id) in &emitter.strings {
         let _ = write!(
             ir,
@@ -211,7 +249,20 @@ impl Emitter<'_> {
     fn ptr_width(&self) -> u8 {
         self.program.world.config.pointer_width
     }
+    /// LLVM integer type for target addresses, lengths, offsets and size_t.
+    /// Fixed-width integers in the runtime ABI (e.g. durations) stay fixed.
+    fn word(&self) -> &'static str {
+        match self.ptr_width() {
+            32 => "i32",
+            64 => "i64",
+            _ => unreachable!("unsupported target pointer width"),
+        }
+    }
+    fn max_offset(&self) -> u64 {
+        self.program.world.config.target.max_object_size()
+    }
     fn ty(&self, t: &Ty) -> String {
+        let word = self.word();
         match t {
             Ty::Unit | Ty::Never => "{}".into(),
             Ty::Bool => "i1".into(),
@@ -307,10 +358,24 @@ impl Emitter<'_> {
             Ty::Adt(n, _)
                 if matches!(
                     tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n),
-                    Some("AtomicI64" | "AtomicU64" | "AtomicIsize" | "AtomicUsize")
+                    Some("AtomicI64" | "AtomicU64")
                 ) =>
             {
-                "i64".into()
+                // The i386 C ABI gives 64-bit atomics stricter alignment than
+                // ordinary i64. A one-lane vector imposes eight-byte alignment.
+                if self.program.world.config.target.arch == "x86" {
+                    "<1 x i64>".into()
+                } else {
+                    "i64".into()
+                }
+            }
+            Ty::Adt(n, _)
+                if matches!(
+                    tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n),
+                    Some("AtomicIsize" | "AtomicUsize")
+                ) =>
+            {
+                word.into()
             }
             Ty::Adt(n, _)
                 if tep_compiler::concurrency::builtin_concurrency_adt(&self.program.world, n)
@@ -330,11 +395,11 @@ impl Emitter<'_> {
                     == Some("RefCell")
                     && args.len() == 1 =>
             {
-                format!("{{ i64, {} }}", self.ty(&args[0]))
+                format!("{{ {word}, {} }}", self.ty(&args[0]))
             }
-            Ty::Adt(n, _) if n == "SliceIterMut" => "{ ptr, i64, i64 }".into(),
-            Ty::Adt(n, _) if n == "VecIntoIter" => "{ ptr, i64, i64, i64 }".into(),
-            Ty::Adt(..) if t.is_buffer() => "{ ptr, i64, i64 }".into(),
+            Ty::Adt(n, _) if n == "SliceIterMut" => format!("{{ ptr, {word}, {word} }}"),
+            Ty::Adt(n, _) if n == "VecIntoIter" => format!("{{ ptr, {word}, {word}, {word} }}"),
+            Ty::Adt(..) if t.is_buffer() => format!("{{ ptr, {word}, {word} }}"),
             Ty::Adt(..) => self.nominal(t),
             _ => unreachable!("unlowered type {t}"),
         }
@@ -488,7 +553,7 @@ impl Emitter<'_> {
                 let data = self.reg(format!("extractvalue {{ ptr, ptr }} {pair}, 0"));
                 let table = self.reg(format!("extractvalue {{ ptr, ptr }} {pair}, 1"));
                 let vslot = index + 1;
-                let slot = self.reg(format!("getelementptr ptr, ptr {table}, i64 {vslot}"));
+                let slot = self.reg(format!("getelementptr ptr, ptr {table}, i32 {vslot}"));
                 let callee = self.reg(format!("load ptr, ptr {slot}"));
                 let mut params = vec![format!("ptr {data}")];
                 for &id in &args[1..] {
@@ -532,7 +597,7 @@ impl Emitter<'_> {
                         format!(
                             "{} {}{}",
                             self.ty(ty),
-                            ffi::extension(ty),
+                            self.extension(ty),
                             self.load(body, id)
                         )
                     })

@@ -1,0 +1,33 @@
+extern "C" fn tep_dynamic_open(path: *const u8, length: usize) -> *mut u8
+
+extern "C" fn tep_dynamic_symbol(handle: *mut u8, name: *const u8, length: usize) -> *mut u8
+
+extern "C" fn tep_dynamic_close(handle: *mut u8)
+
+## One owned reference to a native shared library. Drop releases that reference.
+pub struct Library:
+    handle: *mut u8
+
+impl Drop for Library:
+    fn drop(&mut self):
+        unsafe:
+            tep_dynamic_close(self.handle)
+
+impl Library:
+    ## Load trusted native code. Initializers and finalizers must be safe to run.
+    ## Keep this owner alive while any exports, callbacks or workers depend on it.
+    pub unsafe fn open(path: &str) -> Option[Library]:
+        unsafe:
+            let handle = tep_dynamic_open(path.bytes().as_ptr(), path.len())
+            if handle.is_null():
+                return None
+            return Some(Library(handle=handle))
+
+    ## Look up a native address. The caller must know its ABI and must stop
+    ## using it before the library is dropped. A null address returns None.
+    pub unsafe fn symbol(&self, name: &str) -> Option[*mut u8]:
+        unsafe:
+            let address = tep_dynamic_symbol(self.handle, name.bytes().as_ptr(), name.len())
+            if address.is_null():
+                return None
+            return Some(address)

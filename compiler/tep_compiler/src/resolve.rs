@@ -21,6 +21,8 @@ pub enum Layer {
 pub struct Config {
     pub cfg: std::collections::BTreeSet<String>,
     pub layer: Layer,
+    pub target: crate::target::Target,
+    pub cpu: Option<String>,
     pub pointer_width: u8,
     pub executable: bool,
     pub freestanding: bool,
@@ -34,7 +36,9 @@ impl Default for Config {
         Self {
             cfg: Default::default(),
             layer: Layer::Std,
-            pointer_width: 64,
+            target: crate::target::TARGETS[0],
+            cpu: None,
+            pointer_width: crate::target::TARGETS[0].pointer_width,
             executable: true,
             freestanding: false,
             tests: false,
@@ -46,14 +50,38 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn with_target(mut self, target: crate::target::Target) -> Self {
+        self.target = target;
+        self.cpu = None;
+        self.pointer_width = target.pointer_width;
+        self.freestanding = target.os == "none";
+        self
+    }
+
+    pub fn with_cpu(mut self, cpu: Option<&str>) -> Result<Self, String> {
+        if let Some(cpu) = cpu
+            && !self.target.supports_cpu(cpu)
+        {
+            return Err(format!(
+                "unsupported target CPU '{cpu}' for '{}'",
+                self.target.triple
+            ));
+        }
+        self.cpu = cpu.map(str::to_owned);
+        Ok(self)
+    }
+
     pub fn flag(&self, key: &str) -> bool {
-        match key {
-            "target_arch=x86_64" | "target_endian=little" => true,
-            "target_pointer_width=64" => self.pointer_width == 64,
-            "target_os=linux" => !self.freestanding,
-            "target_os=none" => self.freestanding,
-            _ if key.starts_with("target_") => false,
-            _ => self.cfg.contains(key),
+        if let (Some(cpu), Some(feature)) =
+            (self.cpu.as_deref(), key.strip_prefix("target_feature="))
+            && self.target.cpu_feature(cpu, feature)
+        {
+            return true;
+        }
+        if key.starts_with("target_") {
+            self.target.flag(key)
+        } else {
+            self.cfg.contains(key)
         }
     }
 
@@ -398,6 +426,16 @@ impl World {
                         "interrupt handlers require a freestanding target and 'pub unsafe fn name()'",
                     ));
                 }
+                if !matches!(self.config.target.arch, "x86_64" | "arm" | "riscv64") {
+                    return Err(Diagnostic::new(
+                        "E0611",
+                        sig.span,
+                        "this target requires an assembly exception entry stub",
+                    )
+                    .help(
+                        "save the exception context in startup code and call an exported C handler",
+                    ));
+                }
                 if !tep_frontend::lexer::valid_name(symbol)
                     || symbol.starts_with("tep_rt_")
                     || !symbols.insert(symbol)
@@ -695,6 +733,9 @@ impl World {
     }
     fn collect_methods(&mut self, impls: Vec<Item>, builtin: bool) -> DResult<()> {
         for item in impls {
+            if !self.config.enabled(&item) {
+                continue;
+            }
             let ItemKind::Impl {
                 interface,
                 target,

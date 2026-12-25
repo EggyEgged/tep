@@ -15,18 +15,20 @@ struct CallableMeta {
 
 impl Emitter<'_> {
     fn thread_align_of(&self, t: &Ty) -> String {
+        let word = self.word();
         let ty = self.ty(t);
-        format!("ptrtoint (ptr getelementptr ({{ i8, {ty} }}, ptr null, i32 0, i32 1) to i64)")
+        format!("ptrtoint (ptr getelementptr ({{ i8, {ty} }}, ptr null, i32 0, i32 1) to {word})")
     }
 
     fn thread_panic(&mut self, span: Span, msg: &str) {
+        let word = self.word();
         let src = &self.sources[span.file];
         let (line, col) = src.location(span.start);
         let site = self.string(&format!("{}:{line}:{col}", src.path.display()));
         let ptr = self.string(msg);
-        self.declare("void @tep_rt_panic(ptr, ptr, i64) noreturn");
+        self.declare(format!("void @tep_rt_panic(ptr, ptr, {word}) noreturn"));
         self.line(format!(
-            "  call void @tep_rt_panic(ptr {site}, ptr {ptr}, i64 {})",
+            "  call void @tep_rt_panic(ptr {site}, ptr {ptr}, {word} {})",
             msg.len()
         ));
     }
@@ -213,11 +215,12 @@ impl Emitter<'_> {
         opt_ty: &Ty,
         span: Span,
     ) -> String {
+        let word = self.word();
         let opt_ll = self.ty(opt_ty);
         let str_ty = Ty::string();
         let str_ll = self.ty(&str_ty);
         let id = self.id();
-        let has_name = self.reg(format!("icmp ne i64 {len}, 0"));
+        let has_name = self.reg(format!("icmp ne {word} {len}, 0"));
         let result_slot = self.scratch(&opt_ll);
         self.line(format!(
             "  br i1 {has_name}, label %th_name_some{id}, label %th_name_none{id}"
@@ -250,6 +253,7 @@ impl Emitter<'_> {
         drop_env_on_err: Option<(&str, &str)>,
         span: Span,
     ) -> String {
+        let word = self.word();
         let res_ll = self.ty(out);
         let id = self.id();
         let ok = self.reg(format!("icmp eq i32 {rc}, 0"));
@@ -257,14 +261,19 @@ impl Emitter<'_> {
         self.line(format!("th_ok{id}:"));
         let raw = self.reg(format!("load ptr, ptr {raw_slot}"));
         let (ok_val, ok_label) = if let Some(kind) = box_kind {
-            let box_slot = self.scratch("{ i64, ptr }");
+            let box_slot = self.scratch(&format!("{{ {word}, ptr }}"));
             let pair0 = self.reg(format!(
-                "insertvalue {{ i64, ptr }} zeroinitializer, i64 {kind}, 0"
+                "insertvalue {{ {word}, ptr }} zeroinitializer, {word} {kind}, 0"
             ));
-            let pair1 = self.reg(format!("insertvalue {{ i64, ptr }} {pair0}, ptr {raw}, 1"));
-            self.line(format!("  store {{ i64, ptr }} {pair1}, ptr {box_slot}"));
-            self.declare("ptr @tep_rt_box(ptr, i64)");
-            let boxed = self.reg(format!("call ptr @tep_rt_box(ptr {box_slot}, i64 16)"));
+            let pair1 = self.reg(format!(
+                "insertvalue {{ {word}, ptr }} {pair0}, ptr {raw}, 1"
+            ));
+            self.line(format!("  store {{ {word}, ptr }} {pair1}, ptr {box_slot}"));
+            self.declare(format!("ptr @tep_rt_box(ptr, {word})"));
+            let boxed = self.reg(format!(
+                "call ptr @tep_rt_box(ptr {box_slot}, {word} {})",
+                2 * (self.ptr_width() / 8)
+            ));
             let oom = self.reg(format!("icmp eq ptr {boxed}, null"));
             self.line(format!(
                 "  br i1 {oom}, label %th_oom{id}, label %th_pack{id}"
@@ -313,6 +322,8 @@ impl Emitter<'_> {
         args: &[Local],
         span: Span,
     ) -> Result<String> {
+        let int_result = self.runtime_result("i32");
+        let word = self.word();
         match op {
             ThreadOp::Spawn | ThreadOp::SpawnNamed => {
                 let f_local = args[0];
@@ -329,10 +340,10 @@ impl Emitter<'_> {
                 let raw_slot = self.scratch("ptr");
                 self.line(format!("  store ptr null, ptr {raw_slot}"));
                 self.declare(
-                    "i32 @tep_rt_thread_spawn(ptr, ptr, i64, i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr)",
+                    format!("{int_result} @tep_rt_thread_spawn(ptr, ptr, {word}, {word}, ptr, {word}, {word}, ptr, {word}, ptr, {word}, ptr)"),
                 );
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_thread_spawn(ptr {}, ptr {}, i64 {}, i64 {}, ptr {}, i64 {}, i64 {}, ptr {}, i64 {stack_size}, ptr {name_ptr}, i64 {name_len}, ptr {raw_slot})",
+                    "call {int_result} @tep_rt_thread_spawn(ptr {}, ptr {}, {word} {}, {word} {}, ptr {}, {word} {}, {word} {}, ptr {}, {word} {stack_size}, ptr {name_ptr}, {word} {name_len}, ptr {raw_slot})",
                     meta.trampoline,
                     meta.env_src,
                     meta.env_size,
@@ -350,11 +361,11 @@ impl Emitter<'_> {
             ThreadOp::Join => {
                 let box_ptr = self.load(body, args[0]);
                 let kind_ptr = self.reg(format!(
-                    "getelementptr {{ i64, ptr }}, ptr {box_ptr}, i32 0, i32 0"
+                    "getelementptr {{ {word}, ptr }}, ptr {box_ptr}, i32 0, i32 0"
                 ));
-                let kind = self.reg(format!("load i64, ptr {kind_ptr}"));
+                let kind = self.reg(format!("load {word}, ptr {kind_ptr}"));
                 let raw_ptr = self.reg(format!(
-                    "getelementptr {{ i64, ptr }}, ptr {box_ptr}, i32 0, i32 1"
+                    "getelementptr {{ {word}, ptr }}, ptr {box_ptr}, i32 0, i32 1"
                 ));
                 let raw = self.reg(format!("load ptr, ptr {raw_ptr}"));
                 self.declare("void @tep_rt_free(ptr)");
@@ -369,7 +380,7 @@ impl Emitter<'_> {
                     (ll, slot)
                 };
                 let id = self.id();
-                let is_os = self.reg(format!("icmp eq i64 {kind}, 0"));
+                let is_os = self.reg(format!("icmp eq {word} {kind}, 0"));
                 self.line(format!(
                     "  br i1 {is_os}, label %th_join_os{id}, label %th_join_pool{id}"
                 ));
@@ -397,9 +408,9 @@ impl Emitter<'_> {
                 let box_ptr = self.reg(format!("load ptr, ptr {recv_ptr}"));
                 let buf_slot = self.scratch("[1024 x i8]");
                 let tid_slot = self.scratch("i64");
-                let len_slot = self.scratch("i64");
+                let len_slot = self.scratch(word);
                 self.line(format!("  store i64 0, ptr {tid_slot}"));
-                self.line(format!("  store i64 0, ptr {len_slot}"));
+                self.line(format!("  store {word} 0, ptr {len_slot}"));
                 let id = self.id();
                 let non_null = self.reg(format!("icmp ne ptr {box_ptr}, null"));
                 self.line(format!(
@@ -407,30 +418,32 @@ impl Emitter<'_> {
                 ));
                 self.line(format!("th_meta_chk{id}:"));
                 let kind_ptr = self.reg(format!(
-                    "getelementptr {{ i64, ptr }}, ptr {box_ptr}, i32 0, i32 0"
+                    "getelementptr {{ {word}, ptr }}, ptr {box_ptr}, i32 0, i32 0"
                 ));
-                let kind = self.reg(format!("load i64, ptr {kind_ptr}"));
-                let is_os = self.reg(format!("icmp eq i64 {kind}, 0"));
+                let kind = self.reg(format!("load {word}, ptr {kind_ptr}"));
+                let is_os = self.reg(format!("icmp eq {word} {kind}, 0"));
                 self.line(format!(
                     "  br i1 {is_os}, label %th_meta_os{id}, label %th_meta_done{id}"
                 ));
                 self.line(format!("th_meta_os{id}:"));
                 let raw_ptr = self.reg(format!(
-                    "getelementptr {{ i64, ptr }}, ptr {box_ptr}, i32 0, i32 1"
+                    "getelementptr {{ {word}, ptr }}, ptr {box_ptr}, i32 0, i32 1"
                 ));
                 let raw = self.reg(format!("load ptr, ptr {raw_ptr}"));
                 self.declare("i64 @tep_rt_thread_handle_id(ptr)");
                 let tid_val = self.reg(format!("call i64 @tep_rt_thread_handle_id(ptr {raw})"));
                 self.line(format!("  store i64 {tid_val}, ptr {tid_slot}"));
-                self.declare("i64 @tep_rt_thread_handle_name(ptr, ptr, i64)");
-                let len_val = self.reg(format!(
-                    "call i64 @tep_rt_thread_handle_name(ptr {raw}, ptr {buf_slot}, i64 1024)"
+                self.declare(format!(
+                    "{word} @tep_rt_thread_handle_name(ptr, ptr, {word})"
                 ));
-                self.line(format!("  store i64 {len_val}, ptr {len_slot}"));
+                let len_val = self.reg(format!(
+                    "call {word} @tep_rt_thread_handle_name(ptr {raw}, ptr {buf_slot}, {word} 1024)"
+                ));
+                self.line(format!("  store {word} {len_val}, ptr {len_slot}"));
                 self.line(format!("  br label %th_meta_done{id}"));
                 self.line(format!("th_meta_done{id}:"));
                 let tid = self.reg(format!("load i64, ptr {tid_slot}"));
-                let len = self.reg(format!("load i64, ptr {len_slot}"));
+                let len = self.reg(format!("load {word}, ptr {len_slot}"));
                 let opt_ty = Ty::option(Ty::string());
                 let opt_ll = self.ty(&opt_ty);
                 let opt_name = self.thread_option_string(&buf_slot, &len, &opt_ty, span);
@@ -461,10 +474,10 @@ impl Emitter<'_> {
                 let raw_slot = self.scratch("ptr");
                 self.line(format!("  store ptr null, ptr {raw_slot}"));
                 self.declare(
-                    "i32 @tep_rt_scope_spawn(ptr, ptr, ptr, i64, i64, ptr, i64, i64, ptr, i64, ptr, i64, ptr)",
+                    format!("{int_result} @tep_rt_scope_spawn(ptr, ptr, ptr, {word}, {word}, ptr, {word}, {word}, ptr, {word}, ptr, {word}, ptr)"),
                 );
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_scope_spawn(ptr {scope_ptr}, ptr {}, ptr {}, i64 {}, i64 {}, ptr {}, i64 {}, i64 {}, ptr {}, i64 0, ptr null, i64 0, ptr {raw_slot})",
+                    "call {int_result} @tep_rt_scope_spawn(ptr {scope_ptr}, ptr {}, ptr {}, {word} {}, {word} {}, ptr {}, {word} {}, {word} {}, ptr {}, {word} 0, ptr null, {word} 0, ptr {raw_slot})",
                     meta.trampoline,
                     meta.env_src,
                     meta.env_size,
@@ -510,9 +523,9 @@ impl Emitter<'_> {
             }
             ThreadOp::CurrentName => {
                 let buf_slot = self.scratch("[1024 x i8]");
-                self.declare("i64 @tep_rt_thread_current_name(ptr, i64)");
+                self.declare(format!("{word} @tep_rt_thread_current_name(ptr, {word})"));
                 let len = self.reg(format!(
-                    "call i64 @tep_rt_thread_current_name(ptr {buf_slot}, i64 1024)"
+                    "call {word} @tep_rt_thread_current_name(ptr {buf_slot}, {word} 1024)"
                 ));
                 Ok(self.thread_option_string(&buf_slot, &len, out, span))
             }
@@ -534,8 +547,10 @@ impl Emitter<'_> {
                 Ok("zeroinitializer".into())
             }
             ThreadOp::AvailableParallelism => {
-                self.declare("i64 @tep_rt_thread_available_parallelism()");
-                Ok(self.reg("call i64 @tep_rt_thread_available_parallelism()"))
+                self.declare(format!("{word} @tep_rt_thread_available_parallelism()"));
+                Ok(self.reg(format!(
+                    "call {word} @tep_rt_thread_available_parallelism()"
+                )))
             }
             ThreadOp::Park => {
                 self.declare("void @tep_rt_thread_park()");
@@ -544,8 +559,10 @@ impl Emitter<'_> {
             }
             ThreadOp::ParkTimeoutMs => {
                 let ms = self.load(body, args[0]);
-                self.declare("i32 @tep_rt_thread_park_timeout_ms(i64)");
-                let rc = self.reg(format!("call i32 @tep_rt_thread_park_timeout_ms(i64 {ms})"));
+                self.declare(format!("{int_result} @tep_rt_thread_park_timeout_ms(i64)"));
+                let rc = self.reg(format!(
+                    "call {int_result} @tep_rt_thread_park_timeout_ms(i64 {ms})"
+                ));
                 Ok(self.reg(format!("icmp eq i32 {rc}, 0")))
             }
             ThreadOp::Unpark => {
@@ -558,9 +575,11 @@ impl Emitter<'_> {
                 let f_local = args[0];
                 let f_ty = body.ty(f_local).clone();
                 let meta = self.prepare_callable(f_local, &f_ty, false)?;
-                self.declare("ptr @tep_rt_tls_create(i64, i64, ptr, ptr, i64, i64, ptr, ptr)");
+                self.declare(format!(
+                    "ptr @tep_rt_tls_create({word}, {word}, ptr, ptr, {word}, {word}, ptr, ptr)"
+                ));
                 let ptr = self.reg(format!(
-                    "call ptr @tep_rt_tls_create(i64 {}, i64 {}, ptr {}, ptr {}, i64 {}, i64 {}, ptr {}, ptr {})",
+                    "call ptr @tep_rt_tls_create({word} {}, {word} {}, ptr {}, ptr {}, {word} {}, {word} {}, ptr {}, ptr {})",
                     meta.ret_size,
                     meta.ret_align,
                     meta.trampoline,
@@ -589,8 +608,8 @@ impl Emitter<'_> {
             }
             ThreadOp::PoolNew => {
                 let num_threads = self.load(body, args[0]);
-                self.declare("ptr @tep_rt_pool_new(i64)");
-                let ptr = self.reg(format!("call ptr @tep_rt_pool_new(i64 {num_threads})"));
+                self.declare(format!("ptr @tep_rt_pool_new({word})"));
+                let ptr = self.reg(format!("call ptr @tep_rt_pool_new({word} {num_threads})"));
                 let bad = self.reg(format!("icmp eq ptr {ptr}, null"));
                 self.guard(&bad, span, "failed to create thread pool");
                 Ok(ptr)
@@ -601,9 +620,11 @@ impl Emitter<'_> {
                 let f_local = args[1];
                 let f_ty = body.ty(f_local).clone();
                 let meta = self.prepare_callable(f_local, &f_ty, true)?;
-                self.declare("i32 @tep_rt_pool_execute(ptr, ptr, ptr, i64, i64, ptr)");
+                self.declare(format!(
+                    "{int_result} @tep_rt_pool_execute(ptr, ptr, ptr, {word}, {word}, ptr)"
+                ));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_pool_execute(ptr {pool_ptr}, ptr {}, ptr {}, i64 {}, i64 {}, ptr {})",
+                    "call {int_result} @tep_rt_pool_execute(ptr {pool_ptr}, ptr {}, ptr {}, {word} {}, {word} {}, ptr {})",
                     meta.trampoline,
                     meta.env_src,
                     meta.env_size,
@@ -647,10 +668,10 @@ impl Emitter<'_> {
                 let raw_slot = self.scratch("ptr");
                 self.line(format!("  store ptr null, ptr {raw_slot}"));
                 self.declare(
-                    "i32 @tep_rt_pool_submit(ptr, ptr, ptr, i64, i64, ptr, i64, i64, ptr, ptr)",
+                    format!("{int_result} @tep_rt_pool_submit(ptr, ptr, ptr, {word}, {word}, ptr, {word}, {word}, ptr, ptr)"),
                 );
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_pool_submit(ptr {pool_ptr}, ptr {}, ptr {}, i64 {}, i64 {}, ptr {}, i64 {}, i64 {}, ptr {}, ptr {raw_slot})",
+                    "call {int_result} @tep_rt_pool_submit(ptr {pool_ptr}, ptr {}, ptr {}, {word} {}, {word} {}, ptr {}, {word} {}, {word} {}, ptr {}, ptr {raw_slot})",
                     meta.trampoline,
                     meta.env_src,
                     meta.env_size,
@@ -668,20 +689,20 @@ impl Emitter<'_> {
             ThreadOp::PoolActive => {
                 let recv_ptr = self.load(body, args[0]);
                 let pool_ptr = self.reg(format!("load ptr, ptr {recv_ptr}"));
-                self.declare("i64 @tep_rt_pool_active(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_pool_active(ptr {pool_ptr})")))
+                self.declare(format!("{word} @tep_rt_pool_active(ptr)"));
+                Ok(self.reg(format!("call {word} @tep_rt_pool_active(ptr {pool_ptr})")))
             }
             ThreadOp::PoolQueued => {
                 let recv_ptr = self.load(body, args[0]);
                 let pool_ptr = self.reg(format!("load ptr, ptr {recv_ptr}"));
-                self.declare("i64 @tep_rt_pool_queued(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_pool_queued(ptr {pool_ptr})")))
+                self.declare(format!("{word} @tep_rt_pool_queued(ptr)"));
+                Ok(self.reg(format!("call {word} @tep_rt_pool_queued(ptr {pool_ptr})")))
             }
             ThreadOp::PoolThreads => {
                 let recv_ptr = self.load(body, args[0]);
                 let pool_ptr = self.reg(format!("load ptr, ptr {recv_ptr}"));
-                self.declare("i64 @tep_rt_pool_threads(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_pool_threads(ptr {pool_ptr})")))
+                self.declare(format!("{word} @tep_rt_pool_threads(ptr)"));
+                Ok(self.reg(format!("call {word} @tep_rt_pool_threads(ptr {pool_ptr})")))
             }
             ThreadOp::PoolShutdown => {
                 let recv_ptr = self.load(body, args[0]);

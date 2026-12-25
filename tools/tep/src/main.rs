@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use tep_compiler::{Config, check};
+use tep_compiler::{Config, check, target::Target};
 use tep_frontend::{Diagnostic, Sources, lex, parse};
 use tep_llvm::{Artifact, HOST};
 
@@ -28,6 +28,11 @@ struct Cli {
 }
 #[derive(Clone, Subcommand)]
 enum Action {
+    /// Inspect built-in targets and register locally installed toolchains.
+    Target {
+        #[command(subcommand)]
+        operation: target::Operation,
+    },
     /// Create a package in a new directory.
     New {
         name: PathBuf,
@@ -146,6 +151,12 @@ enum Action {
 }
 #[derive(Clone, Args)]
 struct Project {
+    /// Target triple or board TOML. Repeat for a multi-target build.
+    #[arg(long)]
+    target: Vec<PathBuf>,
+
+    #[arg(skip)]
+    selected: Option<Target>,
     /// Select a single member of a virtual workspace.
     #[arg(short = 'p', long)]
     package: Option<String>,
@@ -167,7 +178,18 @@ impl Project {
             .unwrap_or_else(|| g.root.join("build"))
     }
     fn graph(&self) -> Result<Graph> {
-        Graph::resolve(self.manifest_path.as_deref(), self.locked || self.frozen)
+        let mut t = self.selected;
+        if t.is_none()
+            && let Some(name) = self.target.first()
+        {
+            if self.target.len() > 1 {
+                bail!("multiple targets require build");
+            }
+            t = Some(target::lookup(
+                name.to_str().context("expected a target triple")?,
+            )?);
+        }
+        Graph::resolve(self.manifest_path.as_deref(), self.locked || self.frozen, t)
     }
 }
 #[derive(Clone, Args)]
@@ -181,11 +203,12 @@ struct Common {
     project: Project,
     #[arg(long)]
     lib: bool,
-    /// Build or check a core-only image using a trusted freestanding target TOML.
+    #[arg(skip)]
+    board: Option<target::Board>,
+    #[command(flatten)]
+    tools: target::Settings,
+    /// Minimum CPU or SIMD feature for this target.
     #[arg(long)]
-    target: Option<PathBuf>,
-    /// Select the minimum x86-64 CPU for generated code.
-    #[arg(long, value_parser=["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"])]
     target_cpu: Option<String>,
     #[arg(long, conflicts_with = "profile")]
     release: bool,
@@ -314,27 +337,67 @@ fn execute(mut action: Action) -> Result<i32> {
             && let Some(ws_root) = ws_doc_index
         {
             let member_list = package::workspace_roots(Some(&ws_root.join("tep.toml")), None)?;
-            doc::render_workspace_index(&ws_root, &member_list)?;
+            let selected = action
+                .project_mut()
+                .unwrap()
+                .target
+                .first()
+                .map(|p| target::lookup(p.to_str().context("expected a target triple")?))
+                .transpose()?;
+            doc::render_workspace_index(&ws_root, &member_list, selected)?;
         }
         return Ok(status);
     }
     execute_one(action)
 }
 
-fn execute_one(action: Action) -> Result<i32> {
-    match &action {
-        Action::Doc { common, .. }
+fn execute_one(mut action: Action) -> Result<i32> {
+    if let Action::Build {
+        common,
+        output,
+        out_dir,
+        ..
+    } = &action
+        && common.project.target.len() > 1
+    {
+        if output.is_some() {
+            bail!("choose a single target for --output");
+        }
+        let mut code = 0;
+        for selection in &common.project.target {
+            let mut build = action.clone();
+            if let Action::Build {
+                common,
+                out_dir: dir,
+                ..
+            } = &mut build
+            {
+                common.project.target = vec![selection.clone()];
+                if let Some(base) = out_dir {
+                    let name = selection.file_stem().context("invalid target")?;
+                    *dir = Some(base.join(name));
+                }
+            }
+            code = code.max(execute_one(build)?);
+        }
+        return Ok(code);
+    }
+    let execution = matches!(action, Action::Run { .. } | Action::Test { .. });
+    match &mut action {
+        Action::Build { common, .. }
+        | Action::Check(common)
+        | Action::Run { common, .. }
+        | Action::Doc { common, .. }
         | Action::Test { common, .. }
         | Action::Interpret(common)
-        | Action::Lint { common, .. }
-        | Action::Tokens(common)
-        | Action::Ast(common)
-            if common.target.is_some() || common.target_cpu.is_some() =>
-        {
-            bail!("target options are supported for build, check and hosted run")
-        }
-        Action::Run { common, .. } if common.target.is_some() => {
-            bail!("use build for freestanding targets and run images in an emulator")
+        | Action::Lint { common, .. } => {
+            if common.project.target.len() > 1 {
+                bail!("multiple targets require build");
+            }
+            common.configure()?;
+            if execution && common.spec().os == "none" {
+                bail!("use build for freestanding targets and run images in an emulator")
+            }
         }
         _ => {}
     }
@@ -356,6 +419,7 @@ fn execute_one(action: Action) -> Result<i32> {
     let interpret = matches!(action, Action::Interpret(_));
     let (common, emit, out_dir, output, run, check_only) = match action {
         Action::Lsp => return lsp::serve(),
+        Action::Target { operation } => return target::manage(operation),
         Action::New { name, lib } => return package::init(&name, lib, true),
         Action::Init { lib } => return package::init(&std::env::current_dir()?, lib, false),
         Action::Add {
@@ -487,7 +551,7 @@ fn execute_one(action: Action) -> Result<i32> {
     } else {
         vec![common.file.clone().unwrap()]
     };
-    if common.target.is_some() && graph.is_some() {
+    if common.board.is_some() && graph.is_some() {
         paths.retain(|p| p.ends_with("main.tep"))
     }
     if common.lib && graph.is_some() {
@@ -553,11 +617,9 @@ impl BuildPlan<'_> {
             missing_docs,
             is_lint,
         } = self;
-        let board = common
-            .target
-            .as_deref()
-            .map(target::Board::load)
-            .transpose()?;
+        let board = common.board.as_ref();
+        let t = common.spec();
+        let browser = t.os == "unknown";
         if board.is_some()
             && (common.lib || matches!(emit, Some(Emit::Staticlib | Emit::Cdylib | Emit::Header)))
         {
@@ -570,7 +632,7 @@ impl BuildPlan<'_> {
             true
         } && !common.lib
             && !matches!(emit, Some(Emit::Header | Emit::Staticlib | Emit::Cdylib));
-        let planned_is_lib = !planned_exec;
+        let planned_is_lib = (!planned_exec && !browser) || (t.os == "none" && board.is_none());
         let planned_emit = emit.or_else(|| {
             if planned_is_lib {
                 graph.and_then(|g| match g.node().kind.as_str() {
@@ -594,26 +656,32 @@ impl BuildPlan<'_> {
             let dir = common
                 .project
                 .build_root(g)
-                .join(if board.is_some() {
-                    tep_llvm::BARE
-                } else {
-                    HOST
-                })
+                .join(t.triple)
                 .join(common.profile())
                 .join(if planned_is_lib { "lib" } else { "bin" });
             Some(out_dir.unwrap_or(&dir).join(&g.node().name))
         } else {
             file.file_stem().map(|stem| {
-                out_dir
-                    .unwrap_or_else(|| file.parent().unwrap_or(Path::new(".")))
-                    .join(stem)
+                let base = file.parent().unwrap_or(Path::new("."));
+                let dir = if t.triple != HOST && board.is_none() {
+                    base.join("build").join(t.triple).join(common.profile())
+                } else {
+                    base.to_path_buf()
+                };
+                out_dir.unwrap_or(&dir).join(stem)
             })
         }
         .map(|mut p| {
             if let Some(ext) = match planned_emit {
                 Some(Emit::Obj) => Some("o"),
                 Some(Emit::Staticlib) => Some("a"),
-                Some(Emit::Cdylib) => Some("so"),
+                Some(Emit::Cdylib) => Some(match t.os {
+                    "windows" => "dll",
+                    "macos" => "dylib",
+                    _ => "so",
+                }),
+                None if t.arch == "wasm32" && !planned_is_lib => Some("wasm"),
+                None if t.os == "windows" && !planned_is_lib => Some("exe"),
                 Some(Emit::Header) => Some("h"),
                 None if planned_is_lib => Some("o"),
                 Some(Emit::Asm) => Some("s"),
@@ -625,7 +693,8 @@ impl BuildPlan<'_> {
             output.clone().unwrap_or(p)
         });
         let cache_eligible = board.is_none()
-            && common.target_cpu.is_none()
+            && common.tools.sysroot.is_none()
+            && !browser
             && !check_only
             && !interpret
             && run.is_none()
@@ -705,22 +774,12 @@ impl BuildPlan<'_> {
         if matches!(emit, Some(Emit::Header | Emit::Staticlib | Emit::Cdylib)) {
             config.executable = false
         }
-        let is_lib = !config.executable && board.is_none();
+        let is_lib = !config.executable && board.is_none() && !browser;
         if is_lib && run.is_some() {
             eprintln!("cannot run a library target");
             return Ok(2);
         }
-        let emit = emit.or_else(|| {
-            if is_lib {
-                graph.and_then(|g| match g.node().kind.as_str() {
-                    "staticlib" => Some(Emit::Staticlib),
-                    "cdylib" => Some(Emit::Cdylib),
-                    _ => None,
-                })
-            } else {
-                None
-            }
-        });
+        let emit = planned_emit;
         let module = unit.module;
         let check_config = config.clone();
         let mut program = match check(module, config) {
@@ -760,7 +819,7 @@ impl BuildPlan<'_> {
         if deny && !program.warnings.is_empty() {
             return Ok(1);
         }
-        if board.is_some() && !program.world.libraries().is_empty() {
+        if (browser || t.os == "none") && !program.world.libraries().is_empty() {
             bail!("freestanding images cannot request hosted libraries via @link");
         }
         if check_only {
@@ -803,60 +862,50 @@ impl BuildPlan<'_> {
             print!("{ir}");
             return Ok(0);
         }
-        let kind = match emit {
-            Some(Emit::Obj) => Artifact::Object,
-            Some(Emit::Staticlib) => Artifact::Static,
-            Some(Emit::Cdylib) => Artifact::Shared,
-            None if is_lib => Artifact::Object,
-            Some(Emit::Asm) => Artifact::Assembly,
-            _ => Artifact::Executable,
-        };
+        let kind = planned_kind;
         if let Some(args) = run {
             let dir = tempfile::tempdir()?;
-            let path = dir.path().join("program");
-            tep_llvm::compile_linked(&ir, &path, kind, common.profile(), &libs, hosted)?;
-            let status = Command::new(path).args(args).status()?;
-            use std::os::unix::process::ExitStatusExt;
-            return Ok(status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+            let path = dir.path().join(match t.os {
+                "windows" => "program.exe",
+                "wasi" => "program.wasm",
+                _ => "program",
+            });
+            let mut cmd = common.command(&path)?;
+            common.compile(&ir, &path, kind, &program)?;
+            let status = cmd
+                .args(args)
+                .status()
+                .with_context(|| format!("cannot execute {cmd:?}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                return Ok(status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+            }
+            #[cfg(not(unix))]
+            return Ok(status.code().unwrap_or(1));
         }
-        let mut path = if let Some(g) = graph {
-            let dir = common
-                .project
-                .build_root(g)
-                .join(if board.is_some() {
-                    tep_llvm::BARE
-                } else {
-                    HOST
-                })
-                .join(common.profile())
-                .join(if is_lib { "lib" } else { "bin" });
-            out_dir.unwrap_or(&dir).join(&g.node().name)
-        } else {
-            out_dir
-                .unwrap_or_else(|| file.parent().unwrap_or(Path::new(".")))
-                .join(file.file_stem().context("missing filename")?)
-        };
-        if let Some(ext) = match emit {
-            Some(Emit::Obj) => Some("o"),
-            Some(Emit::Staticlib) => Some("a"),
-            Some(Emit::Cdylib) => Some("so"),
-            Some(Emit::Header) => Some("h"),
-            None if is_lib => Some("o"),
-            Some(Emit::Asm) => Some("s"),
-            Some(Emit::Ir) => Some("ll"),
-            _ => None,
-        } {
-            path.as_mut_os_string().push(format!(".{ext}"));
-        }
-        let path = output.unwrap_or(path);
+        let path = planned_path.context("missing filename")?;
         if path == file {
             bail!("refusing to overwrite source {}", file.display())
         }
+        if browser && emit.is_none() {
+            if path.extension().is_some_and(|ext| ext == "mjs") {
+                bail!("choose a different output extension for the WebAssembly module");
+            }
+            if !program.world.functions.values().any(|s| s.export.is_some()) {
+                bail!(
+                    "a browser module requires an @export function. Use wasm32-wasip1 to run a command"
+                );
+            }
+        }
         let graph_inputs = graph.map(|g| format!("{:?}", g.nodes)).unwrap_or_default();
         let key = artifact::key(
-            &format!("{ir} {libs:?} {hosted} {graph_inputs}"),
+            &format!(
+                "{ir} {libs:?} {hosted} {graph_inputs} {}",
+                common.identity()
+            ),
             common.profile(),
             emit,
         )?;
@@ -864,25 +913,32 @@ impl BuildPlan<'_> {
         // we can fingerprint that resolution, always relink external libraries.
         // Linker scripts can include other scripts. Always relink board images.
         let reuse = board.is_none()
+            && common.tools.sysroot.is_none()
             && (libs.is_empty() || !matches!(kind, Artifact::Executable | Artifact::Shared));
         let fresh = artifact::publish(&path, &key, reuse, |temp| {
             if matches!(emit, Some(Emit::Ir | Emit::Header)) {
                 fs::write(temp, &ir)?;
                 Ok(())
-            } else if let Some(board) = &board {
-                tep_llvm::compile_image(
-                    &ir,
-                    temp,
-                    kind,
-                    common.profile(),
-                    &board.entry,
-                    &board.startup,
-                    &board.linker_script,
-                )
             } else {
-                tep_llvm::compile_linked(&ir, temp, kind, common.profile(), &libs, hosted)
+                common.compile(&ir, temp, kind, &program)
             }
         })?;
+        if browser && kind == Artifact::Executable && emit.is_none() {
+            let js = path.with_extension("mjs");
+            let mut bindings = include_str!("browser.mjs").to_owned();
+            let exports: Vec<_> = program
+                .world
+                .functions
+                .values()
+                .filter_map(|sig| sig.export.as_deref())
+                .collect();
+            bindings.push_str(&format!(
+                "\nexport const functions = Object.freeze({});\n",
+                serde_json::to_string(&exports)?
+            ));
+            let key = blake3::hash(bindings.as_bytes()).to_hex();
+            artifact::build(&js, &key, |tmp| Ok(fs::write(tmp, bindings)?))?;
+        }
         let mut header_record = None;
         if matches!(kind, Artifact::Static | Artifact::Shared) {
             let header = program.world.header();

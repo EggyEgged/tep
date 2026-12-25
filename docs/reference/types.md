@@ -7,7 +7,12 @@ cover raw pointers, byte order and unaligned integer loads and stores.
 
 [Handbook](../../README.md) · [Grammar](grammar.md) · [Memory](../systems/memory.md)
 
-A binding has one static type. Each integer type exposes `MIN` and `MAX` constants, including `usize.MAX` for target-sized length calculations. The compiler may infer that type from its initializer and uses. No operation silently changes the type of a stored value. The target determines pointer width and natural alignment.
+A binding has one static type. Each integer type exposes `MIN` and `MAX` constants, including `usize.MAX` for target-sized length calculations. The compiler may infer that type from its initializer and uses. No operation silently changes the type of a stored value. The target determines pointer width and natural alignment. In 0.6 the
+selected [target description](../project/platforms.md) controls `usize`,
+`isize`, pointer offsets, integer conversions and [layout](../systems/layout.md)
+during checking, interpretation and LLVM lowering. A 32-bit compilation
+rejects `4294967296` as a `usize` literal even on a 64-bit host. Fixed-width
+integers keep their declared width.
 
 ## Built-in types
 

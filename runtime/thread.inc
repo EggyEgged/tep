@@ -131,7 +131,11 @@ static TepParker *tep_parker_new(void) {
         free(p);
         return NULL;
     }
+#if defined(__APPLE__) || defined(_WIN32)
+    int rc = 0;
+#else
     int rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
     if (rc == 0) rc = pthread_cond_init(&p->cv, &attr);
     pthread_condattr_destroy(&attr);
     if (rc != 0) {
@@ -213,7 +217,7 @@ static int tep_parker_park_timeout_ms(TepParker *p, uint64_t ms) {
     deadline.tv_nsec = nsec;
     int timed_out = 0;
     while (!p->token) {
-        int rc = pthread_cond_timedwait(&p->cv, &p->mu, &deadline);
+        int rc = tep_cond_wait_until(&p->cv, &p->mu, &deadline);
         if (rc == ETIMEDOUT) {
             if (!p->token) timed_out = 1;
             break;
@@ -806,7 +810,7 @@ void tep_rt_thread_yield(void) {
 }
 
 size_t tep_rt_thread_available_parallelism(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = tep_online_cpus();
     return n > 0 ? (size_t)n : 1;
 }
 

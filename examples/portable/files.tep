@@ -1,0 +1,20 @@
+import std.env
+import std.fs
+import std.io
+
+# Bound input so this command can run with a small WASI memory budget.
+
+fn main() -> Result[(), io.Error]:
+    let args = env.args()?
+    if args.len() != 2:
+        eprint("usage: files PATH")
+        return Ok(())
+    let data = fs.read_text_limited(&args[1], 1048576)?
+    var lines: usize = 0
+    var longest: usize = 0
+    for line in data.lines():
+        lines += 1
+        if line.len() > longest:
+            longest = line.len()
+    print(f"{lines} lines, {data.len()} bytes, longest line {longest} bytes")
+    return Ok(())

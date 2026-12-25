@@ -85,7 +85,7 @@ static const size_t TEP_PAR_SORT_INSERT_THRESHOLD = 32;
 static const size_t TEP_PAR_SORT_PAR_THRESHOLD = 256;
 
 static size_t tep_par_default_threads(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = tep_online_cpus();
     if (n <= 0) return 1;
     size_t count = (size_t)n;
     if (count > TEP_PAR_DEFAULT_MAX_THREADS) count = TEP_PAR_DEFAULT_MAX_THREADS;

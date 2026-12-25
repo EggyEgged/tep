@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### 0.6.0-dev.1 · experimental cross-compilation and WebAssembly
+
+- Added [17 target descriptions](docs/project/platforms.md), target-sized
+  checking, interpretation and LLVM lowering, C scalar extension rules,
+  conditional compilation, CPU feature checks and capability diagnostics.
+- Added [local target management](docs/tools/cross-compilation.md),
+  cross-linker and sysroot selection, runners, multi-target builds, package
+  defaults, conditional dependencies, target-specific caches, docs and
+  editor diagnostics.
+- Extended Linux execution to four guest ABIs. Added
+  [platform adapters](docs/systems/platform-runtime.md) for MinGW and Darwin,
+  an owned native library loader and target-aware paths. Fixed async UDP
+  handling at datagram boundaries.
+- Added [browser modules and WASI Preview 1 commands](docs/systems/webassembly.md),
+  generated JavaScript bindings, a linear-memory allocator, a browser
+  calculator and an interactive Julia set explorer.
+- Added [emulated board examples](examples/systems/boards/README.md) for
+  Cortex-M, AArch64 and RV64, including interrupt entry, UART, panic tests
+  and an optional AArch64 heap. Retained the x86-64 kernel suite.
+- Added saturating byte SIMD, [portable examples](examples/portable/README.md),
+  C and runtime probes, cross-application tests and a manual CI workflow.
+  See [checkpoint results](PROGRESS.md) for execution coverage and gaps.
+
 ### 0.5.0-dev.1 · experimental systems programming
 
 - Added [explicit layouts](docs/systems/layout.md), numeric unions with

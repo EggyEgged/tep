@@ -1,0 +1,56 @@
+import core.simd
+
+@cfg_not("target_os=unknown")
+import std.env
+
+# Apply a brightness change to a grayscale ramp. Clamp rather than wrap.
+
+@export("tone")
+pub extern "C" fn tone(boost: u8, index: usize) -> u8:
+    let samples: simd.U8x16 = [
+        0,
+        17,
+        34,
+        51,
+        68,
+        85,
+        102,
+        119,
+        136,
+        153,
+        170,
+        187,
+        204,
+        221,
+        238,
+        255
+    ]
+    let gains: simd.U8x16 = [
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost,
+        boost
+    ]
+    let adjusted = simd.saturating_add(samples, gains)
+    return adjusted[index]
+
+@cfg_not("target_os=unknown")
+fn main():
+    let args = env.args().expect("UTF-8 arguments")
+    var boost: u8 = 45
+    if args.len() > 1:
+        boost = args[1].len().truncate_u8()
+    for i in 0..16:
+        print(tone(boost, i))

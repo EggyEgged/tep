@@ -1,4 +1,4 @@
-//! Scalar alignment and aggregate layout for the initial x86-64 SysV target.
+//! Scalar alignment and aggregate layout for the selected target.
 //! Keep this in sync with tep_llvm's storage types. Object extents, including
 //! trailing padding, must fit in a signed target pointer offset.
 use crate::{World, types::Ty};
@@ -42,9 +42,6 @@ impl World {
         if self.opaque(ty) {
             self.ensure_sized(ty, span)?;
         }
-        if self.config.pointer_width != 64 {
-            return Err(Diagnostic::unsupported(span, "non-64-bit layout"));
-        }
         self.layout_inner(ty, span, &mut 8192)
     }
     fn layout_inner(&self, ty: &Ty, span: Span, budget: &mut usize) -> DResult<Layout> {
@@ -53,39 +50,38 @@ impl World {
             .ok_or_else(|| Diagnostic::unsupported(span, "very large layout graphs"))?;
         let overflow =
             || Diagnostic::new("E0301", span, "type exceeds the target object size limit");
+        let target = self.config.target;
+        let word = u64::from(target.pointer_width) / 8;
+        let words = |count| Layout {
+            size: count * word,
+            align: word,
+            offsets: (0..count).map(|n| n * word).collect(),
+        };
+        let number = |bits| {
+            let size = u64::from(bits) / 8;
+            Layout {
+                size,
+                align: target.scalar_align(size),
+                offsets: vec![],
+            }
+        };
         let mut layout = match ty {
             Ty::Never | Ty::Unit => Layout::scalar(0),
             Ty::Bool => Layout::scalar(1),
             Ty::Char => Layout::scalar(4),
-            Ty::Int(n) => Layout::scalar(u64::from(n.width(64)) / 8),
-            Ty::Float(n) => Layout::scalar(u64::from(*n) / 8),
-            Ty::Ref(_, inside) if !inside.sized() => Layout {
-                size: 16,
-                align: 8,
-                offsets: vec![0, 8],
-            },
-            Ty::Raw(..) | Ty::Ref(..) | Ty::Fn(..) => Layout::scalar(8),
-            Ty::Future(_) => Layout {
-                size: 16,
-                align: 8,
-                offsets: vec![0, 8],
-            },
-            Ty::Adt(n, args) if n == "Box" && matches!(args.first(), Some(Ty::Dyn(_))) => Layout {
-                size: 16,
-                align: 8,
-                offsets: vec![0, 8],
-            },
+            Ty::Int(n) => number(n.width(target.pointer_width)),
+            Ty::Float(n) => number(*n),
+            Ty::Ref(_, inside) if !inside.sized() => words(2),
+            Ty::Raw(..) | Ty::Ref(..) | Ty::Fn(..) => Layout::scalar(word),
+            Ty::Future(_) => words(2),
+            Ty::Adt(n, args) if n == "Box" && matches!(args.first(), Some(Ty::Dyn(_))) => words(2),
             Ty::Adt(n, _)
                 if matches!(
                     crate::concurrency::builtin_concurrency_adt(self, n),
                     Some("Future" | "LocalFuture")
                 ) =>
             {
-                Layout {
-                    size: 16,
-                    align: 8,
-                    offsets: vec![0, 8],
-                }
+                words(2)
             }
             Ty::Adt(n, _)
                 if matches!(
@@ -93,13 +89,9 @@ impl World {
                     Some("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "AsyncMutexGuard")
                 ) =>
             {
-                Layout {
-                    size: 16,
-                    align: 8,
-                    offsets: vec![0, 8],
-                }
+                words(2)
             }
-            Ty::Adt(n, _) if n == "Box" => Layout::scalar(8),
+            Ty::Adt(n, _) if n == "Box" => Layout::scalar(word),
             Ty::Adt(n, _)
                 if matches!(
                     crate::concurrency::builtin_concurrency_adt(self, n),
@@ -135,7 +127,7 @@ impl World {
                     )
                 ) =>
             {
-                Layout::scalar(8)
+                Layout::scalar(word)
             }
             Ty::Adt(n, _)
                 if crate::concurrency::builtin_concurrency_adt(self, n) == Some("AtomicBool") =>
@@ -153,10 +145,19 @@ impl World {
             Ty::Adt(n, _)
                 if matches!(
                     crate::concurrency::builtin_concurrency_adt(self, n),
-                    Some("AtomicI64" | "AtomicU64" | "AtomicIsize" | "AtomicUsize" | "AtomicPtr")
+                    Some("AtomicI64" | "AtomicU64")
                 ) =>
             {
+                // C atomics use natural alignment even on i686.
                 Layout::scalar(8)
+            }
+            Ty::Adt(n, _)
+                if matches!(
+                    crate::concurrency::builtin_concurrency_adt(self, n),
+                    Some("AtomicIsize" | "AtomicUsize" | "AtomicPtr")
+                ) =>
+            {
+                Layout::scalar(word)
             }
             Ty::Adt(n, args)
                 if crate::concurrency::builtin_concurrency_adt(self, n) == Some("Cell")
@@ -169,8 +170,8 @@ impl World {
                     && args.len() == 1 =>
             {
                 let inner = self.layout_inner(&args[0], span, budget)?;
-                let align = inner.align.max(8);
-                let offset = 8u64
+                let align = inner.align.max(word);
+                let offset = word
                     .checked_next_multiple_of(inner.align)
                     .ok_or_else(overflow)?;
                 Layout {
@@ -179,22 +180,10 @@ impl World {
                     offsets: vec![0, offset],
                 }
             }
-            Ty::Adt(n, _) if matches!(n.as_str(), "SliceIterMut") => Layout {
-                size: 24,
-                align: 8,
-                offsets: vec![0, 8, 16],
-            },
-            Ty::Adt(n, _) if n == "VecIntoIter" => Layout {
-                size: 32,
-                align: 8,
-                offsets: vec![0, 8, 16, 24],
-            },
+            Ty::Adt(n, _) if matches!(n.as_str(), "SliceIterMut") => words(3),
+            Ty::Adt(n, _) if n == "VecIntoIter" => words(4),
             Ty::Adt(n, _) if n == "IoError" => Layout::scalar(4),
-            Ty::Adt(..) if ty.is_buffer() => Layout {
-                size: 24,
-                align: 8,
-                offsets: vec![0, 8, 16],
-            },
+            Ty::Adt(..) if ty.is_buffer() => words(3),
             Ty::Array(elem, n) => {
                 let item = self.layout_inner(elem, span, budget)?;
                 Layout {
@@ -257,7 +246,7 @@ impl World {
         layout.size = layout
             .size
             .checked_next_multiple_of(layout.align)
-            .filter(|n| *n <= i64::MAX as u64)
+            .filter(|n| *n <= target.max_object_size())
             .ok_or_else(overflow)?;
         Ok(layout)
     }

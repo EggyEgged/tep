@@ -5,6 +5,7 @@ mod alloc;
 mod async_rt;
 mod callable;
 mod calls;
+mod capabilities;
 mod channel;
 mod closure;
 mod constants;
@@ -107,6 +108,7 @@ pub fn check(module: Module, config: Config) -> Result<Program, Vec<Diagnostic>>
         warnings,
     };
     crate::async_lower::lower_async_functions(&mut program).map_err(|e| vec![e])?;
+    capabilities::validate(&program).map_err(|e| vec![e])?;
     Ok(program)
 }
 

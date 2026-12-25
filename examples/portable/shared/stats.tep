@@ -1,0 +1,29 @@
+import core.slice
+
+@repr(C)
+pub struct Stats:
+    pub length: usize
+    pub sum: u64
+
+## Nonempty spans must be readable, and out must be exclusive and aligned.
+## The callback must return normally and leave input and output alone.
+@export("summarize")
+pub unsafe extern "C" fn summarize(
+    data: *const u8,
+    n: usize,
+    map: fn(u8) -> i16,
+    out: *mut Stats,
+) -> i32:
+    if out.is_null() or n > usize.MAX / 2 or (n > 0 and data.is_null()):
+        return -1
+    var total: u64 = 0
+    unsafe:
+        if n > 0:
+            let view: &[u8] = slice.from_raw_parts(data, n)
+            for b in view:
+                let sample = map(*b)
+                if sample > 0:
+                    total = total.wrapping_add(sample.truncate_u64())
+        (*out).length = n
+        (*out).sum = total
+    return 0

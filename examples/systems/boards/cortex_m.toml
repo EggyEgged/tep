@@ -1,0 +1,5 @@
+triple = "thumbv7m-none-eabi"
+entry = "reset"
+startup = "cortex_m.S"
+linker_script = "cortex_m.ld"
+panic_handler = "fault"

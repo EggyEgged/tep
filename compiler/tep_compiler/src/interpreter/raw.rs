@@ -57,11 +57,12 @@ impl Machine<'_> {
         let uninit = || failure(span, "uninitialized byte in raw storage");
         match op {
             Builtin::System(Allocate) => {
+                let target = self.program.world.config.target;
                 let (n, align) = (number(0)?, number(1)?);
                 if !align.is_power_of_two()
-                    || align > isize::MAX as usize
+                    || align > target.max_object_size() as usize
                     || n == 0
-                    || n > isize::MAX as usize
+                    || n > target.max_object_size() as usize
                     || n > self.buffer_limit
                 {
                     return Ok(int(0));
@@ -77,6 +78,9 @@ impl Machine<'_> {
                 let Some(next) = base.checked_add(n + 1) else {
                     return Ok(int(0));
                 };
+                if next as u64 > (target.max_object_size() * 2 + 1) {
+                    return Ok(int(0));
+                }
                 self.raw.next = next;
                 self.raw.blocks.insert(base, vec![None; n]);
                 self.output.allocations += 1;

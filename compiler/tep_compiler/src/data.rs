@@ -259,6 +259,13 @@ impl World {
                     });
                 }
                 def.storage = RecordStorage::checked(item, fields, &def.fields)?;
+                if def.storage.align == Some(16) && self.config.target.arch == "arm" {
+                    return Err(Diagnostic::new(
+                        "E0610",
+                        item.span,
+                        "explicit record alignment exceeds the 8-byte limit on 32-bit ARM",
+                    ));
+                }
             }
             ItemKind::Enum(arms) => {
                 let mut next = 0;

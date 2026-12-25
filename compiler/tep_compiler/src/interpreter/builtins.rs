@@ -37,6 +37,7 @@ impl Machine<'_> {
         args: &[Local],
         span: Span,
     ) -> DResult<V> {
+        let ptr = self.program.world.config.pointer_width;
         if let Builtin::Host(symbol) = op {
             return Err(Diagnostic::unsupported(
                 span,
@@ -74,13 +75,22 @@ impl Machine<'_> {
                 let apply = |a: &C, b: &C| -> DResult<C> {
                     if let (Ty::Int(int), C::Int(x), C::Int(y)) = (&**elem, a, b) {
                         let v = match operation {
+                            SaturatingAdd | SaturatingSub => {
+                                let op = if *operation == SaturatingAdd {
+                                    "+"
+                                } else {
+                                    "-"
+                                };
+                                return eval::saturating(*int, ptr, op, *x, *y)
+                                    .map_err(|msg| failure(span, msg));
+                            }
                             Add | Sum => Some(x.wrapping_add(*y)),
                             Sub => Some(x.wrapping_sub(*y)),
                             Mul => Some(x.wrapping_mul(*y)),
                             _ => None,
                         };
                         if let Some(v) = v {
-                            return Ok(C::Int(v & int.mask(64)));
+                            return Ok(C::Int(v & int.mask(ptr)));
                         }
                     }
                     let token = match operation {
@@ -90,9 +100,9 @@ impl Machine<'_> {
                         Div => "/",
                         Eq => "==",
                         Lt => "<",
-                        Shuffle(_) => return Err(unsupported()),
+                        SaturatingAdd | SaturatingSub | Shuffle(_) => return Err(unsupported()),
                     };
-                    eval::binary(elem, 64, token, a, b).map_err(|msg| failure(span, msg))
+                    eval::binary(elem, ptr, token, a, b).map_err(|msg| failure(span, msg))
                 };
                 if *operation == Sum {
                     let mut acc = lane(0, 0)?;
@@ -116,9 +126,7 @@ impl Machine<'_> {
                 let (Ty::Int(i), C::Int(v)) = (ty, value(self, 0)?) else {
                     return Err(unsupported());
                 };
-                V::Scalar(C::Int(
-                    v.swap_bytes() >> (128 - i.width(self.program.world.config.pointer_width)),
-                ))
+                V::Scalar(C::Int(v.swap_bytes() >> (128 - i.width(ptr))))
             }
             Builtin::PtrFromAddr => V::Scalar(value(self, 0)?),
             Builtin::RawRead
@@ -636,7 +644,7 @@ impl Machine<'_> {
                 };
                 let lhs = value(self, 0)?;
                 let rhs = value(self, 1)?;
-                match eval::binary(ty, 64, operator, &lhs, &rhs) {
+                match eval::binary(ty, ptr, operator, &lhs, &rhs) {
                     Ok(v) => V::variant(1, vec![V::Scalar(v)]),
                     Err("integer overflow" | "division by zero") => V::variant(0, vec![]),
                     Err(msg) => return Err(failure(span, msg)),
@@ -653,22 +661,13 @@ impl Machine<'_> {
                     "mul" => ("*", a.wrapping_mul(b)),
                     _ => return Err(unsupported()),
                 };
-                let bits = raw & n.mask(64);
-                let negative = if !n.signed {
-                    sign == "-"
-                } else if sign == "*" {
-                    (a ^ b) & n.min_bits(64) != 0
+                if matches!(op, Builtin::Saturating(_)) {
+                    V::Scalar(
+                        eval::saturating(*n, ptr, sign, a, b).map_err(|msg| failure(span, msg))?,
+                    )
                 } else {
-                    a & n.min_bits(64) != 0
-                };
-                let limit = if negative {
-                    n.min_bits(64)
-                } else {
-                    (*n).max(64)
-                };
-                let saturate = matches!(op, Builtin::Saturating(_))
-                    && eval::integer(*n, 64, sign, a, b).is_err();
-                V::Scalar(C::Int(if saturate { limit } else { bits }))
+                    V::Scalar(C::Int(raw & n.mask(ptr)))
+                }
             }
             Builtin::Trim => {
                 let text = self.text(arg(0), span)?;
@@ -711,19 +710,19 @@ impl Machine<'_> {
                 let Ty::Int(b) = ts[0] else {
                     return Err(unsupported());
                 };
-                let negative = a.signed && a.as_signed(x, 64) < 0;
+                let negative = a.signed && a.as_signed(x, ptr) < 0;
                 let bits = if negative {
-                    a.as_signed(x, 64) as u128
+                    a.as_signed(x, ptr) as u128
                 } else {
                     x
                 };
                 let fits = if negative {
-                    b.signed && (bits as i128).unsigned_abs() <= b.min_bits(64)
+                    b.signed && (bits as i128).unsigned_abs() <= b.min_bits(ptr)
                 } else {
-                    bits <= b.max(64)
+                    bits <= b.max(ptr)
                 };
                 if fits {
-                    V::variant(0, vec![V::Scalar(C::Int(bits & b.mask(64)))])
+                    V::variant(0, vec![V::Scalar(C::Int(bits & b.mask(ptr)))])
                 } else {
                     V::variant(1, vec![V::variant(0, vec![])])
                 }
@@ -752,14 +751,14 @@ impl Machine<'_> {
             Builtin::Convert => match (ty, out, value(self, 0)?) {
                 (Ty::Int(a), Ty::Int(b), C::Int(n)) => {
                     let x = if a.signed {
-                        a.as_signed(n, 64) as u128
+                        a.as_signed(n, ptr) as u128
                     } else {
                         n
                     };
-                    V::Scalar(C::Int(x & b.mask(64)))
+                    V::Scalar(C::Int(x & b.mask(ptr)))
                 }
                 (Ty::Int(a), Ty::Float(64), C::Int(n)) => V::Scalar(C::Float(if a.signed {
-                    a.as_signed(n, 64) as f64
+                    a.as_signed(n, ptr) as f64
                 } else {
                     n as f64
                 })),

@@ -1,0 +1,29 @@
+name: Portability
+# A trusted Linux builder supplies LLVM 23, stable Rust, Node 22+,
+# Zig 0.15.2, QEMU user/system and the AArch64 glibc loader.
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  targets:
+    runs-on: [self-hosted, linux, x64, tep-cross]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and check
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo build --release --locked
+          cargo test --workspace --locked
+      - name: Verify LLVM objects, JS bindings and WASI
+        run: python3 scripts/targets.py --objects --browser --hosted wasm32-wasip1
+      - name: Run AArch64 Linux with a guest libc
+        run: |
+          python3 scripts/targets.py --hosted aarch64-unknown-linux-gnu \
+            --runner "qemu-aarch64 -L /usr/aarch64-linux-gnu" \
+            --cc "zig cc -target aarch64-linux-gnu.2.36"
+      - name: Boot diskless ARM and RISC-V boards
+        run: TEP=target/release/tep python3 scripts/boards.py

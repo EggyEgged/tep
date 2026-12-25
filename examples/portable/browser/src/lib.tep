@@ -1,0 +1,38 @@
+import core.slice
+
+extern "C" fn record_sum(value: i32)
+
+@export("add")
+pub extern "C" fn add(a: i32, b: i32) -> i32:
+    let value = a + b
+    unsafe:
+        # The embedding provides a synchronous observer of the numeric result.
+        record_sum(value)
+    return value
+
+## Count occurrences of one byte in the host's temporary UTF-8 or binary input.
+## A nonempty input must be a readable span in this instance's linear memory.
+@export("count")
+pub unsafe extern "C" fn count(data: *const u8, n: usize, byte: u8) -> usize:
+    if n == 0:
+        return 0
+    unsafe:
+        let view: &[u8] = slice.from_raw_parts(data, n)
+        var total: usize = 0
+        for b in view:
+            if *b == byte:
+                total += 1
+        return total
+
+## Escape time of a point in the Julia set for the chosen complex parameter.
+@export("escape")
+pub extern "C" fn escape(real: f64, imag: f64, cx: f64, cy: f64) -> i32:
+    var x = real
+    var y = imag
+    var n = 0
+    while n < 96 and x * x + y * y <= 4.0:
+        let next = x * x - y * y + cx
+        y = 2.0 * x * y + cy
+        x = next
+        n += 1
+    return n

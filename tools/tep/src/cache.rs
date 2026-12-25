@@ -40,7 +40,7 @@ fn single_cache_dir_from(xdg: Option<OsString>, home: Option<OsString>, temp: Pa
     }
 }
 
-fn single_cache_dir() -> PathBuf {
+pub fn single_cache_dir() -> PathBuf {
     single_cache_dir_from(
         std::env::var_os("XDG_CACHE_HOME"),
         std::env::var_os("HOME"),
@@ -77,7 +77,7 @@ impl CacheKey {
         let dir = common
             .project
             .build_root(graph)
-            .join(HOST)
+            .join(common.spec().triple)
             .join(common.profile())
             .join("incremental");
         Self::compute_in(
@@ -101,7 +101,7 @@ impl CacheKey {
         let file = canonical_like(file);
         let output = canonical_like(output_path);
         Self::compute_in(
-            single_cache_dir(),
+            single_cache_dir().join(common.spec().triple),
             common,
             None,
             &file,
@@ -145,6 +145,7 @@ impl CacheKey {
             b"single\0\0"
         });
         fp.update(env!("CARGO_PKG_VERSION").as_bytes());
+        fp.update(common.identity().as_bytes());
         fp.update(b"\0");
         fp.update(artifact::host_object_digest().as_bytes());
         fp.update(b"\0");
@@ -276,13 +277,16 @@ mod tests {
             project: Project {
                 package: None,
                 workspace_output: None,
+                selected: None,
+                target: vec![],
                 manifest_path: None,
                 locked: false,
                 offline: false,
                 frozen: false,
             },
             lib: false,
-            target: None,
+            board: None,
+            tools: Default::default(),
             target_cpu: None,
             release: false,
             profile: None,

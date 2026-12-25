@@ -1,0 +1,8 @@
+[package]
+name = "explorer"
+version = "0.1.0"
+edition = "1"
+
+[build]
+target = "wasm32-unknown-unknown"
+kind = "lib"

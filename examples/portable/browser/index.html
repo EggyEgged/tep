@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Julia explorer · tep</title>
+<style>
+  * {box-sizing:border-box}
+  body {background:#102730;color:#fffaf0;margin:0;font:16px system-ui,sans-serif}
+  main {width:min(1040px,92vw);margin:6vh auto}
+  header {display:flex;align-items:center;justify-content:space-between;padding-bottom:18px;border-bottom:1px solid #49616a}
+  b {font:700 26px monospace;color:#9ae7cc}
+  h1 {font:normal clamp(42px,7vw,80px)/1.1 Georgia,serif;margin:.5em 0}
+  article {display:grid;grid-template-columns:2fr 1fr;gap:4vw}
+  canvas {display:block;width:100%;background:#06191f}
+  aside {display:grid;align-content:center;gap:22px}
+  p, header {color:#bfced0;line-height:1.55;margin:0}
+  label {display:block;font-size:14px}
+  output {color:#9ae7cc;float:right;font:18px monospace}
+  input[type=range] {width:100%;accent-color:#9ae7cc}
+  section {border-top:1px solid #49616a;padding-top:18px}
+  h2 {margin:0 0 10px;font-size:19px}
+  input[type=number] {width:28%;background:#183a45;color:inherit;border:1px solid #57747e;font:inherit;padding:.45em}
+  #sum {float:none}
+  @media(max-width:700px){article{grid-template-columns:1fr}}
+</style>
+<main>
+<header><b>tep</b> WebAssembly &nbsp; / &nbsp; 32-bit</header>
+<h1>Julia explorer</h1>
+<article>
+<canvas width="720" height="540" aria-label="Julia set escape times"></canvas>
+<aside>
+<p id="status" role="status">Loading the tep module…</p>
+<label>Real part <output id="real"></output><input id="x" type="range" min="-1.5" max="1.5" value="-0.78" step="0.005"></label>
+<label>Imaginary part <output id="imag"></output><input id="y" type="range" min="-1.5" max="1.5" value="0.145" step="0.005"></label>
+<section>
+<h2>Checked addition</h2>
+<input id="a" type="number" aria-label="First integer" value="19"> +
+<input id="b" type="number" aria-label="Second integer" value="23"> =
+<output id="sum" aria-live="polite"></output>
+</section>
+</aside>
+</article>
+</main>
+<script type="module">
+const el = id => document.getElementById(id);
+const canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d");
+const {width, height} = canvas;
+const pixels = ctx.createImageData(width, height);
+const get = id => el(id).valueAsNumber;
+try {
+    const base = "./build/wasm32-unknown-unknown/release/bin/explorer";
+    const {instantiate} = await import(base + ".mjs");
+    const {exports: api} = await instantiate(base + ".wasm", {
+        record_sum(value) { el("sum").value = value; }
+    });
+    function draw() {
+        const cx = get("x"), cy = get("y");
+        el("real").value = cx.toFixed(3);
+        el("imag").value = cy.toFixed(3);
+        for (let j = 0, i = 0; j < height; j++) {
+            for (let k = 0; k < width; k++) {
+                const n = api.escape((2*k-width)*1.8/width, (2*j-height)*1.8/width, cx, cy);
+                const intensity = n === 96 ? 0 : Math.sqrt(n / 96);
+                pixels.data[i++] = 6 + 255*intensity**1.6;
+                pixels.data[i++] = 23 + 290*intensity;
+                pixels.data[i++] = 34 + 155*Math.sin(3*intensity);
+                pixels.data[i++] = 255;
+            }
+        }
+        ctx.putImageData(pixels,0,0);
+    }
+    function calculate() {
+        const a = get("a"), b = get("b");
+        if ((a|0) !== a || (b|0) !== b) { el("sum").value = "i32 only"; return; }
+        try { api.add(a,b); }
+        catch (e) { if (!(e instanceof WebAssembly.RuntimeError)) throw e; el("sum").value = "Overflow"; }
+    }
+    for (const id of ["a","b"]) el(id).oninput = calculate;
+    for (const id of ["x","y"]) el(id).oninput = draw;
+    draw();
+    calculate();
+    el("status").textContent = "Move either slider to change c in z² + c. The tep module counts iterations until each point escapes. Dark points stayed bounded for 96 steps.";
+} catch (error) {
+    el("status").textContent = "Build explorer with tep build --release and serve this directory over HTTP. " + error;
+}
+</script>
+</html>

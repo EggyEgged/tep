@@ -1,0 +1,8 @@
+[package]
+name = "pixel"
+version = "0.1.0"
+edition = "1"
+
+[build]
+runtime = "core"
+kind = "cdylib"

@@ -310,10 +310,10 @@ impl Eq for String:
 
 impl Hash for String:
     fn hash(&self) -> usize:
-        var h: usize = 14695981039346656037
+        var h: u64 = 14695981039346656037
         for b in self.bytes():
-            h = (h ^ usize.from(*b)).wrapping_mul(1099511628211)
-        return h
+            h = (h ^ u64.from(*b)).wrapping_mul(1099511628211)
+        return h.truncate_usize()
 
 impl Ord for String:
     fn less(&self, other: &String) -> bool:

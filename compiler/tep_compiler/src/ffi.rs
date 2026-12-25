@@ -1,4 +1,4 @@
-//! The initial x86-64 System V boundary accepts scalar arguments and pointers.
+//! The portable C boundary accepts scalar arguments and pointers.
 //! Record by-value classification is deliberately rejected until it is tested.
 use crate::{World, resolve::Signature, types::Ty};
 use std::fmt::Write;
@@ -188,7 +188,17 @@ impl World {
                 self.emit_record(inner, seen, text)
             }
         }
-        let _ = writeln!(text, "{} {{", self.spelling(ty));
+        let msvc = self.config.target.env == "msvc";
+        if msvc && def.storage.packed {
+            text.push_str("#pragma pack(push, 1)\n");
+        }
+        let spelling = self.spelling(ty);
+        if msvc && let Some(align) = def.storage.align {
+            let (tag, name) = spelling.split_once(' ').expect("C record tag");
+            let _ = writeln!(text, "{tag} __declspec(align({align})) {name} {{");
+        } else {
+            let _ = writeln!(text, "{spelling} {{");
+        }
         for (i, field) in def.fields.iter().enumerate() {
             let _ = write!(text, "    {}", self.declarator(&field.ty, &field.name));
             if let Some((_, width)) = def.storage.bits.get(i) {
@@ -197,13 +207,40 @@ impl World {
             text.push_str(";\n");
         }
         text.push('}');
-        if def.storage.packed {
+        if !msvc && def.storage.packed {
             text.push_str(" __attribute__((packed))");
         }
-        if let Some(align) = def.storage.align {
+        if !msvc && let Some(align) = def.storage.align {
             let _ = write!(text, " __attribute__((aligned({align})))");
         }
-        text.push_str(";\n\n");
+        text.push_str(";\n");
+        if msvc && def.storage.packed {
+            text.push_str("#pragma pack(pop)\n");
+        }
+        // Guard against accidental header reuse across targets and non-default
+        // packing flags. C does not allow offsetof on bitfield members.
+        let layout = self.layout(ty, def.span).expect("validated C record");
+        text.push_str("#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n");
+        let _ = writeln!(
+            text,
+            "_Static_assert(sizeof({spelling}) == {}, \"tep size mismatch for {spelling}\");",
+            layout.size
+        );
+        let _ = writeln!(
+            text,
+            "_Static_assert(_Alignof({spelling}) == {}, \"tep alignment mismatch for {spelling}\");",
+            layout.align
+        );
+        if def.storage.bits.is_empty() {
+            for (field, offset) in def.fields.iter().zip(&layout.offsets) {
+                let name = &field.name;
+                let _ = writeln!(
+                    text,
+                    "_Static_assert(offsetof({spelling}, {name}) == {offset}, \"tep offset mismatch for {spelling}.{name}\");"
+                );
+            }
+        }
+        text.push_str("#endif\n\n");
     }
 
     pub(crate) fn validate_abi(
@@ -245,6 +282,15 @@ impl World {
         } else {
             item.name.kind.as_str()
         };
+        let target = self.config.target;
+        if target.arch == "wasm32" && target.os == "unknown" {
+            if item.attr("variadic").is_some() {
+                return Err(err("WebAssembly host imports require a fixed signature"));
+            }
+            if matches!(symbol, "tep_alloc" | "tep_free" | "memory") {
+                return Err(err("symbol reserved for the WebAssembly memory interface"));
+            }
+        }
         if c_keyword(symbol)
             || symbol == "main"
             || symbol.starts_with("tep_rt_")
@@ -317,6 +363,11 @@ impl World {
         // Tags first encountered in callback prototypes have prototype scope in C.
         // Declare every reachable tag at file scope before defining any fields.
         let mut header = String::from("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n\n");
+        let _ = writeln!(
+            header,
+            "#if UINTPTR_MAX != UINT{}_MAX\n#error \"tep header requires a {}-bit target\"\n#endif",
+            self.config.pointer_width, self.config.pointer_width
+        );
         for tag in seen {
             let _ = writeln!(header, "{};", self.spelling(&Ty::adt(&tag, vec![])));
         }

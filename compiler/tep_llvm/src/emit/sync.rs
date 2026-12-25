@@ -1,15 +1,15 @@
 //! LLVM IR lowering for `SyncOp` primitives, atomics, cell types, and drop glue.
 use super::*;
 
-fn atomic_c_suffix(kind: &str) -> Result<(&'static str, &'static str)> {
+fn atomic_c_suffix(kind: &str, word: &'static str) -> Result<(&'static str, &'static str)> {
     Ok(match kind {
         "AtomicBool" => ("bool", "i8"),
         "AtomicI32" => ("i32", "i32"),
         "AtomicI64" => ("i64", "i64"),
         "AtomicU32" => ("u32", "i32"),
         "AtomicU64" => ("u64", "i64"),
-        "AtomicIsize" => ("isize", "i64"),
-        "AtomicUsize" => ("usize", "i64"),
+        "AtomicIsize" => ("isize", word),
+        "AtomicUsize" => ("usize", word),
         "AtomicPtr" => ("ptr", "ptr"),
         _ => bail!("expected atomic type, found {kind}"),
     })
@@ -57,7 +57,8 @@ fn sanitize_label(name: &str) -> String {
 
 impl Emitter<'_> {
     fn sync_align_expr(&self, ty: &str) -> String {
-        format!("ptrtoint (ptr getelementptr ({{ i1, {ty} }}, ptr null, i32 0, i32 1) to i64)")
+        let word = self.word();
+        format!("ptrtoint (ptr getelementptr ({{ i1, {ty} }}, ptr null, i32 0, i32 1) to {word})")
     }
 
     fn sync_drop_fn(&mut self, inner: &Ty) -> String {
@@ -76,6 +77,7 @@ impl Emitter<'_> {
         {
             return match repr.as_str() {
                 "i32" | "u32" => val,
+                "isize" | "usize" if self.ptr_width() == 32 => val,
                 "i64" | "u64" | "isize" | "usize" => {
                     self.reg(format!("trunc {} {val} to i32", self.ty(t)))
                 }
@@ -221,7 +223,7 @@ impl Emitter<'_> {
                     let _ = writeln!(ir, "  call void %ctx()");
                     "zeroinitializer".to_owned()
                 } else {
-                    let _ = writeln!(ir, "  %t0 = call {}{elem_ty} %ctx()", ffi::extension(elem));
+                    let _ = writeln!(ir, "  %t0 = call {}{elem_ty} %ctx()", self.extension(elem));
                     "%t0".to_owned()
                 }
             }
@@ -285,6 +287,7 @@ impl Emitter<'_> {
     }
 
     pub(super) fn drop_sync_contents(&mut self, t: &Ty) -> bool {
+        let word = self.word();
         let Ty::Adt(name, args) = t else {
             return false;
         };
@@ -364,9 +367,9 @@ impl Emitter<'_> {
                     "  br i1 {valid}, label %sp_rel{id}, label %sp_skip{id}"
                 ));
                 self.line(format!("sp_rel{id}:"));
-                self.declare("void @tep_rt_semaphore_release(ptr, i64)");
+                self.declare(format!("void @tep_rt_semaphore_release(ptr, {word})"));
                 self.line(format!(
-                    "  call void @tep_rt_semaphore_release(ptr {p}, i64 1)"
+                    "  call void @tep_rt_semaphore_release(ptr {p}, {word} 1)"
                 ));
                 self.declare("void @tep_rt_semaphore_drop(ptr)");
                 self.line(format!("  call void @tep_rt_semaphore_drop(ptr {p})"));
@@ -420,6 +423,9 @@ impl Emitter<'_> {
         args: &[Local],
         span: Span,
     ) -> Result<String> {
+        let int_arg = self.runtime_arg("i32");
+        let int_result = self.runtime_result("i32");
+        let word = self.word();
         let out_ty = self.ty(out);
         match op {
             // ---------------------------------------------------------------
@@ -431,9 +437,9 @@ impl Emitter<'_> {
                 let size = self.stride(elem);
                 let align = self.sync_align_expr(&elem_ty);
                 let drop_fn = self.sync_drop_fn(elem);
-                self.declare("ptr @tep_rt_arc_new(ptr, i64, i64, ptr)");
+                self.declare(format!("ptr @tep_rt_arc_new(ptr, {word}, {word}, ptr)"));
                 Ok(self.reg(format!(
-                    "call ptr @tep_rt_arc_new(ptr %l{}, i64 {size}, i64 {align}, ptr {drop_fn})",
+                    "call ptr @tep_rt_arc_new(ptr %l{}, {word} {size}, {word} {align}, ptr {drop_fn})",
                     args[0]
                 )))
             }
@@ -452,14 +458,14 @@ impl Emitter<'_> {
             SyncOp::ArcStrongCount => {
                 let r = self.load(body, args[0]);
                 let p = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("i64 @tep_rt_arc_strong_count(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_arc_strong_count(ptr {p})")))
+                self.declare(format!("{word} @tep_rt_arc_strong_count(ptr)"));
+                Ok(self.reg(format!("call {word} @tep_rt_arc_strong_count(ptr {p})")))
             }
             SyncOp::ArcWeakCount => {
                 let r = self.load(body, args[0]);
                 let p = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("i64 @tep_rt_arc_weak_count(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_arc_weak_count(ptr {p})")))
+                self.declare(format!("{word} @tep_rt_arc_weak_count(ptr)"));
+                Ok(self.reg(format!("call {word} @tep_rt_arc_weak_count(ptr {p})")))
             }
             SyncOp::ArcPtrEq => {
                 let r1 = self.load(body, args[0]);
@@ -487,9 +493,9 @@ impl Emitter<'_> {
                 let elem_ty = self.ty(elem);
                 let p = self.load(body, args[0]);
                 let slot = self.scratch(&elem_ty);
-                self.declare("i32 @tep_rt_arc_try_unwrap(ptr, ptr)");
+                self.declare(format!("{int_result} @tep_rt_arc_try_unwrap(ptr, ptr)"));
                 let ok = self.reg(format!(
-                    "call i32 @tep_rt_arc_try_unwrap(ptr {p}, ptr {slot})"
+                    "call {int_result} @tep_rt_arc_try_unwrap(ptr {p}, ptr {slot})"
                 ));
                 let is_ok = self.reg(format!("icmp ne i32 {ok}, 0"));
                 let id = self.id();
@@ -542,14 +548,14 @@ impl Emitter<'_> {
             SyncOp::WeakStrongCount => {
                 let r = self.load(body, args[0]);
                 let p = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("i64 @tep_rt_weak_strong_count(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_weak_strong_count(ptr {p})")))
+                self.declare(format!("{word} @tep_rt_weak_strong_count(ptr)"));
+                Ok(self.reg(format!("call {word} @tep_rt_weak_strong_count(ptr {p})")))
             }
             SyncOp::WeakWeakCount => {
                 let r = self.load(body, args[0]);
                 let p = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("i64 @tep_rt_weak_weak_count(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_weak_weak_count(ptr {p})")))
+                self.declare(format!("{word} @tep_rt_weak_weak_count(ptr)"));
+                Ok(self.reg(format!("call {word} @tep_rt_weak_weak_count(ptr {p})")))
             }
 
             // ---------------------------------------------------------------
@@ -561,9 +567,9 @@ impl Emitter<'_> {
                 let size = self.stride(elem);
                 let align = self.sync_align_expr(&elem_ty);
                 let drop_fn = self.sync_drop_fn(elem);
-                self.declare("ptr @tep_rt_rc_new(ptr, i64, i64, ptr)");
+                self.declare(format!("ptr @tep_rt_rc_new(ptr, {word}, {word}, ptr)"));
                 Ok(self.reg(format!(
-                    "call ptr @tep_rt_rc_new(ptr %l{}, i64 {size}, i64 {align}, ptr {drop_fn})",
+                    "call ptr @tep_rt_rc_new(ptr %l{}, {word} {size}, {word} {align}, ptr {drop_fn})",
                     args[0]
                 )))
             }
@@ -576,8 +582,8 @@ impl Emitter<'_> {
             SyncOp::RcStrongCount => {
                 let r = self.load(body, args[0]);
                 let p = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("i64 @tep_rt_rc_strong_count(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_rc_strong_count(ptr {p})")))
+                self.declare(format!("{word} @tep_rt_rc_strong_count(ptr)"));
+                Ok(self.reg(format!("call {word} @tep_rt_rc_strong_count(ptr {p})")))
             }
             SyncOp::RcDeref => {
                 let r = self.load(body, args[0]);
@@ -595,9 +601,9 @@ impl Emitter<'_> {
                 let size = self.stride(elem);
                 let align = self.sync_align_expr(&elem_ty);
                 let drop_fn = self.sync_drop_fn(elem);
-                self.declare("ptr @tep_rt_mutex_new(ptr, i64, i64, ptr)");
+                self.declare(format!("ptr @tep_rt_mutex_new(ptr, {word}, {word}, ptr)"));
                 Ok(self.reg(format!(
-                    "call ptr @tep_rt_mutex_new(ptr %l{}, i64 {size}, i64 {align}, ptr {drop_fn})",
+                    "call ptr @tep_rt_mutex_new(ptr %l{}, {word} {size}, {word} {align}, ptr {drop_fn})",
                     args[0]
                 )))
             }
@@ -653,9 +659,9 @@ impl Emitter<'_> {
                 let size = self.stride(elem);
                 let align = self.sync_align_expr(&elem_ty);
                 let drop_fn = self.sync_drop_fn(elem);
-                self.declare("ptr @tep_rt_rwlock_new(ptr, i64, i64, ptr)");
+                self.declare(format!("ptr @tep_rt_rwlock_new(ptr, {word}, {word}, ptr)"));
                 Ok(self.reg(format!(
-                    "call ptr @tep_rt_rwlock_new(ptr %l{}, i64 {size}, i64 {align}, ptr {drop_fn})",
+                    "call ptr @tep_rt_rwlock_new(ptr %l{}, {word} {size}, {word} {align}, ptr {drop_fn})",
                     args[0]
                 )))
             }
@@ -736,9 +742,11 @@ impl Emitter<'_> {
                 let guard = self.load(body, args[1]);
                 let lock = self.reg(format!("extractvalue {{ ptr, ptr }} {guard}, 0"));
                 let ms = self.load(body, args[2]);
-                self.declare("i32 @tep_rt_condvar_wait_timeout_ms(ptr, ptr, i64)");
+                self.declare(format!(
+                    "{int_result} @tep_rt_condvar_wait_timeout_ms(ptr, ptr, i64)"
+                ));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_condvar_wait_timeout_ms(ptr {cv}, ptr {lock}, i64 {ms})"
+                    "call {int_result} @tep_rt_condvar_wait_timeout_ms(ptr {cv}, ptr {lock}, i64 {ms})"
                 ));
                 let timed_out = self.reg(format!("icmp ne i32 {rc}, 0"));
                 let first = self.reg(format!(
@@ -764,14 +772,14 @@ impl Emitter<'_> {
             // ---------------------------------------------------------------
             SyncOp::BarrierNew => {
                 let count = self.load(body, args[0]);
-                self.declare("ptr @tep_rt_barrier_new(i64)");
-                Ok(self.reg(format!("call ptr @tep_rt_barrier_new(i64 {count})")))
+                self.declare(format!("ptr @tep_rt_barrier_new({word})"));
+                Ok(self.reg(format!("call ptr @tep_rt_barrier_new({word} {count})")))
             }
             SyncOp::BarrierWait => {
                 let r = self.load(body, args[0]);
                 let b = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("i32 @tep_rt_barrier_wait(ptr)");
-                let rc = self.reg(format!("call i32 @tep_rt_barrier_wait(ptr {b})"));
+                self.declare(format!("{int_result} @tep_rt_barrier_wait(ptr)"));
+                let rc = self.reg(format!("call {int_result} @tep_rt_barrier_wait(ptr {b})"));
                 let is_leader = self.reg(format!("icmp ne i32 {rc}, 0"));
                 Ok(self.reg(format!(
                     "insertvalue {out_ty} zeroinitializer, i1 {is_leader}, 0"
@@ -783,8 +791,8 @@ impl Emitter<'_> {
             // ---------------------------------------------------------------
             SyncOp::SemaphoreNew => {
                 let initial = self.load(body, args[0]);
-                self.declare("ptr @tep_rt_semaphore_new(i64)");
-                Ok(self.reg(format!("call ptr @tep_rt_semaphore_new(i64 {initial})")))
+                self.declare(format!("ptr @tep_rt_semaphore_new({word})"));
+                Ok(self.reg(format!("call ptr @tep_rt_semaphore_new({word} {initial})")))
             }
             SyncOp::SemaphoreAcquire => {
                 let r = self.load(body, args[0]);
@@ -796,8 +804,10 @@ impl Emitter<'_> {
             SyncOp::SemaphoreTryAcquire => {
                 let r = self.load(body, args[0]);
                 let s = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("i32 @tep_rt_semaphore_try_acquire(ptr)");
-                let rc = self.reg(format!("call i32 @tep_rt_semaphore_try_acquire(ptr {s})"));
+                self.declare(format!("{int_result} @tep_rt_semaphore_try_acquire(ptr)"));
+                let rc = self.reg(format!(
+                    "call {int_result} @tep_rt_semaphore_try_acquire(ptr {s})"
+                ));
                 let ok = self.reg(format!("icmp ne i32 {rc}, 0"));
                 let Ty::Adt(_, targs) = out else {
                     bail!("expected Option output for SemaphoreTryAcquire")
@@ -808,9 +818,11 @@ impl Emitter<'_> {
                 let r = self.load(body, args[0]);
                 let s = self.reg(format!("load ptr, ptr {r}"));
                 let ms = self.load(body, args[1]);
-                self.declare("i32 @tep_rt_semaphore_acquire_timeout_ms(ptr, i64)");
+                self.declare(format!(
+                    "{int_result} @tep_rt_semaphore_acquire_timeout_ms(ptr, i64)"
+                ));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_semaphore_acquire_timeout_ms(ptr {s}, i64 {ms})"
+                    "call {int_result} @tep_rt_semaphore_acquire_timeout_ms(ptr {s}, i64 {ms})"
                 ));
                 let ok = self.reg(format!("icmp ne i32 {rc}, 0"));
                 let Ty::Adt(_, targs) = out else {
@@ -822,17 +834,17 @@ impl Emitter<'_> {
                 let r = self.load(body, args[0]);
                 let s = self.reg(format!("load ptr, ptr {r}"));
                 let permits = self.load(body, args[1]);
-                self.declare("void @tep_rt_semaphore_release(ptr, i64)");
+                self.declare(format!("void @tep_rt_semaphore_release(ptr, {word})"));
                 self.line(format!(
-                    "  call void @tep_rt_semaphore_release(ptr {s}, i64 {permits})"
+                    "  call void @tep_rt_semaphore_release(ptr {s}, {word} {permits})"
                 ));
                 Ok("zeroinitializer".into())
             }
             SyncOp::SemaphoreAvailable => {
                 let r = self.load(body, args[0]);
                 let s = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("i64 @tep_rt_semaphore_available(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_semaphore_available(ptr {s})")))
+                self.declare(format!("{word} @tep_rt_semaphore_available(ptr)"));
+                Ok(self.reg(format!("call {word} @tep_rt_semaphore_available(ptr {s})")))
             }
 
             // ---------------------------------------------------------------
@@ -886,8 +898,10 @@ impl Emitter<'_> {
             SyncOp::OnceIsCompleted => {
                 let r = self.load(body, args[0]);
                 let o = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("i32 @tep_rt_once_is_completed(ptr)");
-                let rc = self.reg(format!("call i32 @tep_rt_once_is_completed(ptr {o})"));
+                self.declare(format!("{int_result} @tep_rt_once_is_completed(ptr)"));
+                let rc = self.reg(format!(
+                    "call {int_result} @tep_rt_once_is_completed(ptr {o})"
+                ));
                 Ok(self.reg(format!("icmp ne i32 {rc}, 0")))
             }
             SyncOp::OnceLockNew => {
@@ -899,9 +913,9 @@ impl Emitter<'_> {
                 let size = self.stride(elem);
                 let align = self.sync_align_expr(&elem_ty);
                 let drop_fn = self.sync_drop_fn(elem);
-                self.declare("ptr @tep_rt_oncelock_new(i64, i64, ptr)");
+                self.declare(format!("ptr @tep_rt_oncelock_new({word}, {word}, ptr)"));
                 Ok(self.reg(format!(
-                    "call ptr @tep_rt_oncelock_new(i64 {size}, i64 {align}, ptr {drop_fn})"
+                    "call ptr @tep_rt_oncelock_new({word} {size}, {word} {align}, ptr {drop_fn})"
                 )))
             }
             SyncOp::OnceLockGet => {
@@ -920,9 +934,9 @@ impl Emitter<'_> {
                 let o = self.reg(format!("load ptr, ptr {r}"));
                 let elem = body.ty(args[1]);
                 let elem_ty = self.ty(elem);
-                self.declare("i32 @tep_rt_oncelock_set(ptr, ptr)");
+                self.declare(format!("{int_result} @tep_rt_oncelock_set(ptr, ptr)"));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_oncelock_set(ptr {o}, ptr %l{})",
+                    "call {int_result} @tep_rt_oncelock_set(ptr {o}, ptr %l{})",
                     args[1]
                 ));
                 let is_ok = self.reg(format!("icmp ne i32 {rc}, 0"));
@@ -961,9 +975,11 @@ impl Emitter<'_> {
                 };
                 let out_ptr_slot = self.scratch("ptr");
                 self.line(format!("  store ptr null, ptr {out_ptr_slot}"));
-                self.declare("i32 @tep_rt_oncelock_get_or_init(ptr, ptr, ptr, ptr)");
+                self.declare(format!(
+                    "{int_result} @tep_rt_oncelock_get_or_init(ptr, ptr, ptr, ptr)"
+                ));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_oncelock_get_or_init(ptr {o}, ptr {tramp}, ptr {ctx}, ptr {out_ptr_slot})"
+                    "call {int_result} @tep_rt_oncelock_get_or_init(ptr {o}, ptr {tramp}, ptr {ctx}, ptr {out_ptr_slot})"
                 ));
                 if self.program.world.needs_drop(&f_ty) {
                     let ran = self.reg(format!("icmp ne i32 {rc}, 0"));
@@ -990,9 +1006,11 @@ impl Emitter<'_> {
                 let elem_ty = self.ty(elem);
                 let o = self.load(body, args[0]);
                 let slot = self.scratch(&elem_ty);
-                self.declare("i32 @tep_rt_oncelock_into_inner(ptr, ptr)");
+                self.declare(format!(
+                    "{int_result} @tep_rt_oncelock_into_inner(ptr, ptr)"
+                ));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_oncelock_into_inner(ptr {o}, ptr {slot})"
+                    "call {int_result} @tep_rt_oncelock_into_inner(ptr {o}, ptr {slot})"
                 ));
                 let has = self.reg(format!("icmp ne i32 {rc}, 0"));
                 let id = self.id();
@@ -1015,8 +1033,10 @@ impl Emitter<'_> {
             SyncOp::OnceLockIsInitialized => {
                 let r = self.load(body, args[0]);
                 let o = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("i32 @tep_rt_oncelock_is_initialized(ptr)");
-                let rc = self.reg(format!("call i32 @tep_rt_oncelock_is_initialized(ptr {o})"));
+                self.declare(format!("{int_result} @tep_rt_oncelock_is_initialized(ptr)"));
+                let rc = self.reg(format!(
+                    "call {int_result} @tep_rt_oncelock_is_initialized(ptr {o})"
+                ));
                 Ok(self.reg(format!("icmp ne i32 {rc}, 0")))
             }
 
@@ -1060,28 +1080,28 @@ impl Emitter<'_> {
                 let data_ptr = self.reg(format!(
                     "getelementptr {cell_ir_ty}, ptr {rc_ptr}, i32 0, i32 1"
                 ));
-                let state = self.reg(format!("load i64, ptr {state_ptr}"));
+                let state = self.reg(format!("load {word}, ptr {state_ptr}"));
                 if is_mut {
-                    let bad = self.reg(format!("icmp ne i64 {state}, 0"));
+                    let bad = self.reg(format!("icmp ne {word} {state}, 0"));
                     self.guard(&bad, span, "RefCell already borrowed");
-                    self.line(format!("  store i64 -1, ptr {state_ptr}"));
+                    self.line(format!("  store {word} -1, ptr {state_ptr}"));
                 } else {
-                    let neg = self.reg(format!("icmp slt i64 {state}, 0"));
-                    let ovf = self.reg(format!("icmp eq i64 {state}, {}", i64::MAX));
+                    let neg = self.reg(format!("icmp slt {word} {state}, 0"));
+                    let ovf = self.reg(format!("icmp eq {word} {state}, {}", self.max_offset()));
                     let bad = self.reg(format!("or i1 {neg}, {ovf}"));
                     self.guard(&bad, span, "RefCell already mutably borrowed");
-                    let next = self.reg(format!("add i64 {state}, 1"));
-                    self.line(format!("  store i64 {next}, ptr {state_ptr}"));
+                    let next = self.reg(format!("add {word} {state}, 1"));
+                    self.line(format!("  store {word} {next}, ptr {state_ptr}"));
                 }
                 let f_local = args[1];
                 let res =
                     self.sync_invoke_callable_inline(body, f_local, &[("ptr", &data_ptr)], out)?;
                 if is_mut {
-                    self.line(format!("  store i64 0, ptr {state_ptr}"));
+                    self.line(format!("  store {word} 0, ptr {state_ptr}"));
                 } else {
-                    let after = self.reg(format!("load i64, ptr {state_ptr}"));
-                    let restored = self.reg(format!("sub i64 {after}, 1"));
-                    self.line(format!("  store i64 {restored}, ptr {state_ptr}"));
+                    let after = self.reg(format!("load {word}, ptr {state_ptr}"));
+                    let restored = self.reg(format!("sub {word} {after}, 1"));
+                    self.line(format!("  store {word} {restored}, ptr {state_ptr}"));
                 }
                 let f_ty = body.ty(f_local).clone();
                 if self.program.world.needs_drop(&f_ty) {
@@ -1093,12 +1113,19 @@ impl Emitter<'_> {
             // ---------------------------------------------------------------
             // Atomics & fences
             // ---------------------------------------------------------------
-            SyncOp::AtomicNew => Ok(self.load(body, args[0])),
+            SyncOp::AtomicNew => {
+                let value = self.load(body, args[0]);
+                if out_ty == "<1 x i64>" {
+                    Ok(self.reg(format!("insertelement {out_ty} poison, i64 {value}, i32 0")))
+                } else {
+                    Ok(value)
+                }
+            }
             SyncOp::AtomicIsLockFree => {
                 let code = const_int_local(body, args[0])?;
                 let sym = atomic_lock_free_symbol(code)?;
-                self.declare(format!("i32 @{sym}()"));
-                let rc = self.reg(format!("call i32 @{sym}()"));
+                self.declare(format!("{int_result} @{sym}()"));
+                let rc = self.reg(format!("call {int_result} @{sym}()"));
                 Ok(self.reg(format!("icmp ne i32 {rc}, 0")))
             }
             SyncOp::AtomicFence | SyncOp::AtomicCompilerFence => {
@@ -1108,18 +1135,21 @@ impl Emitter<'_> {
                 } else {
                     "tep_rt_atomic_compiler_fence"
                 };
-                self.declare(format!("void @{sym}(i32)"));
-                self.line(format!("  call void @{sym}(i32 {order})"));
+                self.declare(format!("void @{sym}({int_arg})"));
+                self.line(format!("  call void @{sym}({int_arg} {order})"));
                 Ok("zeroinitializer".into())
             }
             SyncOp::AtomicLoad => {
                 let kind = self.sync_atomic_kind(body, args[0])?;
-                let (suffix, c_ty) = atomic_c_suffix(kind)?;
+                let (suffix, c_ty) = atomic_c_suffix(kind, word)?;
+                let atomic_result = self.runtime_result(c_ty);
                 let slot = self.load(body, args[0]);
                 let order = self.sync_ordering_i32(body, args[1]);
                 let sym = format!("tep_rt_atomic_{suffix}_load");
-                self.declare(format!("{c_ty} @{sym}(ptr, i32)"));
-                let raw = self.reg(format!("call {c_ty} @{sym}(ptr {slot}, i32 {order})"));
+                self.declare(format!("{atomic_result} @{sym}(ptr, {int_arg})"));
+                let raw = self.reg(format!(
+                    "call {atomic_result} @{sym}(ptr {slot}, {int_arg} {order})"
+                ));
                 if kind == "AtomicBool" {
                     Ok(self.reg(format!("icmp ne i8 {raw}, 0")))
                 } else {
@@ -1128,7 +1158,8 @@ impl Emitter<'_> {
             }
             SyncOp::AtomicStore => {
                 let kind = self.sync_atomic_kind(body, args[0])?;
-                let (suffix, c_ty) = atomic_c_suffix(kind)?;
+                let (suffix, c_ty) = atomic_c_suffix(kind, word)?;
+                let atomic_arg = self.runtime_arg(c_ty);
                 let slot = self.load(body, args[0]);
                 let mut val = self.load(body, args[1]);
                 if kind == "AtomicBool" {
@@ -1136,15 +1167,17 @@ impl Emitter<'_> {
                 }
                 let order = self.sync_ordering_i32(body, args[2]);
                 let sym = format!("tep_rt_atomic_{suffix}_store");
-                self.declare(format!("void @{sym}(ptr, {c_ty}, i32)"));
+                self.declare(format!("void @{sym}(ptr, {atomic_arg}, {int_arg})"));
                 self.line(format!(
-                    "  call void @{sym}(ptr {slot}, {c_ty} {val}, i32 {order})"
+                    "  call void @{sym}(ptr {slot}, {atomic_arg} {val}, {int_arg} {order})"
                 ));
                 Ok("zeroinitializer".into())
             }
             SyncOp::AtomicSwap => {
                 let kind = self.sync_atomic_kind(body, args[0])?;
-                let (suffix, c_ty) = atomic_c_suffix(kind)?;
+                let (suffix, c_ty) = atomic_c_suffix(kind, word)?;
+                let atomic_arg = self.runtime_arg(c_ty);
+                let atomic_result = self.runtime_result(c_ty);
                 let slot = self.load(body, args[0]);
                 let mut val = self.load(body, args[1]);
                 if kind == "AtomicBool" {
@@ -1152,9 +1185,11 @@ impl Emitter<'_> {
                 }
                 let order = self.sync_ordering_i32(body, args[2]);
                 let sym = format!("tep_rt_atomic_{suffix}_swap");
-                self.declare(format!("{c_ty} @{sym}(ptr, {c_ty}, i32)"));
+                self.declare(format!(
+                    "{atomic_result} @{sym}(ptr, {atomic_arg}, {int_arg})"
+                ));
                 let raw = self.reg(format!(
-                    "call {c_ty} @{sym}(ptr {slot}, {c_ty} {val}, i32 {order})"
+                    "call {atomic_result} @{sym}(ptr {slot}, {atomic_arg} {val}, {int_arg} {order})"
                 ));
                 if kind == "AtomicBool" {
                     Ok(self.reg(format!("icmp ne i8 {raw}, 0")))
@@ -1164,7 +1199,8 @@ impl Emitter<'_> {
             }
             SyncOp::AtomicCompareExchange | SyncOp::AtomicCompareExchangeWeak => {
                 let kind = self.sync_atomic_kind(body, args[0])?;
-                let (suffix, c_ty) = atomic_c_suffix(kind)?;
+                let (suffix, c_ty) = atomic_c_suffix(kind, word)?;
+                let atomic_arg = self.runtime_arg(c_ty);
                 let slot = self.load(body, args[0]);
                 let mut cur = self.load(body, args[1]);
                 let mut desired = self.load(body, args[2]);
@@ -1182,9 +1218,9 @@ impl Emitter<'_> {
                     "cas_weak"
                 };
                 let sym = format!("tep_rt_atomic_{suffix}_{cas_name}");
-                self.declare(format!("i32 @{sym}(ptr, {c_ty}, {c_ty}, i32, i32, ptr)"));
+                self.declare(format!("{int_result} @{sym}(ptr, {atomic_arg}, {atomic_arg}, {int_arg}, {int_arg}, ptr)"));
                 let rc = self.reg(format!(
-                    "call i32 @{sym}(ptr {slot}, {c_ty} {cur}, {c_ty} {desired}, i32 {succ}, i32 {fail}, ptr {prev_slot})"
+                    "call {int_result} @{sym}(ptr {slot}, {atomic_arg} {cur}, {atomic_arg} {desired}, {int_arg} {succ}, {int_arg} {fail}, ptr {prev_slot})"
                 ));
                 let ok = self.reg(format!("icmp ne i32 {rc}, 0"));
                 let raw_prev = self.reg(format!("load {c_ty}, ptr {prev_slot}"));
@@ -1214,7 +1250,9 @@ impl Emitter<'_> {
             | SyncOp::AtomicFetchMin
             | SyncOp::AtomicFetchMax => {
                 let kind = self.sync_atomic_kind(body, args[0])?;
-                let (suffix, c_ty) = atomic_c_suffix(kind)?;
+                let (suffix, c_ty) = atomic_c_suffix(kind, word)?;
+                let atomic_arg = self.runtime_arg(c_ty);
+                let atomic_result = self.runtime_result(c_ty);
                 let op_name = match op {
                     SyncOp::AtomicFetchAdd => "add",
                     SyncOp::AtomicFetchSub => "sub",
@@ -1228,9 +1266,11 @@ impl Emitter<'_> {
                 let val = self.load(body, args[1]);
                 let order = self.sync_ordering_i32(body, args[2]);
                 let sym = format!("tep_rt_atomic_{suffix}_fetch_{op_name}");
-                self.declare(format!("{c_ty} @{sym}(ptr, {c_ty}, i32)"));
+                self.declare(format!(
+                    "{atomic_result} @{sym}(ptr, {atomic_arg}, {int_arg})"
+                ));
                 Ok(self.reg(format!(
-                    "call {c_ty} @{sym}(ptr {slot}, {c_ty} {val}, i32 {order})"
+                    "call {atomic_result} @{sym}(ptr {slot}, {atomic_arg} {val}, {int_arg} {order})"
                 )))
             }
         }

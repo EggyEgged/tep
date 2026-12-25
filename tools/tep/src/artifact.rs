@@ -61,7 +61,7 @@ pub fn matches_receipt(path: &Path, expected_key: Option<&str>) -> Result<bool> 
         None => content.ends_with(&format!(" {hash}\n")),
     })
 }
-fn receipt(path: &Path) -> PathBuf {
+pub fn receipt(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".tep-artifact");
     name.into()
@@ -109,7 +109,11 @@ pub fn publish(
         }
     }
     let staging = tempfile::tempdir_in(parent)?;
-    let temp = staging.path().join("output");
+    // Linkers encode the DLL basename in the export table. Stage with the
+    // destination filename, isolated from the receipt and any linker sidecars.
+    let product = staging.path().join("product");
+    fs::create_dir(&product)?;
+    let temp = product.join(path.file_name().context("missing output filename")?);
     write(&temp)?;
     let hash = digest(&temp)?;
     let meta = staging.path().join("receipt");

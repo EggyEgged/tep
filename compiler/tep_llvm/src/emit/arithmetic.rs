@@ -8,6 +8,8 @@ impl Emitter<'_> {
         b: &str,
         span: Span,
     ) -> Result<String> {
+        let int_result = self.runtime_result("i32");
+        let word = self.word();
         let ty = self.ty(t);
         if matches!(t, Ty::Float(_)) {
             let code = match op {
@@ -28,9 +30,11 @@ impl Emitter<'_> {
         if *t == Ty::text() {
             let (ap, an) = self.view(a);
             let (bp, bn) = self.view(b);
-            self.declare("i32 @tep_rt_equal(ptr, i64, ptr, i64)");
+            self.declare(format!(
+                "{int_result} @tep_rt_equal(ptr, {word}, ptr, {word})"
+            ));
             let eq = self.reg(format!(
-                "call i32 @tep_rt_equal(ptr {ap}, i64 {an}, ptr {bp}, i64 {bn})"
+                "call {int_result} @tep_rt_equal(ptr {ap}, {word} {an}, ptr {bp}, {word} {bn})"
             ));
             let pred = if op == "==" { "ne" } else { "eq" };
             return Ok(self.reg(format!("icmp {pred} i32 {eq}, 0")));

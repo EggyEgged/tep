@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import socket
 import subprocess
 import tempfile
@@ -15,7 +16,14 @@ root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
 parser.add_argument("--sanitize", action="store_true")
 parser.add_argument("--release", action="store_true")
+parser.add_argument("--target", help="Linux target triple for the entire application suite")
+parser.add_argument("--runner", help="QEMU command with absolute sysroot paths")
+parser.add_argument("--linker", help="target C driver including access to SQLite")
 args = parser.parse_args()
+if args.target and ("-linux-" not in args.target or not args.runner or args.sanitize):
+    parser.error("cross checks require a Linux target and --runner, without host sanitizers")
+if not args.target and (args.runner or args.linker):
+    parser.error("--runner and --linker require --target")
 tep = root / "target" / ("release" if args.release else "debug") / "tep"
 apps = root / "examples/apps"
 env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1")
@@ -25,11 +33,23 @@ flags = ["clang", "-pthread", "-O1", "-g", "-fsanitize=address,undefined", "-fno
 def build(app):
     manifest = apps / app / "tep.toml"
     options = ["--manifest-path", manifest, "--frozen"]
+    if args.target:
+        options += ["--target", args.target, "--runner", args.runner]
+        if args.linker:
+            options += ["--linker", args.linker]
     if args.release:
         options.append("--release")
     subprocess.run([tep, "test", *options], check=True, timeout=120)
     if not args.sanitize:
-        subprocess.run([tep, "build", *options, "-o", work / app], check=True, timeout=120)
+        binary = work / (f"{app}.elf" if args.target else app)
+        subprocess.run([tep, "build", *options, "-o", binary], check=True, timeout=120)
+        if args.target:
+            # The HTTP and SQLite harnesses both accept an executable path.
+            # Exec preserves signals, the working directory and all arguments.
+            launcher = work / app
+            command = shlex.join([*args.runner.split(), str(binary)])
+            launcher.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+            launcher.chmod(0o700)
         return
     ir = subprocess.check_output([tep, "build", *options, "--emit", "ir"], text=True, timeout=120)
     instrumented = work / f"{app}.ll"

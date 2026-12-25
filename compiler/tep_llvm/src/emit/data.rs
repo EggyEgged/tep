@@ -4,7 +4,7 @@ impl Emitter<'_> {
     pub(super) fn tag_ty(&self, t: &Ty) -> String {
         let (def, _) = self.program.world.def(t).unwrap();
         if let Some(repr) = &def.repr {
-            return format!("i{}", &repr[1..]);
+            return self.ty(&Ty::primitive(repr).expect("integer repr"));
         }
         if def.variants.len() <= 256 {
             "i8".into()
@@ -30,6 +30,8 @@ impl Emitter<'_> {
                 // without changing any source-level field index or offset.
                 let marker = if align == 16 {
                     "<2 x i64>".to_owned()
+                } else if align == 8 {
+                    "<1 x i64>".to_owned()
                 } else {
                     format!("i{}", align * 8)
                 };

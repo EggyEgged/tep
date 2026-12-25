@@ -1,7 +1,13 @@
 # Files, streams and processes
 
-These experimental APIs require native std on x86-64 Linux with glibc.
-They block the calling thread. Below, host results are written as their
+This page describes the Linux hosted `std` API. The
+[platform matrix](../project/platforms.md) records how much of it has
+been tested elsewhere. Select the platform at
+[build time](../tools/cross-compilation.md). Browser modules require
+explicit host imports for I/O. WASI Preview 1 uses the runtime's granted
+directories and streams. It lacks child processes, sockets and the async
+runtime in this checkpoint.
+Synchronous calls can block the calling thread. Below, host results are written as their
 success types. Actual signatures return `Result[T, IoError]` including
 `Result[(), IoError]` for effect-only calls. Constructors of Command,
 PathBuf, BufReader and BufWriter are ordinary tep operations.
@@ -44,14 +50,32 @@ between them. The [directory search](../../examples/apps/search) demonstrates
 traversal for trusted local trees. Use an isolated test directory.
 Ordinary writes can leave partial data on error.
 
-`path.PathBuf.from(text: &str)` copies POSIX path spelling.
+`path.PathBuf.from(text: &str)` copies the UTF-8 spelling as given.
 `as_str()` borrows it. `join(child: &str)` returns a new buffer and `push`
-mutates in place; an absolute child replaces the base. `normalize`,
+mutates in place. An absolute child replaces the base. `normalize`,
 `with_file_name`, `with_extension`, `starts_with`, and `strip_prefix` perform
 lexical operations without filesystem access, alongside `is_absolute`,
 `is_relative`, `parent`, `file_name`, `file_stem`, `extension`, and
 `components()`. `canonicalize()` resolves an existing path into a fallible
 owned `PathBuf`. See [path.tep](../../library/std/path.tep).
+
+### Windows paths
+
+Lexical operations use the selected target's rules even in the interpreter.
+On Windows, `C:\data` and `\\server\share` are absolute. `C:data` is
+relative to the drive's current directory. A rooted child such as
+`\logs` inherits the base's drive or share. A child specifying a drive
+or UNC share replaces the base. Both slash styles delimit components.
+New separators use backslashes. On POSIX only a forward slash delimits
+components.
+
+`components()` excludes any drive or share prefix. `normalize()` cannot
+walk above a root with `..`. Prefix comparisons are lexical and
+case-sensitive. Device and verbatim namespace rules are outside this
+subset. Normalizing a string cannot establish filesystem containment.
+The [path tests](../../tools/tep/tests/windows_path.rs) use the interpreter
+and exercise no Windows system calls. Supported Windows filesystem calls
+convert UTF-8 to UTF-16 at the OS boundary.
 
 ### Parse a binary file
 
@@ -93,7 +117,9 @@ reports failure on stderr. Flush does not guarantee durable storage.
 returns a String or an error for a missing or invalid name. `env.vars()`
 returns owned NAME=VALUE strings. Invalid UTF-8 fails the whole enumeration.
 `env.current_dir()`, `env.executable()` and `env.temp_dir()` return String.
-Executable lookup requires /proc. The temporary directory uses TMPDIR or /tmp.
+On Linux, executable lookup uses `/proc/self/exe`. The temporary directory
+uses `TMPDIR` or `/tmp`. Windows uses the corresponding wide-character OS
+APIs. WASI lacks executable and temporary path lookup here.
 
 `process.Command.new(program: &str)` supports `arg`, `current_dir`, `env`,
 `env_remove`, `env_clear`, `stdin_bytes`, `stdin_null`, `max_output_bytes`, and
@@ -106,7 +132,7 @@ limits and timeouts without temporary files. `spawn()` returns an owned
 and `kill()`. `Output` provides `stdout_text()` and `stderr_text()`. The
 runtime uses direct argv with no shell.
 
-## Asynchronous operations in 0.4.0-dev.1
+## Asynchronous operations
 
 For whole files use `fs.read_bytes_async`, `read_text_async`, `write_bytes_async` or `write_text_async`. For incremental work use `fs.AsyncFile.open`, `create`, `read`, `write_all`, `flush` and `close`. Await close when its error matters.
 

@@ -1,0 +1,5 @@
+triple = "aarch64-unknown-none"
+entry = "reset"
+startup = "aarch64.S"
+linker_script = "aarch64.ld"
+panic_handler = "fault"

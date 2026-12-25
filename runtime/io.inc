@@ -1,11 +1,53 @@
-// Hosted Linux/POSIX operations. All inputs are borrowed for this call.
+// Hosted stream, filesystem and clock operations. All inputs are borrowed for this call.
 // Success transfers out to tep. On error, release partial results here.
-#include <dirent.h>
 #include <limits.h>
+#ifdef _WIN32
+#include <io.h>
+#include <sys/stat.h>
+#include <direct.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <shellapi.h>
+#include <bcrypt.h>
+#ifndef ENODATA
+#define ENODATA ENOMSG
+#endif
+#else
+#include <dirent.h>
+#if defined(__wasi__)
+#include <wasi/api.h>
+#ifndef ENODATA
+#define ENODATA ENOMSG
+#endif
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <xlocale.h>
+#include <crt_externs.h>
+#define environ (*_NSGetEnviron())
+#else
 #include <sys/random.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#endif
+
+// Stable predicate IDs cross the compiler/runtime boundary. The numeric
+// errno values themselves are native to the selected C library.
+int tep_rt_io_is(int code, int kind) {
+    switch (kind) {
+        case 0: return code == ENOENT;
+        case 1: return code == ETIMEDOUT;
+        case 2: return code == EAGAIN || code == EWOULDBLOCK;
+        case 3: return code == EACCES || code == EPERM
+#ifdef ENOTCAPABLE
+            || code == ENOTCAPABLE
+#endif
+            ;
+        case 4: return code == EEXIST;
+        default: return 0;
+    }
+}
 
 static int io_failure(void) { return errno ? errno : EIO; }
 
@@ -35,6 +77,11 @@ static int finish_bytes(TepBuffer *out, int text, int error) {
     return error;
 }
 
+int tep_rt_decode_output(const unsigned char *data, size_t n, TepBuffer *out) {
+    tep_rt_buffer(out, 0, 1);
+    return finish_bytes(out, 1, n && !tep_rt_append(out, data, n, 1) ? ENOMEM : 0);
+}
+
 static int read_stream(FILE *stream, TepBuffer *out) {
     unsigned char chunk[8192];
     for (;;) {
@@ -48,12 +95,38 @@ static int read_stream(FILE *stream, TepBuffer *out) {
     }
 }
 
+#ifdef _WIN32
+static int wide_path(const unsigned char *p, size_t n, wchar_t **out) {
+    if (n > INT_MAX || (n && memchr(p, 0, n))) return EINVAL;
+    wchar_t *w = malloc((n + 1) * sizeof(*w));
+    if (!w) return ENOMEM;
+    int count = n ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                        (const char *)p, (int)n, w, (int)n) : 0;
+    if (n && !count) { free(w); return EILSEQ; }
+    w[count] = 0;
+    *out = w;
+    return 0;
+}
+
+static FILE *open_stream(const char *path, const char *mode) {
+    wchar_t *w;
+    int err = wide_path((const unsigned char *)path, strlen(path), &w);
+    if (err) { errno = err; return NULL; }
+    wchar_t m[] = {(wchar_t)mode[0], L'b', L'N', 0};
+    FILE *stream = _wfopen(w, m);
+    free(w);
+    return stream;
+}
+#else
+#define open_stream fopen
+#endif
+
 static int read_file(const unsigned char *path, size_t len, TepBuffer *out, int text) {
     tep_rt_buffer(out, 0, 1);
     char *name;
     int error = terminated(path, len, &name);
     if (error) return error;
-    FILE *stream = fopen(name, "rb");
+    FILE *stream = open_stream(name, "rb");
     if (!stream) error = io_failure();
     free(name);
     if (!stream) return error;
@@ -93,7 +166,7 @@ static int write_file(const unsigned char *p, size_t n, const unsigned char *dat
     char *name;
     int error = terminated(p, n, &name);
     if (error) return error;
-    FILE *stream = fopen(name, mode);
+    FILE *stream = open_stream(name, mode);
     if (!stream) error = io_failure();
     free(name);
     if (!stream) return error;
@@ -142,6 +215,7 @@ int tep_rt_input(const unsigned char *prompt, size_t n, TepBuffer *out) {
     return error ? error : tep_rt_read_line(out);
 }
 
+#ifndef _WIN32
 static int path_op(const unsigned char *p, size_t n, int (*action)(const char *)) {
     char *name;
     int error = terminated(p, n, &name);
@@ -179,11 +253,13 @@ int tep_rt_file_size(const unsigned char *p, size_t n, uint64_t *out) {
     return error;
 }
 
+#endif
 static int copy_text(const char *s, TepBuffer *out) {
     tep_rt_buffer(out, 0, 1);
     if (!tep_rt_append(out, s, strlen(s), 1)) return ENOMEM;
     return finish_bytes(out, 1, 0);
 }
+#ifndef _WIN32
 static int push_name(TepBuffer *out, const char *name) {
     TepBuffer item;
     int error = copy_text(name, &item);
@@ -194,6 +270,7 @@ static int push_name(TepBuffer *out, const char *name) {
     }
     return 0;
 }
+#endif
 static int finish_names(TepBuffer *out, int error) {
     if (error) {
         for (size_t i = 0; i < out->len; ++i)
@@ -204,6 +281,7 @@ static int finish_names(TepBuffer *out, int error) {
     return error;
 }
 
+#ifndef _WIN32
 int tep_rt_read_dir(const unsigned char *p, size_t n, TepBuffer *out) {
     tep_rt_buffer(out, 0, sizeof(TepBuffer));
     char *name;
@@ -294,6 +372,10 @@ static int status_kind(const unsigned char *p, size_t n, int kind, unsigned char
     free(name);
     return error;
 }
+#endif
+#ifdef _WIN32
+static int status_kind(const unsigned char *p, size_t n, int kind, unsigned char *out);
+#endif
 int tep_rt_exists(const unsigned char *p, size_t n, unsigned char *out) {
     return status_kind(p, n, 0, out);
 }
@@ -304,6 +386,8 @@ int tep_rt_is_file(const unsigned char *p, size_t n, unsigned char *out) {
     return status_kind(p, n, 2, out);
 }
 
+#ifndef _WIN32
+#ifndef __wasi__
 // Atomic visibility within a directory. No durability or locking guarantee.
 int tep_rt_write_atomic(const unsigned char *p, size_t n, const unsigned char *data, size_t len) {
     static const char suffix[] = ".tmp.XXXXXX";
@@ -334,6 +418,8 @@ int tep_rt_write_atomic(const unsigned char *p, size_t n, const unsigned char *d
     return error;
 }
 
+#endif
+#endif
 #include <locale.h>
 #include <math.h>
 // Restrict strtod to finite decimal forms accepted by the checked oracle.
@@ -346,13 +432,22 @@ int tep_rt_parse_f64(const unsigned char *s, size_t n, double *out) {
             s[i] != '.' && s[i] != 'e' && s[i] != 'E') return 0;
     char *copy;
     if (terminated(s, n, &copy)) return 0;
+#ifdef _WIN32
+    _locale_t c = _create_locale(LC_NUMERIC, "C");
+#else
     locale_t c = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+#endif
     if (!c) { free(copy); return 0; }
     char *end;
+#ifdef _WIN32
+    double number = _strtod_l(copy, &end, c);
+    _free_locale(c);
+#else
     double number = strtod_l(copy, &end, c);
+    freelocale(c);
+#endif
     int ok = end == copy + n && isfinite(number);
     if (ok) *out = number;
-    freelocale(c);
     free(copy);
     return ok;
 }
@@ -360,11 +455,18 @@ int tep_rt_parse_f64(const unsigned char *s, size_t n, double *out) {
 // File owns a single close-on-exec descriptor. No C pointer crosses into tep.
 #include <fcntl.h>
 static int file_descriptor(const unsigned char *p, size_t n, int flags, uint64_t *out) {
+#ifdef _WIN32
+    wchar_t *name;
+    int error = wide_path(p, n, &name);
+    if (error) return error;
+    int fd = _wopen(name, flags | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+#else
     char *name;
     int error = terminated(p, n, &name);
     if (error) return error;
     int fd;
     do { fd = open(name, flags | O_CLOEXEC, 0666); } while (fd < 0 && errno == EINTR);
+#endif
     if (fd < 0) error = io_failure();
     else *out = (uint64_t)fd;
     free(name);
@@ -412,9 +514,15 @@ int tep_rt_seek(uint64_t fd, uint64_t offset) {
     int error = check_fd(fd, &real_fd);
     if (error) return error;
     if (offset > INT64_MAX) return EOVERFLOW;
+#ifdef _WIN32
+    return _lseeki64(real_fd, (int64_t)offset, SEEK_SET) < 0 ? io_failure() : 0;
+#else
     return lseek(real_fd, (off_t)offset, SEEK_SET) < 0 ? io_failure() : 0;
+#endif
 }
 
+#ifndef _WIN32
+#ifndef __wasi__
 int tep_rt_canonicalize(const unsigned char *p, size_t n, TepBuffer *out) {
     char *name;
     int error = terminated(p, n, &name);
@@ -426,12 +534,24 @@ int tep_rt_canonicalize(const unsigned char *p, size_t n, TepBuffer *out) {
     return error;
 }
 int tep_rt_executable(TepBuffer *out) {
+#ifdef __APPLE__
+    uint32_t size = 0;
+    _NSGetExecutablePath(NULL, &size);
+    char *name = malloc(size);
+    if (!name) return ENOMEM;
+    int error = _NSGetExecutablePath(name, &size) ? EIO :
+        tep_rt_canonicalize((const unsigned char *)name, strlen(name), out);
+    free(name);
+    return error;
+#else
     return tep_rt_canonicalize((const unsigned char *)"/proc/self/exe", 14, out);
+#endif
 }
 int tep_rt_temp_dir(TepBuffer *out) {
     const char *dir = getenv("TMPDIR");
     return copy_text(dir && *dir ? dir : "/tmp", out);
 }
+#endif
 int tep_rt_vars(TepBuffer *out) {
     tep_rt_buffer(out, 0, sizeof(TepBuffer));
     for (char **var = environ; var && *var; ++var) {
@@ -440,6 +560,7 @@ int tep_rt_vars(TepBuffer *out) {
     }
     return 0;
 }
+#endif
 int tep_rt_read_all(TepBuffer *out) {
     tep_rt_buffer(out, 0, 1);
     return finish_bytes(out, 0, read_stream(stdin, out));
@@ -480,6 +601,20 @@ int tep_rt_open_opts(const unsigned char *p, size_t n, uint32_t opts, uint64_t *
     return file_descriptor(p, n, flags, out);
 }
 
+#ifdef __wasi__
+int tep_rt_close(uint64_t fd) {
+    if (fd == UINT64_MAX) return 0;
+    int real_fd;
+    int error = check_fd(fd, &real_fd);
+    if (error) return error;
+    return close(real_fd) ? io_failure() : 0;
+}
+#endif
+
+#ifdef _WIN32
+#define fsync _commit
+#define fdatasync _commit
+#endif
 int tep_rt_sync_all(uint64_t fd) {
     int real_fd;
     int error = check_fd(fd, &real_fd);
@@ -494,7 +629,12 @@ int tep_rt_sync_data(uint64_t fd) {
     int real_fd;
     int error = check_fd(fd, &real_fd);
     if (error) return error;
+#ifdef __APPLE__
+    // Darwin has no fdatasync. A full sync includes the data guarantee.
+    while (fsync(real_fd) != 0) {
+#else
     while (fdatasync(real_fd) != 0) {
+#endif
         if (errno != EINTR) return io_failure();
     }
     return 0;
@@ -505,10 +645,14 @@ int tep_rt_set_len(uint64_t fd, uint64_t size) {
     int error = check_fd(fd, &real_fd);
     if (error) return error;
     if (size > (uint64_t)INT64_MAX) return EOVERFLOW;
+#ifdef _WIN32
+    return _chsize_s(real_fd, (int64_t)size);
+#else
     while (ftruncate(real_fd, (off_t)size) != 0) {
         if (errno != EINTR) return io_failure();
     }
     return 0;
+#endif
 }
 
 int tep_rt_seek_pos(uint64_t fd, uint64_t uoff, int64_t ioff, int32_t whence, uint64_t *out) {
@@ -517,21 +661,25 @@ int tep_rt_seek_pos(uint64_t fd, uint64_t uoff, int64_t ioff, int32_t whence, ui
     int error = check_fd(fd, &real_fd);
     if (error) return error;
     int w;
-    off_t off;
+    int64_t off;
     if (whence == 0) {
         if (uoff > (uint64_t)INT64_MAX) return EOVERFLOW;
         w = SEEK_SET;
-        off = (off_t)uoff;
+        off = (int64_t)uoff;
     } else if (whence == 1) {
         w = SEEK_CUR;
-        off = (off_t)ioff;
+        off = (int64_t)ioff;
     } else if (whence == 2) {
         w = SEEK_END;
-        off = (off_t)ioff;
+        off = (int64_t)ioff;
     } else {
         return EINVAL;
     }
+#ifdef _WIN32
+    int64_t pos = _lseeki64(real_fd, off, w);
+#else
     off_t pos = lseek(real_fd, off, w);
+#endif
     if (pos < 0) return io_failure();
     *out = (uint64_t)pos;
     return 0;
@@ -569,7 +717,7 @@ static int read_file_limited(const unsigned char *path, size_t len, size_t max_b
     char *name;
     int error = terminated(path, len, &name);
     if (error) return error;
-    FILE *stream = fopen(name, "rb");
+    FILE *stream = open_stream(name, "rb");
     if (!stream) error = io_failure();
     free(name);
     if (!stream) return error;
@@ -635,6 +783,7 @@ typedef struct {
     uint32_t kind;
 } TepMetadata;
 
+#ifndef _WIN32
 int tep_rt_metadata(const unsigned char *p, size_t n, int32_t follow, TepMetadata *out) {
     *out = (TepMetadata){0};
     char *name;
@@ -646,9 +795,14 @@ int tep_rt_metadata(const unsigned char *p, size_t n, int32_t follow, TepMetadat
     else if (info.st_size < 0) error = EOVERFLOW;
     else {
         out->size = (uint64_t)info.st_size;
-        out->modified_secs = (int64_t)info.st_mtim.tv_sec;
-        out->modified_nanos = info.st_mtim.tv_nsec >= 0 && info.st_mtim.tv_nsec < 1000000000L
-            ? (uint32_t)info.st_mtim.tv_nsec : 0u;
+#ifdef __APPLE__
+        struct timespec modified = info.st_mtimespec;
+#else
+        struct timespec modified = info.st_mtim;
+#endif
+        out->modified_secs = (int64_t)modified.tv_sec;
+        out->modified_nanos = modified.tv_nsec >= 0 && modified.tv_nsec < 1000000000L
+            ? (uint32_t)modified.tv_nsec : 0u;
         out->mode = (uint32_t)(info.st_mode & 07777u);
         uint32_t kind = 0;
         if (S_ISREG(info.st_mode)) kind |= 1u;
@@ -660,6 +814,7 @@ int tep_rt_metadata(const unsigned char *p, size_t n, int32_t follow, TepMetadat
     return error;
 }
 
+#ifndef __wasi__
 int tep_rt_set_permissions(const unsigned char *p, size_t n, uint64_t mode) {
     if (mode > 07777u) return EINVAL;
     char *name;
@@ -670,6 +825,7 @@ int tep_rt_set_permissions(const unsigned char *p, size_t n, uint64_t mode) {
     return error;
 }
 
+#endif
 int tep_rt_is_symlink(const unsigned char *p, size_t n, unsigned char *out) {
     *out = 0;
     char *name;
@@ -729,6 +885,7 @@ int tep_rt_set_current_dir(const unsigned char *p, size_t n) {
     return path_op(p, n, chdir);
 }
 
+#ifndef __wasi__
 static int temp_template(const unsigned char *prefix, size_t pn, char **out) {
     if (pn && (memchr(prefix, 0, pn) || memchr(prefix, '/', pn))) return EINVAL;
     const char *dir = getenv("TMPDIR");
@@ -776,12 +933,15 @@ int tep_rt_temp_dir_create(const unsigned char *prefix, size_t pn, TepBuffer *ou
     return error ? finish_bytes(out, 1, error) : 0;
 }
 
+#endif
+#endif
 // Matches LLVM tuple (i64, u64) in check/host.rs.
 typedef struct {
     int64_t secs;
     uint64_t nanos;
 } TepEpoch;
 
+#ifndef _WIN32
 int tep_rt_realtime_epoch(TepEpoch *out) {
     *out = (TepEpoch){0, 0};
     struct timespec ts;
@@ -791,6 +951,7 @@ int tep_rt_realtime_epoch(TepEpoch *out) {
     return 0;
 }
 
+#ifndef __wasi__
 int tep_rt_local_offset(int64_t secs, int64_t *out) {
     *out = 0;
     time_t t = (time_t)secs;
@@ -801,6 +962,20 @@ int tep_rt_local_offset(int64_t secs, int64_t *out) {
     return 0;
 }
 
+#endif
+#if defined(__wasi__) || defined(__APPLE__)
+int tep_rt_random_bytes(size_t len, TepBuffer *out) {
+    if (!tep_rt_buffer(out, len, 1)) return ENOMEM;
+#ifdef __wasi__
+    int err = __wasi_random_get(out->data, len);
+    if (err) return finish_bytes(out, 0, err);
+#else
+    arc4random_buf(out->data, len);
+#endif
+    out->len = len;
+    return 0;
+}
+#else
 static int urandom_fill(unsigned char *buf, size_t len) {
     int fd;
     do { fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
@@ -843,3 +1018,5 @@ int tep_rt_random_bytes(size_t len, TepBuffer *out) {
     if (!error) out->len = len;
     return finish_bytes(out, 0, error);
 }
+#endif
+#endif

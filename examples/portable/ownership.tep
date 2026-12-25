@@ -1,0 +1,33 @@
+# One representation probe and one ownership/dispatch probe for every hosted target.
+trait Measure:
+    fn bytes(&self) -> usize
+
+struct Label:
+    text: String
+
+impl Measure for Label:
+    fn bytes(&self) -> usize:
+        return self.text.len()
+
+enum Reading:
+    Missing
+    Present(usize)
+
+fn inspect(item: &dyn Measure) -> Reading:
+    return Reading.Present(item.bytes())
+
+fn main():
+    let word = size_of(usize)
+    assert(size_of(Label) == word * 3)
+    assert(size_of(Reading) == word * 2)
+    var items: Vec[Box[dyn Measure]] = []
+    let label: Box[dyn Measure] = Box.new(Label(text=String.from("café")))
+    items.push(label)
+    let scale = |n| n * word
+    for item in items:
+        match inspect(&item):
+            case Reading.Present(n):
+                assert(n == 5)
+                print(scale(n))
+            case Reading.Missing:
+                assert(false)

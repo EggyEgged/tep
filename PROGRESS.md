@@ -1,6 +1,6 @@
 # tep implementation status
 
-**2026-12-25 UTC · 0.5.0-dev.1 · edition 1 · x86-64 Linux and emulated bare metal**
+**2026-12-25 UTC · 0.6.0-dev.1 · edition 1 · experimental cross-compilation and WebAssembly**
 
 This is a development checkpoint — **not** a stable release. The language,
 bundled interfaces, and private ABI can still change, and no independent
@@ -12,7 +12,57 @@ longer-term designs. Commit `eb84842` is the 0.3.0-dev.2 baseline,
 `a9a693f` is the 0.3.0-dev.1 checkpoint and
 `63ea455` is the original 0.1.0-dev baseline.
 
-## Verified 0.5.0-dev.1 checkpoint
+## Verified 0.6.0-dev.1 checkpoint
+
+The starting point was `443096e` (0.5.0-dev.1). The driver reports edition 1
+and host `x86_64-pc-linux-gnu`. That is the only native host verified here.
+The [17-target matrix](docs/project/platforms.md) records the exact product,
+runtime, C evidence, runner and limitations for each target. For setup, see
+[cross-compilation](docs/tools/cross-compilation.md) and the
+[validation commands](docs/project/validation.md).
+
+| Check | Observed result |
+| --- | --- |
+| Locked workspace | 181 passed in debug and 181 in release, zero ignored, including seven native FFI tests |
+| Formatting and lint | Rust formatting, Clippy with warnings denied and formatting of new tep sources passed |
+| Native examples | 51 differential matches and 65 sanitizer checks passed |
+| Concurrency | 31 programs passed in both profiles with IR checks, ASan, UBSan and TSan. Three link checks passed |
+| Applications on x86-64 Linux | All 15 packages passed debug, release and sanitized runs. Each suite ran 41 inline tests and the task API integration checks |
+| Frozen scores | Four tests passed, program ran and documentation built |
+| Target probes | Verified LLVM IR, object architecture and exported symbol for all 17 triples. Clang accepted C layout assertions for each target |
+| Linux under QEMU user mode | AArch64, i686, ARMv7 hard float and RV64 passed portable, concurrent and C caller probes. AArch64 also passed all 15 release applications, including the 41 inline tests, 64 HTTP checks, concurrent CRUD, rollback, restart, failure and log checks |
+| Windows and Darwin | Wine ran x64 GNU examples and a C DLL caller. ARM64 GNU Windows and both Darwin architectures linked only. Both MSVC targets linked core DLLs only |
+| WebAssembly | Node passed imports, exports, buffer and trap tests, WASI Preview 1 commands and C probes. Headless Helium rendered the Julia set and received the calculator callback |
+| Saturating byte vector | QEMU executed NEON and RVV variants. Node checked 4,096 Wasm SIMD results |
+| Freestanding | Core archives passed both profiles. QEMU booted six PC images and 14 ARM and RISC-V board cases including panic and optional heap paths |
+
+The cross checks used locally staged Zig 0.15.2, guest glibc 2.41, QEMU
+user mode 10.0.13, Wine 11.23 and Node 26.15.1. The AArch64 application
+driver targeted glibc 2.41 to match the guest SQLite library. Board boots
+used QEMU system emulation. All hardware checks were isolated from physical
+devices. The manual CI workflow was added and its checks exercised locally.
+No remote workflow was dispatched or performance comparison made.
+
+### Next engineering work
+
+1. Run native Windows x64 and ARM64 C clients against MinGW and an installed
+   MSVC CRT. Add a hosted MSVC adapter, asynchronous Winsock operations,
+   verified TLS, child environment and stdin support, and link operations.
+2. Build against an Apple SDK on both architectures. Exercise kqueue
+   cancellation, signals, OpenSSL trust roots, loader behavior and C
+   callbacks on macOS. The current Darwin links use Zig's stubs.
+3. Extend the browser runtime's conversion and arithmetic helpers and
+   diagnose remaining unavailable imports before link. Design Preview 2
+   component bindings separately. Keep explicit directory grants in WASI tests.
+4. Test additional atomic widths, assembly constraints and C aggregate
+   classification with independent C callers. All current targets are
+   little-endian. Add a big-endian test platform before generalizing storage.
+5. Extend exception-frame tests and register preservation before enabling
+   floating-point contexts or additional CPUs. The board demos cover
+   specific traps and devices. Continue the earlier ownership, allocator
+   and cancellation audits below.
+
+## Historical 0.5.0-dev.1 checkpoint
 
 The starting point was `709d791` (0.4.0-dev.1). Rust 1.100.1, Clang/LLVM
 23.1.7 and GCC 16.2.1 built and exercised this tree on x86-64 Linux.
@@ -73,7 +123,7 @@ signature 397233 and feature words 2147491841 and 126614525 in both profiles.
 All images used temporary files and disposable snapshots. Testing did not
 modify the host bootloader, disks, firmware or system configuration.
 
-### Open limits and exact continuation tasks
+### Open limits and continuation tasks at 0.5
 
 1. Extend `borrowck` from direct reference slots to deeper projections and
    nested returned handles. Add join and cancellation stress tests with

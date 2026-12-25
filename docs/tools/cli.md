@@ -6,14 +6,18 @@ The `tep` executable owns the developer workflow. This page sets the target cont
 
 ## Using the experimental driver
 
-The current build supports single files and local packages on x86-64 Linux.
+The verified driver host is x86-64 Linux. Run `tep target list` to discover
+the built-in triples and `tep target info TRIPLE` to inspect an ABI. The
+[cross-compilation guide](cross-compilation.md) explains local registration,
+the C driver, sysroots, runners, repeated `--target` builds and the package
+settings used by documentation and editor diagnostics.
 Use `tep help` and `tep help COMMAND` to check implemented options.
 For core-only board images, pass `--target path/to/board.toml` to `build` or
 `check`. See [freestanding builds](../systems/embedded.md#build-and-boot-the-x86-64-demonstrations).
-Use `--target-cpu x86-64` or `x86-64-v2`, `x86-64-v3`, `x86-64-v4` on
+For x86-64 use `--target-cpu x86-64` or `x86-64-v2`, `x86-64-v3`, `x86-64-v4` on
 `build` or hosted `run` to select a minimum CPU for LLVM code generation.
 Ensure the destination supports all selected instructions and register state.
-This flag does not insert runtime dispatch.
+This flag does not insert runtime dispatch. See [hardware support](../systems/hardware.md) for neon, rv64gcv and simd128.
 In a package, `tep add math --path ../math --requirement '^0.1'` adds a local
 library and `tep remove math` removes it. The path is relative to the invoking
 directory and is recorded relative to the manifest. Resolution precedes both edits.

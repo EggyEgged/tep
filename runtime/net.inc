@@ -1,5 +1,10 @@
-// Linux sockets with monotonic deadlines, reuseaddr, nodelay, and safe close.
+// POSIX and Winsock sockets with monotonic deadlines, reuseaddr, nodelay, and safe close.
 // The tep owners are non-Copy and use UINT64_MAX as the closed sentinel.
+static const uint64_t TEP_CLOSED_FD = UINT64_MAX;
+
+#ifdef _WIN32
+#include "winsock.inc"
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,7 +16,32 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 
-static const uint64_t TEP_CLOSED_FD = UINT64_MAX;
+typedef int TepSocket;
+#define NET_INVALID (-1)
+#define NET_BIND_OPT SO_REUSEADDR
+#define NET_NO_SIGNAL MSG_NOSIGNAL
+#define net_error io_failure
+#define net_errcode(code) (code)
+#define net_poll poll
+#define net_close close
+static TepSocket net_socket_id(uint64_t value) { return (int)value; }
+static uint64_t net_value(TepSocket fd) { return (uint64_t)fd; }
+
+static int tep_socket(int family, int type, int protocol, int nonblocking) {
+#ifdef __APPLE__
+    return darwin_socket(socket(family, type, protocol), nonblocking);
+#else
+    return socket(family, type | SOCK_CLOEXEC | (nonblocking ? SOCK_NONBLOCK : 0), protocol);
+#endif
+}
+
+static int tep_accept(int fd, int nonblocking) {
+#ifdef __APPLE__
+    return darwin_socket(accept(fd, NULL, NULL), nonblocking);
+#else
+    return accept4(fd, NULL, NULL, SOCK_CLOEXEC | (nonblocking ? SOCK_NONBLOCK : 0));
+#endif
+}
 
 static int net_io_error(void) {
     int e = errno ? errno : EIO;
@@ -29,6 +59,8 @@ static int net_now_ms(uint64_t *out) {
     *out = sec * 1000u + ms;
     return 0;
 }
+
+#endif
 
 static int net_deadline_ms(uint64_t ms, uint64_t *deadline) {
     if (!ms) {
@@ -56,32 +88,38 @@ static int net_remaining_ms(uint64_t deadline, int *out_ms) {
     return 0;
 }
 
-static int net_poll_fd(int fd, short events, uint64_t deadline) {
+static int net_poll_fd(TepSocket fd, short events, uint64_t deadline) {
     struct pollfd pfd = {.fd = fd, .events = events, .revents = 0};
     for (;;) {
         int rem;
         int err = net_remaining_ms(deadline, &rem);
         if (err) return err;
-        int rc = poll(&pfd, 1, rem);
+        int rc = net_poll(&pfd, 1, rem);
         if (rc < 0) {
-            if (errno == EINTR) continue;
-            return io_failure();
+            if (net_error() == EINTR) continue;
+            return net_error();
         }
         if (rc == 0) return ETIMEDOUT;
         return 0;
     }
 }
 
+#ifndef _WIN32
 static int net_set_nonblock(int fd, int enabled) {
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) return io_failure();
+    if (flags < 0) return net_error();
     int next = enabled ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
     if (next == flags) return 0;
-    return fcntl(fd, F_SETFL, next) < 0 ? io_failure() : 0;
+    return fcntl(fd, F_SETFL, next) < 0 ? net_error() : 0;
 }
+
+#endif
 
 static int resolve_host(const unsigned char *host, size_t len, uint64_t port,
                         int type, struct addrinfo **addresses) {
+#ifdef _WIN32
+    if (!InitOnceExecuteOnce(&winsock_once, start_winsock, NULL, NULL)) return EIO;
+#endif
     if (port > 65535 || !len) return EINVAL;
     char *name;
     int error = terminated(host, len, &name);
@@ -91,7 +129,11 @@ static int resolve_host(const unsigned char *host, size_t len, uint64_t port,
     struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = type,
                              .ai_flags = AI_NUMERICSERV};
     int rc = getaddrinfo(name, service, &hints, addresses);
-    if (rc) error = rc == EAI_SYSTEM ? io_failure() : EADDRNOTAVAIL;
+#ifdef _WIN32
+    if (rc) error = EADDRNOTAVAIL;
+#else
+    if (rc) error = rc == EAI_SYSTEM ? net_error() : EADDRNOTAVAIL;
+#endif
     free(name);
     return error;
 }
@@ -103,29 +145,29 @@ static int open_socket(const unsigned char *host, size_t len, uint64_t port,
     if (error) return error;
     error = EADDRNOTAVAIL;
     for (struct addrinfo *a = addresses; a; a = a->ai_next) {
-        int fd = socket(a->ai_family, type | SOCK_CLOEXEC, a->ai_protocol);
-        if (fd < 0) { error = io_failure(); continue; }
+        TepSocket fd = tep_socket(a->ai_family, type, a->ai_protocol, 0);
+        if (fd == NET_INVALID) { error = net_error(); continue; }
         if (server && type == SOCK_STREAM) {
             int reuse = 1;
-            if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse)) {
-                error = io_failure();
-                close(fd);
+            if (setsockopt(fd, SOL_SOCKET, NET_BIND_OPT, (const void *)&reuse, sizeof reuse)) {
+                error = net_error();
+                net_close(fd);
                 continue;
             }
         }
         int rc = server ? bind(fd, a->ai_addr, a->ai_addrlen)
                         : connect(fd, a->ai_addr, a->ai_addrlen);
         if (!rc && server && type == SOCK_STREAM) rc = listen(fd, 128);
-        if (!rc) { *out = (uint64_t)fd; error = 0; break; }
-        error = io_failure();
-        close(fd);
+        if (!rc) { *out = net_value(fd); error = 0; break; }
+        error = net_error();
+        net_close(fd);
     }
     freeaddrinfo(addresses);
     return error;
 }
 
 static int connect_tcp_deadline(const unsigned char *host, size_t len, uint64_t port,
-                                uint64_t deadline, int keep_nonblock, int *out_fd) {
+                                uint64_t deadline, int keep_nonblock, TepSocket *out_fd) {
     struct addrinfo *addresses;
     int error = resolve_host(host, len, port, SOCK_STREAM, &addresses);
     if (error) return error;
@@ -136,19 +178,19 @@ static int connect_tcp_deadline(const unsigned char *host, size_t len, uint64_t 
             int derr = net_remaining_ms(deadline, &rem);
             if (derr) { error = derr; break; }
         }
-        int fd = socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, a->ai_protocol);
-        if (fd < 0) { error = io_failure(); continue; }
+        TepSocket fd = tep_socket(a->ai_family, SOCK_STREAM, a->ai_protocol, 1);
+        if (fd == NET_INVALID) { error = net_error(); continue; }
         int rc = connect(fd, a->ai_addr, a->ai_addrlen);
-        if (rc < 0 && errno == EINPROGRESS) {
+        if (rc < 0 && net_error() == EINPROGRESS) {
             error = net_poll_fd(fd, POLLOUT, deadline);
             if (!error) {
                 int so_err = 0;
                 socklen_t slen = sizeof so_err;
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen)) error = io_failure();
-                else error = so_err;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (void *)&so_err, &slen)) error = net_error();
+                else error = so_err ? net_errcode(so_err) : 0;
             }
         } else if (rc < 0) {
-            error = io_failure();
+            error = net_error();
         } else {
             error = 0;
         }
@@ -157,7 +199,7 @@ static int connect_tcp_deadline(const unsigned char *host, size_t len, uint64_t 
             *out_fd = fd;
             break;
         }
-        close(fd);
+        net_close(fd);
         if (error == ETIMEDOUT) break;
     }
     freeaddrinfo(addresses);
@@ -171,11 +213,11 @@ static int format_sockaddr(const struct sockaddr_storage *addr, int with_port,
     int is_v6 = 0;
     if (addr->ss_family == AF_INET) {
         const struct sockaddr_in *in = (const struct sockaddr_in *)addr;
-        if (!inet_ntop(AF_INET, &in->sin_addr, ip, sizeof ip)) return io_failure();
+        if (!inet_ntop(AF_INET, &in->sin_addr, ip, sizeof ip)) return net_error();
         port = ntohs(in->sin_port);
     } else if (addr->ss_family == AF_INET6) {
         const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)addr;
-        if (!inet_ntop(AF_INET6, &in6->sin6_addr, ip, sizeof ip)) return io_failure();
+        if (!inet_ntop(AF_INET6, &in6->sin6_addr, ip, sizeof ip)) return net_error();
         port = ntohs(in6->sin6_port);
         is_v6 = 1;
     } else {
@@ -192,8 +234,13 @@ static int format_sockaddr(const struct sockaddr_storage *addr, int with_port,
 
 static int set_sock_timeval(uint64_t fd, int opt, uint64_t ms) {
     if (fd == TEP_CLOSED_FD) return EBADF;
+#ifdef _WIN32
+    if (ms > UINT32_MAX) return EOVERFLOW;
+    DWORD t = (DWORD)ms;
+#else
     struct timeval t = {(time_t)(ms / 1000u), (suseconds_t)((ms % 1000u) * 1000u)};
-    return setsockopt((int)fd, SOL_SOCKET, opt, &t, sizeof t) ? io_failure() : 0;
+#endif
+    return setsockopt(net_socket_id(fd), SOL_SOCKET, opt, (const void *)&t, sizeof t) ? net_error() : 0;
 }
 
 int tep_rt_listen(const unsigned char *p, size_t n, uint64_t port, uint64_t *out) {
@@ -207,10 +254,10 @@ int tep_rt_connect_timeout(const unsigned char *p, size_t n, uint64_t port,
     uint64_t deadline;
     int err = net_deadline_ms(ms, &deadline);
     if (err) return err;
-    int fd = -1;
+    TepSocket fd = NET_INVALID;
     err = connect_tcp_deadline(p, n, port, deadline, 0, &fd);
     if (err) return err;
-    *out = (uint64_t)fd;
+    *out = net_value(fd);
     return 0;
 }
 int tep_rt_udp(const unsigned char *p, size_t n, uint64_t port, uint64_t *out) {
@@ -220,7 +267,7 @@ int tep_rt_port(uint64_t fd, uint64_t *out) {
     if (fd == TEP_CLOSED_FD) return EBADF;
     struct sockaddr_storage addr;
     socklen_t len = sizeof addr;
-    if (getsockname((int)fd, (struct sockaddr *)&addr, &len)) return io_failure();
+    if (getsockname(net_socket_id(fd), (struct sockaddr *)&addr, &len)) return net_error();
     if (addr.ss_family == AF_INET) *out = ntohs(((struct sockaddr_in *)&addr)->sin_port);
     else if (addr.ss_family == AF_INET6) *out = ntohs(((struct sockaddr_in6 *)&addr)->sin6_port);
     else return EAFNOSUPPORT;
@@ -231,7 +278,7 @@ int tep_rt_local_addr(uint64_t fd, TepBuffer *out) {
     if (fd == TEP_CLOSED_FD) return EBADF;
     struct sockaddr_storage addr;
     socklen_t len = sizeof addr;
-    if (getsockname((int)fd, (struct sockaddr *)&addr, &len)) return io_failure();
+    if (getsockname(net_socket_id(fd), (struct sockaddr *)&addr, &len)) return net_error();
     return format_sockaddr(&addr, 1, out, NULL);
 }
 int tep_rt_peer_addr(uint64_t fd, TepBuffer *out) {
@@ -239,29 +286,32 @@ int tep_rt_peer_addr(uint64_t fd, TepBuffer *out) {
     if (fd == TEP_CLOSED_FD) return EBADF;
     struct sockaddr_storage addr;
     socklen_t len = sizeof addr;
-    if (getpeername((int)fd, (struct sockaddr *)&addr, &len)) return io_failure();
+    if (getpeername(net_socket_id(fd), (struct sockaddr *)&addr, &len)) return net_error();
     return format_sockaddr(&addr, 1, out, NULL);
 }
 int tep_rt_close(uint64_t fd) {
     if (fd == TEP_CLOSED_FD) return 0;
-    return close((int)fd) ? io_failure() : 0;
+#ifdef _WIN32
+    if (!(fd & NET_TAG)) return _close((int)fd) ? io_failure() : 0;
+#endif
+    return net_close(net_socket_id(fd)) ? net_error() : 0;
 }
 int tep_rt_shutdown(uint64_t fd) {
     if (fd == TEP_CLOSED_FD) return EBADF;
-    return shutdown((int)fd, SHUT_RDWR) ? io_failure() : 0;
+    return shutdown(net_socket_id(fd), SHUT_RDWR) ? net_error() : 0;
 }
 int tep_rt_shutdown_how(uint64_t fd, uint64_t how) {
     if (fd == TEP_CLOSED_FD) return EBADF;
     int mode = how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : how == 2 ? SHUT_RDWR : -1;
     if (mode < 0) return EINVAL;
-    return shutdown((int)fd, mode) ? io_failure() : 0;
+    return shutdown(net_socket_id(fd), mode) ? net_error() : 0;
 }
 int tep_rt_accept(uint64_t fd, uint64_t *out) {
     if (fd == TEP_CLOSED_FD) return EBADF;
-    int child;
-    do { child = accept4((int)fd, NULL, NULL, SOCK_CLOEXEC); } while (child < 0 && errno == EINTR);
-    if (child < 0) return net_io_error();
-    *out = (uint64_t)child;
+    TepSocket child;
+    do { child = tep_accept(net_socket_id(fd), 0); } while (child == NET_INVALID && net_error() == EINTR);
+    if (child == NET_INVALID) return net_io_error();
+    *out = net_value(child);
     return 0;
 }
 int tep_rt_timeout(uint64_t fd, uint64_t ms) {
@@ -277,7 +327,7 @@ int tep_rt_write_timeout(uint64_t fd, uint64_t ms) {
 int tep_rt_nodelay(uint64_t fd, uint64_t enabled) {
     if (fd == TEP_CLOSED_FD) return EBADF;
     int flag = enabled ? 1 : 0;
-    return setsockopt((int)fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof flag) ? io_failure() : 0;
+    return setsockopt(net_socket_id(fd), IPPROTO_TCP, TCP_NODELAY, (const void *)&flag, sizeof flag) ? net_error() : 0;
 }
 int tep_rt_net_now_ms(uint64_t *out) {
     return net_now_ms(out);
@@ -285,8 +335,9 @@ int tep_rt_net_now_ms(uint64_t *out) {
 int tep_rt_send(uint64_t fd, const unsigned char *data, size_t n) {
     if (fd == TEP_CLOSED_FD) return EBADF;
     while (n) {
-        ssize_t k = send((int)fd, data, n, MSG_NOSIGNAL);
-        if (k < 0 && errno == EINTR) continue;
+        size_t chunk = n > INT_MAX ? INT_MAX : n;
+        ssize_t k = send(net_socket_id(fd), (const void *)data, chunk, NET_NO_SIGNAL);
+        if (k < 0 && net_error() == EINTR) continue;
         if (k <= 0) return k ? net_io_error() : EPIPE;
         data += k;
         n -= (size_t)k;
@@ -297,13 +348,14 @@ int tep_rt_send_to(uint64_t fd, const unsigned char *data, size_t n,
                    const unsigned char *host, size_t len, uint64_t port) {
     if (fd == TEP_CLOSED_FD) return EBADF;
     struct addrinfo *addresses;
+    if (n > INT_MAX) return EMSGSIZE;
     int error = resolve_host(host, len, port, SOCK_DGRAM, &addresses);
     if (error) return error;
     error = EADDRNOTAVAIL;
     for (struct addrinfo *a = addresses; a; a = a->ai_next) {
         ssize_t k;
-        do { k = sendto((int)fd, data, n, MSG_NOSIGNAL, a->ai_addr, a->ai_addrlen); }
-        while (k < 0 && errno == EINTR);
+        do { k = sendto(net_socket_id(fd), (const void *)data, n, NET_NO_SIGNAL, a->ai_addr, a->ai_addrlen); }
+        while (k < 0 && net_error() == EINTR);
         if (k >= 0) { error = (size_t)k == n ? 0 : EIO; break; }
         error = net_io_error();
     }
@@ -311,13 +363,37 @@ int tep_rt_send_to(uint64_t fd, const unsigned char *data, size_t n,
     return error;
 }
 
-static int receive(uint64_t fd, size_t limit, int flags, TepBuffer *out) {
+// The receive buffer is exactly the caller's capacity. POSIX recvmsg reports
+// truncation as an output flag even on kernels without Linux's MSG_TRUNC
+// input extension. Winsock reports WSAEMSGSIZE for oversized datagrams.
+static ssize_t read_datagram(TepSocket fd, unsigned char *buf, size_t cap, int flags,
+                             struct sockaddr_storage *peer) {
+#ifdef _WIN32
+    socklen_t n = sizeof(*peer);
+    return recvfrom(fd, (char *)buf, (int)cap, flags, (struct sockaddr *)peer, peer ? &n : NULL);
+#else
+    struct iovec span = {.iov_base = buf, .iov_len = cap};
+    struct msghdr msg = {.msg_name = peer, .msg_namelen = peer ? sizeof(*peer) : 0,
+                         .msg_iov = &span, .msg_iovlen = 1};
+    ssize_t n = recvmsg(fd, &msg, flags);
+    if (n >= 0 && (msg.msg_flags & MSG_TRUNC)) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    return n;
+#endif
+}
+
+static int receive(uint64_t fd, size_t limit, int datagram, TepBuffer *out) {
     tep_rt_buffer(out, 0, 1);
     if (fd == TEP_CLOSED_FD) return EBADF;
     if (!limit || limit > 16777216) return EINVAL;
     if (!grow(out, limit, 1)) return ENOMEM;
     ssize_t n;
-    do { n = recv((int)fd, out->data, limit, flags); } while (n < 0 && errno == EINTR);
+    do {
+        n = datagram ? read_datagram(net_socket_id(fd), out->data, limit, 0, NULL)
+                     : recv(net_socket_id(fd), (void *)out->data, limit, 0);
+    } while (n < 0 && net_error() == EINTR);
     if (n < 0) return finish_bytes(out, 0, net_io_error());
     if ((size_t)n > limit) return finish_bytes(out, 0, EMSGSIZE);
     out->len = (size_t)n;
@@ -327,7 +403,7 @@ int tep_rt_receive(uint64_t fd, size_t limit, TepBuffer *out) {
     return receive(fd, limit, 0, out);
 }
 int tep_rt_datagram(uint64_t fd, size_t limit, TepBuffer *out) {
-    return receive(fd, limit, MSG_TRUNC, out);
+    return receive(fd, limit, 1, out);
 }
 
 // Matches the LLVM tuple (Vec[u8], String, u64) in check/host_net.rs.
@@ -356,12 +432,10 @@ int tep_rt_datagram_from(uint64_t fd, size_t limit, TepDatagram *out) {
     if (!limit || limit > 16777216) return EINVAL;
     if (!grow(&out->data, limit, 1)) return ENOMEM;
     struct sockaddr_storage ss;
-    socklen_t slen = sizeof ss;
     ssize_t n;
     do {
-        slen = sizeof ss;
-        n = recvfrom((int)fd, out->data.data, limit, MSG_TRUNC, (struct sockaddr *)&ss, &slen);
-    } while (n < 0 && errno == EINTR);
+        n = read_datagram(net_socket_id(fd), out->data.data, limit, 0, &ss);
+    } while (n < 0 && net_error() == EINTR);
     if (n < 0) return finish_datagram(out, net_io_error());
     if ((size_t)n > limit) return finish_datagram(out, EMSGSIZE);
     out->data.len = (size_t)n;
@@ -380,11 +454,11 @@ static int headers_impl(uint64_t fd, size_t limit, uint64_t deadline, TepBuffer 
         size_t want = limit - out->len;
         if (want > sizeof peek) want = sizeof peek;
         if (deadline != UINT64_MAX) {
-            int perr = net_poll_fd((int)fd, POLLIN, deadline);
+            int perr = net_poll_fd(net_socket_id(fd), POLLIN, deadline);
             if (perr) return finish_bytes(out, 0, perr);
         }
         ssize_t n;
-        do { n = recv((int)fd, peek, want, MSG_PEEK); } while (n < 0 && errno == EINTR);
+        do { n = recv(net_socket_id(fd), (void *)(peek), want, MSG_PEEK); } while (n < 0 && net_error() == EINTR);
         if (n <= 0) return finish_bytes(out, 0, n ? net_io_error() : ECONNRESET);
         size_t tail_len = out->len < 3 ? out->len : 3;
         unsigned char tail[3];
@@ -406,11 +480,11 @@ static int headers_impl(uint64_t fd, size_t limit, uint64_t deadline, TepBuffer 
         size_t got = 0;
         while (got < consume) {
             if (deadline != UINT64_MAX) {
-                int perr = net_poll_fd((int)fd, POLLIN, deadline);
+                int perr = net_poll_fd(net_socket_id(fd), POLLIN, deadline);
                 if (perr) return finish_bytes(out, 0, perr);
             }
-            ssize_t k = recv((int)fd, out->data + out->len + got, consume - got, 0);
-            if (k < 0 && errno == EINTR) continue;
+            ssize_t k = recv(net_socket_id(fd), (void *)(out->data + out->len + got), consume - got, 0);
+            if (k < 0 && net_error() == EINTR) continue;
             if (k <= 0) return finish_bytes(out, 0, k ? net_io_error() : ECONNRESET);
             got += (size_t)k;
         }

@@ -147,7 +147,9 @@ static int tep_chan_cond_init_monotonic(pthread_cond_t *cv) {
     pthread_condattr_t attr;
     int rc = pthread_condattr_init(&attr);
     if (rc != 0) return rc;
+#if !defined(__APPLE__) && !defined(_WIN32)
     rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
     if (rc == 0) rc = pthread_cond_init(cv, &attr);
     pthread_condattr_destroy(&attr);
     return rc;
@@ -215,7 +217,8 @@ static void *tep_chan_alloc_aligned(size_t bytes, size_t align) {
         if (bytes > SIZE_MAX - add) return NULL;
         padded = bytes + add;
     }
-    return aligned_alloc(a, padded);
+    void *slot = NULL;
+    return posix_memalign(&slot, a, padded) ? NULL : slot;
 }
 
 static void tep_rdv_push(TepRdvNode **head, TepRdvNode **tail, TepRdvNode *n) {
@@ -480,7 +483,7 @@ static int tep_chan_rdv_send_impl(
     int timed_out = 0;
     while (!node.matched && ch->receivers > 0) {
         if (deadline_ready) {
-            int rc = pthread_cond_timedwait(&node.cv, &ch->mu, &deadline);
+            int rc = tep_cond_wait_until(&node.cv, &ch->mu, &deadline);
             if (rc == ETIMEDOUT) {
                 timed_out = 1;
                 break;
@@ -567,7 +570,7 @@ static int tep_chan_rdv_recv_impl(
     int timed_out = 0;
     while (!node.matched && ch->senders > 0) {
         if (deadline_ready) {
-            int rc = pthread_cond_timedwait(&node.cv, &ch->mu, &deadline);
+            int rc = tep_cond_wait_until(&node.cv, &ch->mu, &deadline);
             if (rc == ETIMEDOUT) {
                 timed_out = 1;
                 break;
@@ -631,7 +634,7 @@ static int tep_chan_send_impl(
             int timed_out = 0;
             while (ch->receivers > 0 && ch->len == ch->cap) {
                 if (have_deadline) {
-                    int rc = pthread_cond_timedwait(&ch->not_full, &ch->mu, &deadline);
+                    int rc = tep_cond_wait_until(&ch->not_full, &ch->mu, &deadline);
                     if (rc == ETIMEDOUT) {
                         timed_out = 1;
                         break;
@@ -708,7 +711,7 @@ static int tep_chan_recv_impl(
         int timed_out = 0;
         while (ch->len == 0 && ch->senders > 0) {
             if (have_deadline) {
-                int rc = pthread_cond_timedwait(&ch->not_empty, &ch->mu, &deadline);
+                int rc = tep_cond_wait_until(&ch->not_empty, &ch->mu, &deadline);
                 if (rc == ETIMEDOUT) {
                     timed_out = 1;
                     break;
@@ -903,7 +906,7 @@ static int tep_oneshot_recv_impl(
         int timed_out = 0;
         while (!os->has_value && !os->recv_taken && os->sender_alive) {
             if (have_deadline) {
-                int rc = pthread_cond_timedwait(&os->cv, &os->mu, &deadline);
+                int rc = tep_cond_wait_until(&os->cv, &os->mu, &deadline);
                 if (rc == ETIMEDOUT) {
                     timed_out = 1;
                     break;
@@ -1115,7 +1118,7 @@ static int tep_select_wait(
         pthread_mutex_lock(&st.mu);
         while (!st.notified) {
             if (has_deadline) {
-                int rc = pthread_cond_timedwait(&st.cv, &st.mu, &deadline);
+                int rc = tep_cond_wait_until(&st.cv, &st.mu, &deadline);
                 if (rc == ETIMEDOUT) {
                     timed_out = 1;
                     break;

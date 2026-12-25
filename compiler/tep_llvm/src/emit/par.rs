@@ -50,8 +50,9 @@ fn par_const_fn(body: &Body, id: Local) -> Option<String> {
 
 impl Emitter<'_> {
     fn par_align_of(&self, t: &Ty) -> String {
+        let word = self.word();
         let ty = self.ty(t);
-        format!("ptrtoint (ptr getelementptr ({{ i8, {ty} }}, ptr null, i32 0, i32 1) to i64)")
+        format!("ptrtoint (ptr getelementptr ({{ i8, {ty} }}, ptr null, i32 0, i32 1) to {word})")
     }
 
     fn par_env_ptr(&self, f_local: Local, f_ty: &Ty) -> String {
@@ -204,6 +205,7 @@ impl Emitter<'_> {
     }
 
     fn par_emit_range_trampoline(&mut self, f_ty: &Ty) -> Result<String> {
+        let word = self.word();
         let idx = self.par_trampoline_count("define internal void @tep.__par_range_trampoline.");
         let sym = format!("@tep.__par_range_trampoline.{idx}");
 
@@ -213,24 +215,24 @@ impl Emitter<'_> {
         self.next = 0;
 
         self.line(format!(
-            "define internal void {sym}(ptr %env, i64 %start, i64 %end) {{"
+            "define internal void {sym}(ptr %env, {word} %start, {word} %end) {{"
         ));
         self.line("entry:");
         let stack = self.code.len();
         self.line("  br label %loop");
         self.line("loop:");
-        let i = self.reg("phi i64 [ %start, %entry ], [ %next, %body ]");
-        let cond = self.reg(format!("icmp ult i64 {i}, %end"));
+        let i = self.reg(format!("phi {word} [ %start, %entry ], [ %next, %body ]"));
+        let cond = self.reg(format!("icmp ult {word} {i}, %end"));
         self.line(format!("  br i1 {cond}, label %body, label %exit"));
         self.line("body:");
-        let args = vec![format!("i64 {i}")];
+        let args = vec![format!("{word} {i}")];
         if let Err(e) = self.par_emit_call(f_ty, "%env", &args, &Ty::Unit, false) {
             self.code = saved_code;
             self.scratch = saved_scratch;
             self.next = saved_next;
             return Err(e);
         }
-        self.line(format!("  %next = add i64 {i}, 1"));
+        self.line(format!("  %next = add {word} {i}, 1"));
         self.line("  br label %loop");
         self.line("exit:");
         self.line("  ret void");
@@ -245,6 +247,7 @@ impl Emitter<'_> {
     }
 
     fn par_emit_chunks_mut_trampoline(&mut self, f_ty: &Ty, elem_ty: &Ty) -> Result<String> {
+        let word = self.word();
         let idx = self.par_trampoline_count("define internal void @tep.__par_cmut_trampoline.");
         let sym = format!("@tep.__par_cmut_trampoline.{idx}");
 
@@ -253,33 +256,33 @@ impl Emitter<'_> {
         let saved_next = self.next;
         self.next = 0;
 
-        let env_ty = "{ ptr, i64, i64, ptr }";
+        let env_ty = &format!("{{ ptr, {word}, {word}, ptr }}");
         let elem_ll = self.ty(elem_ty);
         self.line(format!(
-            "define internal void {sym}(ptr %env, i64 %chunk_idx) {{"
+            "define internal void {sym}(ptr %env, {word} %chunk_idx) {{"
         ));
         self.line("entry:");
         let stack = self.code.len();
         let data_p = self.reg(format!("getelementptr {env_ty}, ptr %env, i32 0, i32 0"));
         let data = self.reg(format!("load ptr, ptr {data_p}"));
         let len_p = self.reg(format!("getelementptr {env_ty}, ptr %env, i32 0, i32 1"));
-        let len = self.reg(format!("load i64, ptr {len_p}"));
+        let len = self.reg(format!("load {word}, ptr {len_p}"));
         let csz_p = self.reg(format!("getelementptr {env_ty}, ptr %env, i32 0, i32 2"));
-        let csz = self.reg(format!("load i64, ptr {csz_p}"));
+        let csz = self.reg(format!("load {word}, ptr {csz_p}"));
         let fenv_p = self.reg(format!("getelementptr {env_ty}, ptr %env, i32 0, i32 3"));
         let fenv = self.reg(format!("load ptr, ptr {fenv_p}"));
-        let lo = self.reg(format!("mul i64 %chunk_idx, {csz}"));
-        let rem = self.reg(format!("sub i64 {len}, {lo}"));
-        let fits = self.reg(format!("icmp ult i64 {rem}, {csz}"));
-        let clen = self.reg(format!("select i1 {fits}, i64 {rem}, i64 {csz}"));
-        let ptr = self.reg(format!("getelementptr {elem_ll}, ptr {data}, i64 {lo}"));
+        let lo = self.reg(format!("mul {word} %chunk_idx, {csz}"));
+        let rem = self.reg(format!("sub {word} {len}, {lo}"));
+        let fits = self.reg(format!("icmp ult {word} {rem}, {csz}"));
+        let clen = self.reg(format!("select i1 {fits}, {word} {rem}, {word} {csz}"));
+        let ptr = self.reg(format!("getelementptr {elem_ll}, ptr {data}, {word} {lo}"));
         let slice0 = self.reg(format!(
-            "insertvalue {{ ptr, i64 }} zeroinitializer, ptr {ptr}, 0"
+            "insertvalue {{ ptr, {word} }} zeroinitializer, ptr {ptr}, 0"
         ));
         let slice = self.reg(format!(
-            "insertvalue {{ ptr, i64 }} {slice0}, i64 {clen}, 1"
+            "insertvalue {{ ptr, {word} }} {slice0}, {word} {clen}, 1"
         ));
-        let call_args = vec![format!("{{ ptr, i64 }} {slice}")];
+        let call_args = vec![format!("{{ ptr, {word} }} {slice}")];
         if let Err(e) = self.par_emit_call(f_ty, &fenv, &call_args, &Ty::Unit, false) {
             self.code = saved_code;
             self.scratch = saved_scratch;
@@ -298,7 +301,10 @@ impl Emitter<'_> {
     }
 
     fn par_emit_less_trampoline(&mut self, f_ty: &Ty) -> Result<String> {
-        let idx = self.par_trampoline_count("define internal i32 @tep.__par_less_trampoline.");
+        let int_result = self.runtime_result("i32");
+        let idx = self.par_trampoline_count(&format!(
+            "define internal {int_result} @tep.__par_less_trampoline."
+        ));
         let sym = format!("@tep.__par_less_trampoline.{idx}");
 
         let saved_code = std::mem::take(&mut self.code);
@@ -307,7 +313,7 @@ impl Emitter<'_> {
         self.next = 0;
 
         self.line(format!(
-            "define internal i32 {sym}(ptr %a, ptr %b, ptr %env) {{"
+            "define internal {int_result} {sym}(ptr %a, ptr %b, ptr %env) {{"
         ));
         self.line("entry:");
         let stack = self.code.len();
@@ -334,17 +340,23 @@ impl Emitter<'_> {
     }
 
     fn par_emit_ord_trampoline(&mut self, less_sym: &str) -> String {
-        let idx = self.par_trampoline_count("define internal i32 @tep.__par_ord_trampoline.");
+        let int_result = self.runtime_result("i32");
+        let idx = self.par_trampoline_count(&format!(
+            "define internal {int_result} @tep.__par_ord_trampoline."
+        ));
         let sym = format!("@tep.__par_ord_trampoline.{idx}");
         let def = format!(
-            "define internal i32 {sym}(ptr %a, ptr %b, ptr %env) {{\nentry:\n  %r = call i1 @tep.{less_sym}(ptr %a, ptr %b)\n  %z = zext i1 %r to i32\n  ret i32 %z\n}}\n"
+            "define internal {int_result} {sym}(ptr %a, ptr %b, ptr %env) {{\nentry:\n  %r = call i1 @tep.{less_sym}(ptr %a, ptr %b)\n  %z = zext i1 %r to i32\n  ret i32 %z\n}}\n"
         );
         self.decls.insert(def);
         sym
     }
 
     fn par_emit_prim_less_trampoline(&mut self, elem_ty: &Ty) -> Result<String> {
-        let idx = self.par_trampoline_count("define internal i32 @tep.__par_prim_trampoline.");
+        let int_result = self.runtime_result("i32");
+        let idx = self.par_trampoline_count(&format!(
+            "define internal {int_result} @tep.__par_prim_trampoline."
+        ));
         let sym = format!("@tep.__par_prim_trampoline.{idx}");
         let elem_ll = self.ty(elem_ty);
         let cmp_op = match elem_ty {
@@ -354,7 +366,7 @@ impl Emitter<'_> {
             other => bail!("parallel sort primitive comparator unsupported for {other}"),
         };
         let def = format!(
-            "define internal i32 {sym}(ptr %a, ptr %b, ptr %env) {{\nentry:\n  %va = load {elem_ll}, ptr %a\n  %vb = load {elem_ll}, ptr %b\n  %c = {cmp_op} {elem_ll} %va, %vb\n  %z = zext i1 %c to i32\n  ret i32 %z\n}}\n"
+            "define internal {int_result} {sym}(ptr %a, ptr %b, ptr %env) {{\nentry:\n  %va = load {elem_ll}, ptr %a\n  %vb = load {elem_ll}, ptr %b\n  %c = {cmp_op} {elem_ll} %va, %vb\n  %z = zext i1 %c to i32\n  ret i32 %z\n}}\n"
         );
         self.decls.insert(def);
         Ok(sym)
@@ -371,6 +383,7 @@ impl Emitter<'_> {
         has_cancel: bool,
         span: Span,
     ) -> String {
+        let word = self.word();
         let idx = self.par_trampoline_count("define internal void @tep.__par_chunk_trampoline.");
         let sym = format!("@tep.__par_chunk_trampoline.{idx}");
 
@@ -380,13 +393,13 @@ impl Emitter<'_> {
         self.next = 0;
 
         // Env layout: { data_ptr, total_len, ctx_ptr, chunk_size, acc_arr_ptr, cancel_ptr }
-        let env_ty = "{ ptr, i64, ptr, i64, ptr, ptr }";
+        let env_ty = &format!("{{ ptr, {word}, ptr, {word}, ptr, ptr }}");
         let elem_ll = self.ty(elem_ty);
         let acc_ll = self.ty(acc_ty);
         let has_acc = *acc_ty != Ty::Unit && *acc_ty != Ty::Never;
 
         self.line(format!(
-            "define internal void {sym}(ptr %env, i64 %chunk_idx) {{"
+            "define internal void {sym}(ptr %env, {word} %chunk_idx) {{"
         ));
         self.line("entry:");
         let stack = self.code.len();
@@ -394,21 +407,23 @@ impl Emitter<'_> {
         let data_p = self.reg(format!("getelementptr {env_ty}, ptr %env, i32 0, i32 0"));
         let data = self.reg(format!("load ptr, ptr {data_p}"));
         let len_p = self.reg(format!("getelementptr {env_ty}, ptr %env, i32 0, i32 1"));
-        let total_len = self.reg(format!("load i64, ptr {len_p}"));
+        let total_len = self.reg(format!("load {word}, ptr {len_p}"));
         let ctx_p = self.reg(format!("getelementptr {env_ty}, ptr %env, i32 0, i32 2"));
         let ctx_ptr = self.reg(format!("load ptr, ptr {ctx_p}"));
         let csz_p = self.reg(format!("getelementptr {env_ty}, ptr %env, i32 0, i32 3"));
-        let chunk_size = self.reg(format!("load i64, ptr {csz_p}"));
+        let chunk_size = self.reg(format!("load {word}, ptr {csz_p}"));
         let acc_p = self.reg(format!("getelementptr {env_ty}, ptr %env, i32 0, i32 4"));
         let acc_arr = self.reg(format!("load ptr, ptr {acc_p}"));
         let cancel_p = self.reg(format!("getelementptr {env_ty}, ptr %env, i32 0, i32 5"));
         let cancel_ptr = self.reg(format!("load ptr, ptr {cancel_p}"));
 
-        let lo = self.reg(format!("mul i64 %chunk_idx, {chunk_size}"));
-        let rem = self.reg(format!("sub i64 {total_len}, {lo}"));
-        let fits = self.reg(format!("icmp ult i64 {rem}, {chunk_size}"));
-        let clen = self.reg(format!("select i1 {fits}, i64 {rem}, i64 {chunk_size}"));
-        let elem_ptr = self.reg(format!("getelementptr {elem_ll}, ptr {data}, i64 {lo}"));
+        let lo = self.reg(format!("mul {word} %chunk_idx, {chunk_size}"));
+        let rem = self.reg(format!("sub {word} {total_len}, {lo}"));
+        let fits = self.reg(format!("icmp ult {word} {rem}, {chunk_size}"));
+        let clen = self.reg(format!(
+            "select i1 {fits}, {word} {rem}, {word} {chunk_size}"
+        ));
+        let elem_ptr = self.reg(format!("getelementptr {elem_ll}, ptr {data}, {word} {lo}"));
 
         if has_cancel {
             let flag = self.reg(format!(
@@ -424,7 +439,7 @@ impl Emitter<'_> {
             }
             if has_acc {
                 let slot = self.reg(format!(
-                    "getelementptr {acc_ll}, ptr {acc_arr}, i64 %chunk_idx"
+                    "getelementptr {acc_ll}, ptr {acc_arr}, {word} %chunk_idx"
                 ));
                 let empty_val = match term_kind {
                     PAR_TERM_ALL => "true",
@@ -445,21 +460,23 @@ impl Emitter<'_> {
             self.append(&vec_slot, &elem_ptr, &clen, &elem_stride, span);
             let chunk_vec = self.reg(format!("load {vec_ll}, ptr {vec_slot}"));
             self.reg(format!(
-                "call {acc_ll} @tep.{chunk_sym}({vec_ll} {chunk_vec}, i64 {lo}, ptr {ctx_ptr})"
+                "call {acc_ll} @tep.{chunk_sym}({vec_ll} {chunk_vec}, {word} {lo}, ptr {ctx_ptr})"
             ))
         } else {
             let s0 = self.reg(format!(
-                "insertvalue {{ ptr, i64 }} zeroinitializer, ptr {elem_ptr}, 0"
+                "insertvalue {{ ptr, {word} }} zeroinitializer, ptr {elem_ptr}, 0"
             ));
-            let slice = self.reg(format!("insertvalue {{ ptr, i64 }} {s0}, i64 {clen}, 1"));
+            let slice = self.reg(format!(
+                "insertvalue {{ ptr, {word} }} {s0}, {word} {clen}, 1"
+            ));
             self.reg(format!(
-                "call {acc_ll} @tep.{chunk_sym}({{ ptr, i64 }} {slice}, i64 {lo}, ptr {ctx_ptr})"
+                "call {acc_ll} @tep.{chunk_sym}({{ ptr, {word} }} {slice}, {word} {lo}, ptr {ctx_ptr})"
             ))
         };
 
         if has_acc {
             let slot = self.reg(format!(
-                "getelementptr {acc_ll}, ptr {acc_arr}, i64 %chunk_idx"
+                "getelementptr {acc_ll}, ptr {acc_arr}, {word} %chunk_idx"
             ));
             self.line(format!("  store {acc_ll} {acc_val}, ptr {slot}"));
         }
@@ -555,6 +572,7 @@ impl Emitter<'_> {
         args: &[Local],
         span: Span,
     ) -> Result<String> {
+        let word = self.word();
         let src_local = args[0];
         let chunk_sz_local = args[1];
         let ctx_local = args[2];
@@ -586,43 +604,43 @@ impl Emitter<'_> {
 
         let (chunk_size, num_chunks) = if src_kind == PAR_SRC_CHUNKS_MUT {
             let csz = self.load(body, chunk_sz_local);
-            let bad = self.reg(format!("icmp eq i64 {csz}, 0"));
+            let bad = self.reg(format!("icmp eq {word} {csz}, 0"));
             self.guard(&bad, span, "chunk size must be greater than zero");
-            let is_empty = self.reg(format!("icmp eq i64 {total_len}, 0"));
+            let is_empty = self.reg(format!("icmp eq {word} {total_len}, 0"));
             self.line(format!(
                 "  br i1 {is_empty}, label %par_nc_zero{id}, label %par_nc_pos{id}"
             ));
             self.line(format!("par_nc_zero{id}:"));
             self.line(format!("  br label %par_nc_done{id}"));
             self.line(format!("par_nc_pos{id}:"));
-            let m1 = self.reg(format!("sub i64 {total_len}, 1"));
-            let q = self.reg(format!("udiv i64 {m1}, {csz}"));
-            let nc_pos = self.reg(format!("add i64 {q}, 1"));
+            let m1 = self.reg(format!("sub {word} {total_len}, 1"));
+            let q = self.reg(format!("udiv {word} {m1}, {csz}"));
+            let nc_pos = self.reg(format!("add {word} {q}, 1"));
             self.line(format!("  br label %par_nc_done{id}"));
             self.line(format!("par_nc_done{id}:"));
             let nc = self.reg(format!(
-                "phi i64 [ 0, %par_nc_zero{id} ], [ {nc_pos}, %par_nc_pos{id} ]"
+                "phi {word} [ 0, %par_nc_zero{id} ], [ {nc_pos}, %par_nc_pos{id} ]"
             ));
             (csz, nc)
         } else {
-            self.declare("i64 @tep_rt_par_chunk_count(ptr, i64)");
+            self.declare(format!("{word} @tep_rt_par_chunk_count(ptr, {word})"));
             let nc = self.reg(format!(
-                "call i64 @tep_rt_par_chunk_count(ptr null, i64 {total_len})"
+                "call {word} @tep_rt_par_chunk_count(ptr null, {word} {total_len})"
             ));
-            let is_empty = self.reg(format!("icmp eq i64 {nc}, 0"));
+            let is_empty = self.reg(format!("icmp eq {word} {nc}, 0"));
             self.line(format!(
                 "  br i1 {is_empty}, label %par_cs_zero{id}, label %par_cs_pos{id}"
             ));
             self.line(format!("par_cs_zero{id}:"));
             self.line(format!("  br label %par_cs_done{id}"));
             self.line(format!("par_cs_pos{id}:"));
-            let m1 = self.reg(format!("sub i64 {total_len}, 1"));
-            let q = self.reg(format!("udiv i64 {m1}, {nc}"));
-            let csz_pos = self.reg(format!("add i64 {q}, 1"));
+            let m1 = self.reg(format!("sub {word} {total_len}, 1"));
+            let q = self.reg(format!("udiv {word} {m1}, {nc}"));
+            let csz_pos = self.reg(format!("add {word} {q}, 1"));
             self.line(format!("  br label %par_cs_done{id}"));
             self.line(format!("par_cs_done{id}:"));
             let csz = self.reg(format!(
-                "phi i64 [ 1, %par_cs_zero{id} ], [ {csz_pos}, %par_cs_pos{id} ]"
+                "phi {word} [ 1, %par_cs_zero{id} ], [ {csz_pos}, %par_cs_pos{id} ]"
             ));
             (csz, nc)
         };
@@ -640,7 +658,7 @@ impl Emitter<'_> {
             None
         };
 
-        let empty = self.reg(format!("icmp eq i64 {num_chunks}, 0"));
+        let empty = self.reg(format!("icmp eq {word} {num_chunks}, 0"));
         self.line(format!(
             "  br i1 {empty}, label %par_empty{id}, label %par_exec{id}"
         ));
@@ -659,9 +677,9 @@ impl Emitter<'_> {
         let acc_arr = if has_acc {
             let acc_stride = self.stride(out);
             let acc_align = self.par_align_of(out);
-            self.declare("ptr @tep_rt_par_alloc(i64, i64, i64)");
+            self.declare(format!("ptr @tep_rt_par_alloc({word}, {word}, {word})"));
             let ptr = self.reg(format!(
-                "call ptr @tep_rt_par_alloc(i64 {num_chunks}, i64 {acc_stride}, i64 {acc_align})"
+                "call ptr @tep_rt_par_alloc({word} {num_chunks}, {word} {acc_stride}, {word} {acc_align})"
             ));
             let oom = self.reg(format!("icmp eq ptr {ptr}, null"));
             self.guard(&oom, span, "allocation failed");
@@ -678,14 +696,14 @@ impl Emitter<'_> {
             "null".to_owned()
         };
 
-        let env_ty = "{ ptr, i64, ptr, i64, ptr, ptr }";
+        let env_ty = &format!("{{ ptr, {word}, ptr, {word}, ptr, ptr }}");
         let env_slot = self.scratch(env_ty);
         let e0 = self.reg(format!(
             "insertvalue {env_ty} zeroinitializer, ptr {data_ptr}, 0"
         ));
-        let e1 = self.reg(format!("insertvalue {env_ty} {e0}, i64 {total_len}, 1"));
+        let e1 = self.reg(format!("insertvalue {env_ty} {e0}, {word} {total_len}, 1"));
         let e2 = self.reg(format!("insertvalue {env_ty} {e1}, ptr %l{ctx_local}, 2"));
-        let e3 = self.reg(format!("insertvalue {env_ty} {e2}, i64 {chunk_size}, 3"));
+        let e3 = self.reg(format!("insertvalue {env_ty} {e2}, {word} {chunk_size}, 3"));
         let e4 = self.reg(format!("insertvalue {env_ty} {e3}, ptr {acc_arr}, 4"));
         let e5 = self.reg(format!("insertvalue {env_ty} {e4}, ptr {cancel_ptr}, 5"));
         self.line(format!("  store {env_ty} {e5}, ptr {env_slot}"));
@@ -699,9 +717,11 @@ impl Emitter<'_> {
             has_cancel,
             span,
         );
-        self.declare("void @tep_rt_par_for_chunks(ptr, i64, ptr, ptr)");
+        self.declare(format!(
+            "void @tep_rt_par_for_chunks(ptr, {word}, ptr, ptr)"
+        ));
         self.line(format!(
-            "  call void @tep_rt_par_for_chunks(ptr null, i64 {num_chunks}, ptr {env_slot}, ptr {trampoline})"
+            "  call void @tep_rt_par_for_chunks(ptr null, {word} {num_chunks}, ptr {env_slot}, ptr {trampoline})"
         ));
 
         // Combine chunk results sequentially in deterministic chunk index order.
@@ -717,16 +737,17 @@ impl Emitter<'_> {
                     self.line(format!("  br label %{loop_hdr}"));
                     self.line(format!("{loop_hdr}:"));
                     let ci = self.reg(format!(
-                        "phi i64 [ 0, %{loop_pre} ], [ %ci_next{id}, %{loop_body} ]"
+                        "phi {word} [ 0, %{loop_pre} ], [ %ci_next{id}, %{loop_body} ]"
                     ));
-                    let more = self.reg(format!("icmp ult i64 {ci}, {num_chunks}"));
+                    let more = self.reg(format!("icmp ult {word} {ci}, {num_chunks}"));
                     self.line(format!(
                         "  br i1 {more}, label %{loop_body}, label %{loop_done}"
                     ));
                     self.line(format!("{loop_body}:"));
                     let cur = self.reg(format!("load {acc_ll}, ptr {slot}"));
-                    let elem_p =
-                        self.reg(format!("getelementptr {acc_ll}, ptr {acc_arr}, i64 {ci}"));
+                    let elem_p = self.reg(format!(
+                        "getelementptr {acc_ll}, ptr {acc_arr}, {word} {ci}"
+                    ));
                     let next_v = self.reg(format!("load {acc_ll}, ptr {elem_p}"));
                     let combined = match term_kind {
                         PAR_TERM_COUNT => self.reg(format!("add {acc_ll} {cur}, {next_v}")),
@@ -739,7 +760,7 @@ impl Emitter<'_> {
                         _ => unreachable!(),
                     };
                     self.line(format!("  store {acc_ll} {combined}, ptr {slot}"));
-                    self.line(format!("  %ci_next{id} = add i64 {ci}, 1"));
+                    self.line(format!("  %ci_next{id} = add {word} {ci}, 1"));
                     self.line(format!("  br label %{loop_hdr}"));
                     self.line(format!("{loop_done}:"));
                 }
@@ -747,31 +768,33 @@ impl Emitter<'_> {
                     let elem_u = out.sequence_item().unwrap().clone();
                     let u_stride = self.stride(&elem_u);
                     let out_buf = self.buffer(out, "0", span);
-                    let ci_slot = self.scratch("i64");
+                    let ci_slot = self.scratch(word);
                     let loop_pre = format!("par_col_pre{id}");
                     let loop_hdr = format!("par_col_hdr{id}");
                     let loop_body = format!("par_col_body{id}");
                     let loop_done = format!("par_col_done{id}");
                     self.line(format!("  br label %{loop_pre}"));
                     self.line(format!("{loop_pre}:"));
-                    self.line(format!("  store i64 0, ptr {ci_slot}"));
+                    self.line(format!("  store {word} 0, ptr {ci_slot}"));
                     self.line(format!("  br label %{loop_hdr}"));
                     self.line(format!("{loop_hdr}:"));
-                    let ci = self.reg(format!("load i64, ptr {ci_slot}"));
-                    let more = self.reg(format!("icmp ult i64 {ci}, {num_chunks}"));
+                    let ci = self.reg(format!("load {word}, ptr {ci_slot}"));
+                    let more = self.reg(format!("icmp ult {word} {ci}, {num_chunks}"));
                     self.line(format!(
                         "  br i1 {more}, label %{loop_body}, label %{loop_done}"
                     ));
                     self.line(format!("{loop_body}:"));
-                    let cp = self.reg(format!("getelementptr {acc_ll}, ptr {acc_arr}, i64 {ci}"));
+                    let cp = self.reg(format!(
+                        "getelementptr {acc_ll}, ptr {acc_arr}, {word} {ci}"
+                    ));
                     let cvec = self.reg(format!("load {acc_ll}, ptr {cp}"));
                     let cdata = self.reg(format!("extractvalue {acc_ll} {cvec}, 0"));
                     let clen = self.reg(format!("extractvalue {acc_ll} {cvec}, 1"));
                     self.append(&out_buf, &cdata, &clen, &u_stride, span);
                     self.declare("void @tep_rt_free(ptr)");
                     self.line(format!("  call void @tep_rt_free(ptr {cdata})"));
-                    self.line(format!("  %ci_next{id} = add i64 {ci}, 1"));
-                    self.line(format!("  store i64 %ci_next{id}, ptr {ci_slot}"));
+                    self.line(format!("  %ci_next{id} = add {word} {ci}, 1"));
+                    self.line(format!("  store {word} %ci_next{id}, ptr {ci_slot}"));
                     self.line(format!("  br label %{loop_hdr}"));
                     self.line(format!("{loop_done}:"));
                     let final_vec = self.reg(format!("load {acc_ll}, ptr {out_buf}"));
@@ -780,10 +803,10 @@ impl Emitter<'_> {
                 PAR_TERM_FIND_ANY | PAR_TERM_COMBINE => {
                     let comb_sym = combine_sym.unwrap();
                     let s0 = self.reg(format!(
-                        "insertvalue {{ ptr, i64 }} zeroinitializer, ptr {data_ptr}, 0"
+                        "insertvalue {{ ptr, {word} }} zeroinitializer, ptr {data_ptr}, 0"
                     ));
                     let full_slice = self.reg(format!(
-                        "insertvalue {{ ptr, i64 }} {s0}, i64 {total_len}, 1"
+                        "insertvalue {{ ptr, {word} }} {s0}, {word} {total_len}, 1"
                     ));
                     let first = self.reg(format!("load {acc_ll}, ptr {acc_arr}"));
                     self.line(format!("  store {acc_ll} {first}, ptr {slot}"));
@@ -796,21 +819,23 @@ impl Emitter<'_> {
                     self.line(format!("  br label %{loop_hdr}"));
                     self.line(format!("{loop_hdr}:"));
                     let ci = self.reg(format!(
-                        "phi i64 [ 1, %{loop_pre} ], [ %ci_next{id}, %{loop_body} ]"
+                        "phi {word} [ 1, %{loop_pre} ], [ %ci_next{id}, %{loop_body} ]"
                     ));
-                    let more = self.reg(format!("icmp ult i64 {ci}, {num_chunks}"));
+                    let more = self.reg(format!("icmp ult {word} {ci}, {num_chunks}"));
                     self.line(format!(
                         "  br i1 {more}, label %{loop_body}, label %{loop_done}"
                     ));
                     self.line(format!("{loop_body}:"));
                     let cur = self.reg(format!("load {acc_ll}, ptr {slot}"));
-                    let np = self.reg(format!("getelementptr {acc_ll}, ptr {acc_arr}, i64 {ci}"));
+                    let np = self.reg(format!(
+                        "getelementptr {acc_ll}, ptr {acc_arr}, {word} {ci}"
+                    ));
                     let next_v = self.reg(format!("load {acc_ll}, ptr {np}"));
                     let merged = self.reg(format!(
-                        "call {acc_ll} @tep.{comb_sym}({{ ptr, i64 }} {full_slice}, ptr %l{ctx_local}, {acc_ll} {cur}, {acc_ll} {next_v})"
+                        "call {acc_ll} @tep.{comb_sym}({{ ptr, {word} }} {full_slice}, ptr %l{ctx_local}, {acc_ll} {cur}, {acc_ll} {next_v})"
                     ));
                     self.line(format!("  store {acc_ll} {merged}, ptr {slot}"));
-                    self.line(format!("  %ci_next{id} = add i64 {ci}, 1"));
+                    self.line(format!("  %ci_next{id} = add {word} {ci}, 1"));
                     self.line(format!("  br label %{loop_hdr}"));
                     self.line(format!("{loop_done}:"));
                 }
@@ -843,14 +868,16 @@ impl Emitter<'_> {
         args: &[Local],
         span: Span,
     ) -> Result<String> {
+        let int_result = self.runtime_result("i32");
+        let word = self.word();
         match op {
             ParOp::PoolNew => {
                 let threads = self.load(body, args[0]);
                 let raw_slot = self.scratch("ptr");
                 self.line(format!("  store ptr null, ptr {raw_slot}"));
-                self.declare("i32 @tep_rt_par_pool_new(i64, ptr)");
+                self.declare(format!("{int_result} @tep_rt_par_pool_new({word}, ptr)"));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_par_pool_new(i64 {threads}, ptr {raw_slot})"
+                    "call {int_result} @tep_rt_par_pool_new({word} {threads}, ptr {raw_slot})"
                 ));
                 let res_ll = self.ty(out);
                 let id = self.id();
@@ -873,8 +900,10 @@ impl Emitter<'_> {
             ParOp::PoolThreads => {
                 let recv_ptr = self.load(body, args[0]);
                 let pool_ptr = self.reg(format!("load ptr, ptr {recv_ptr}"));
-                self.declare("i64 @tep_rt_par_pool_threads(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_par_pool_threads(ptr {pool_ptr})")))
+                self.declare(format!("{word} @tep_rt_par_pool_threads(ptr)"));
+                Ok(self.reg(format!(
+                    "call {word} @tep_rt_par_pool_threads(ptr {pool_ptr})"
+                )))
             }
             ParOp::PoolShutdown => {
                 let pool_ptr = self.load(body, args[0]);
@@ -984,9 +1013,11 @@ impl Emitter<'_> {
                 let f_ty = body.ty(f_local).clone();
                 let tramp = self.par_emit_range_trampoline(&f_ty)?;
                 let env_ptr = self.par_env_ptr(f_local, &f_ty);
-                self.declare("void @tep_rt_par_for_range(ptr, i64, i64, i64, ptr, ptr)");
+                self.declare(format!(
+                    "void @tep_rt_par_for_range(ptr, {word}, {word}, {word}, ptr, ptr)"
+                ));
                 self.line(format!(
-                    "  call void @tep_rt_par_for_range(ptr null, i64 {start}, i64 {end}, i64 0, ptr {env_ptr}, ptr {tramp})"
+                    "  call void @tep_rt_par_for_range(ptr null, {word} {start}, {word} {end}, {word} 0, ptr {env_ptr}, ptr {tramp})"
                 ));
                 self.par_drop_local_if_needed(f_local, &f_ty);
                 Ok("zeroinitializer".into())
@@ -995,7 +1026,7 @@ impl Emitter<'_> {
                 let items_local = args[0];
                 let csz = self.load(body, args[1]);
                 let f_local = args[2];
-                let bad = self.reg(format!("icmp eq i64 {csz}, 0"));
+                let bad = self.reg(format!("icmp eq {word} {csz}, 0"));
                 self.guard(&bad, span, "chunk size must be greater than zero");
 
                 let Ty::Ref(_, inner) = body.ty(items_local) else {
@@ -1011,27 +1042,29 @@ impl Emitter<'_> {
                 let env_ptr = self.par_env_ptr(f_local, &f_ty);
 
                 let id = self.id();
-                let is_empty = self.reg(format!("icmp eq i64 {total_len}, 0"));
+                let is_empty = self.reg(format!("icmp eq {word} {total_len}, 0"));
                 self.line(format!(
                     "  br i1 {is_empty}, label %pcm_done{id}, label %pcm_run{id}"
                 ));
                 self.line(format!("pcm_run{id}:"));
-                let m1 = self.reg(format!("sub i64 {total_len}, 1"));
-                let q = self.reg(format!("udiv i64 {m1}, {csz}"));
-                let num_chunks = self.reg(format!("add i64 {q}, 1"));
-                let env_ty = "{ ptr, i64, i64, ptr }";
+                let m1 = self.reg(format!("sub {word} {total_len}, 1"));
+                let q = self.reg(format!("udiv {word} {m1}, {csz}"));
+                let num_chunks = self.reg(format!("add {word} {q}, 1"));
+                let env_ty = &format!("{{ ptr, {word}, {word}, ptr }}");
                 let env_slot = self.scratch(env_ty);
                 let e0 = self.reg(format!(
                     "insertvalue {env_ty} zeroinitializer, ptr {data_ptr}, 0"
                 ));
-                let e1 = self.reg(format!("insertvalue {env_ty} {e0}, i64 {total_len}, 1"));
-                let e2 = self.reg(format!("insertvalue {env_ty} {e1}, i64 {csz}, 2"));
+                let e1 = self.reg(format!("insertvalue {env_ty} {e0}, {word} {total_len}, 1"));
+                let e2 = self.reg(format!("insertvalue {env_ty} {e1}, {word} {csz}, 2"));
                 let e3 = self.reg(format!("insertvalue {env_ty} {e2}, ptr {env_ptr}, 3"));
                 self.line(format!("  store {env_ty} {e3}, ptr {env_slot}"));
                 let tramp = self.par_emit_chunks_mut_trampoline(&f_ty, &elem_ty)?;
-                self.declare("void @tep_rt_par_for_chunks(ptr, i64, ptr, ptr)");
+                self.declare(format!(
+                    "void @tep_rt_par_for_chunks(ptr, {word}, ptr, ptr)"
+                ));
                 self.line(format!(
-                    "  call void @tep_rt_par_for_chunks(ptr null, i64 {num_chunks}, ptr {env_slot}, ptr {tramp})"
+                    "  call void @tep_rt_par_for_chunks(ptr null, {word} {num_chunks}, ptr {env_slot}, ptr {tramp})"
                 ));
                 self.line(format!("  br label %pcm_done{id}"));
                 self.line(format!("pcm_done{id}:"));
@@ -1067,9 +1100,11 @@ impl Emitter<'_> {
                         "null".to_owned(),
                     )
                 };
-                self.declare("void @tep_rt_par_sort(ptr, ptr, i64, i64, i64, ptr, ptr)");
+                self.declare(format!(
+                    "void @tep_rt_par_sort(ptr, ptr, {word}, {word}, {word}, ptr, ptr)"
+                ));
                 self.line(format!(
-                    "  call void @tep_rt_par_sort(ptr null, ptr {data_ptr}, i64 {total_len}, i64 {elem_stride}, i64 {elem_align}, ptr {tramp}, ptr {env_ptr})"
+                    "  call void @tep_rt_par_sort(ptr null, ptr {data_ptr}, {word} {total_len}, {word} {elem_stride}, {word} {elem_align}, ptr {tramp}, ptr {env_ptr})"
                 ));
                 Ok("zeroinitializer".into())
             }
@@ -1090,9 +1125,11 @@ impl Emitter<'_> {
                 let f_ty = body.ty(less_local).clone();
                 let tramp = self.par_emit_less_trampoline(&f_ty)?;
                 let env_ptr = self.par_env_ptr(less_local, &f_ty);
-                self.declare("void @tep_rt_par_sort(ptr, ptr, i64, i64, i64, ptr, ptr)");
+                self.declare(format!(
+                    "void @tep_rt_par_sort(ptr, ptr, {word}, {word}, {word}, ptr, ptr)"
+                ));
                 self.line(format!(
-                    "  call void @tep_rt_par_sort(ptr null, ptr {data_ptr}, i64 {total_len}, i64 {elem_stride}, i64 {elem_align}, ptr {tramp}, ptr {env_ptr})"
+                    "  call void @tep_rt_par_sort(ptr null, ptr {data_ptr}, {word} {total_len}, {word} {elem_stride}, {word} {elem_align}, ptr {tramp}, ptr {env_ptr})"
                 ));
                 self.par_drop_local_if_needed(less_local, &f_ty);
                 Ok("zeroinitializer".into())

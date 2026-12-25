@@ -68,8 +68,6 @@ pub fn test(opts: &Common, filter: Option<&str>, no_run: bool, doc_mode: bool) -
                 continue;
             }
         };
-        let libs = p.world.libraries();
-        let hosted = p.world.config.layer != tep_compiler::Layer::Core;
         unit.tests.sort();
         for (label, entry) in unit.tests {
             if filter.is_some_and(|s| !label.contains(s)) {
@@ -77,19 +75,12 @@ pub fn test(opts: &Common, filter: Option<&str>, no_run: bool, doc_mode: bool) -
             }
             let ir = tep_llvm::emit_entry(&p, &unit.db, Some(&entry))?;
             let output = dir.path().join(format!("case{built}"));
-            tep_llvm::compile_linked(
-                &ir,
-                &output,
-                Artifact::Executable,
-                opts.profile(),
-                &libs,
-                hosted,
-            )?;
+            opts.compile(&ir, &output, Artifact::Executable, &p)?;
             built += 1;
             if no_run {
                 continue;
             }
-            let result = Command::new(&output).output()?;
+            let result = opts.command(&output)?.output()?;
             if result.status.success() {
                 passed += 1;
                 if opts.verbose {
@@ -185,18 +176,9 @@ fn doc_tests(opts: &Common, filter: Option<&str>, no_run: bool) -> Result<i32> {
                         continue;
                     }
                 };
-                let libs = program.world.libraries();
-                let hosted = program.world.config.layer != tep_compiler::Layer::Core;
                 let ir = tep_llvm::llvm_ir(&program, &case_unit.db)?;
                 let output = dir.path().join(format!("doc_case{built}"));
-                tep_llvm::compile_linked(
-                    &ir,
-                    &output,
-                    Artifact::Executable,
-                    opts.profile(),
-                    &libs,
-                    hosted,
-                )?;
+                opts.compile(&ir, &output, Artifact::Executable, &program)?;
                 built += 1;
                 if no_run || example.no_run {
                     if example.no_run && !no_run {
@@ -204,7 +186,7 @@ fn doc_tests(opts: &Common, filter: Option<&str>, no_run: bool) -> Result<i32> {
                     }
                     continue;
                 }
-                let result = Command::new(&output).output()?;
+                let result = opts.command(&output)?.output()?;
                 if result.status.success() {
                     passed += 1;
                     if opts.verbose {

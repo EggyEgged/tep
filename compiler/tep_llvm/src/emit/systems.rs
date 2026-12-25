@@ -8,6 +8,7 @@ impl Emitter<'_> {
         args: &[Local],
         span: Span,
     ) -> String {
+        let word = self.word();
         use SystemOp::*;
         let ty = self.ty(out);
         let vals: Vec<_> = args.iter().map(|id| self.load(body, *id)).collect();
@@ -27,22 +28,26 @@ impl Emitter<'_> {
                     let v = &vals[idx];
                     let arg_ty = self.ty(t);
                     params.push(if idx < sig.args.len() {
-                        format!("{arg_ty} {}{v}", ffi::extension(t))
+                        format!("{arg_ty} {}{v}", self.extension(t))
                     } else if let Ty::Int(i) = t
                         && matches!(i.bits, 8 | 16)
                     {
                         let ext = if i.signed { "sext" } else { "zext" };
-                        format!("i32 {}", self.reg(format!("{ext} {arg_ty} {v} to i32")))
+                        format!(
+                            "i32 {}{}",
+                            self.extension(&Ty::I32),
+                            self.reg(format!("{ext} {arg_ty} {v} to i32"))
+                        )
                     } else if *t == Ty::Float(32) {
                         format!("double {}", self.reg(format!("fpext float {v} to double")))
                     } else {
-                        format!("{arg_ty} {v}")
+                        format!("{arg_ty} {}{v}", self.extension(t))
                     });
                 }
                 let ret = if *out == Ty::Unit {
                     "void".into()
                 } else {
-                    format!("{}{ty}", ffi::extension(out))
+                    format!("{}{ty}", self.extension(out))
                 };
                 let call = format!(
                     "call {ret} ({fixed}, ...) @{}({})",
@@ -88,6 +93,9 @@ impl Emitter<'_> {
                 return self.reg(format!("icmp ne i32 {masked}, 0"));
             }
             Fence(true) => self.line("  fence seq_cst"),
+            Fence(false) if self.program.world.config.target.arch == "wasm32" => {
+                self.line(r#"  fence syncscope("singlethread") seq_cst"#)
+            }
             Fence(false) => self.line("  call void asm sideeffect \"\", \"~{memory}\"()"),
             Load { volatile } | Store { volatile } => {
                 let p = &vals[0];
@@ -121,13 +129,13 @@ impl Emitter<'_> {
                 return self.reg(format!("call {ty} @llvm.bswap.{ty}({ty} {})", vals[0]));
             }
             Remaining => {
-                self.declare("i64 @tep_rt_remaining(ptr)");
-                return self.reg(format!("call i64 @tep_rt_remaining(ptr {})", vals[0]));
+                self.declare(format!("{word} @tep_rt_remaining(ptr)"));
+                return self.reg(format!("call {word} @tep_rt_remaining(ptr {})", vals[0]));
             }
             AllocateIn => {
-                self.declare("ptr @tep_rt_allocate_in(i64, i64, ptr, ptr)");
+                self.declare(format!("ptr @tep_rt_allocate_in({word}, {word}, ptr, ptr)"));
                 return self.reg(format!(
-                    "call ptr @tep_rt_allocate_in(i64 {}, i64 {}, ptr {}, ptr {})",
+                    "call ptr @tep_rt_allocate_in({word} {}, {word} {}, ptr {}, ptr {})",
                     vals[0], vals[1], vals[2], vals[3]
                 ));
             }
@@ -143,9 +151,9 @@ impl Emitter<'_> {
                 }
             }
             Allocate => {
-                self.declare("ptr @tep_rt_aligned_alloc(i64, i64)");
+                self.declare(format!("ptr @tep_rt_aligned_alloc({word}, {word})"));
                 return self.reg(format!(
-                    "call ptr @tep_rt_aligned_alloc(i64 {}, i64 {})",
+                    "call ptr @tep_rt_aligned_alloc({word} {}, {word} {})",
                     vals[0], vals[1]
                 ));
             }
@@ -155,24 +163,21 @@ impl Emitter<'_> {
             }
             Compare => {
                 // Keep the primitive available on core targets without libc.
-                self.decls.insert(
-                    format!(
-                        "define internal i32 @tep.bytes.compare(ptr %a, ptr %b, i64 %n){} {{",
-                        self.attributes
-                    ) + r#"
+                self.decls.insert(format!(
+                    r"define internal i32 @tep.bytes.compare(ptr %a, ptr %b, {word} %n){} {{
 entry:
   br label %next
 next:
-  %i = phi i64 [ 0, %entry ], [ %j, %read ]
-  %done = icmp eq i64 %i, %n
+  %i = phi {word} [ 0, %entry ], [ %j, %read ]
+  %done = icmp eq {word} %i, %n
   br i1 %done, label %equal, label %read
 read:
-  %x = getelementptr i8, ptr %a, i64 %i
-  %y = getelementptr i8, ptr %b, i64 %i
+  %x = getelementptr i8, ptr %a, {word} %i
+  %y = getelementptr i8, ptr %b, {word} %i
   %u = load i8, ptr %x
   %v = load i8, ptr %y
   %same = icmp eq i8 %u, %v
-  %j = add i64 %i, 1
+  %j = add {word} %i, 1
   br i1 %same, label %next, label %different
 equal:
   ret i32 0
@@ -180,10 +185,11 @@ different:
   %less = icmp ult i8 %u, %v
   %order = select i1 %less, i32 -1, i32 1
   ret i32 %order
-}"#,
-                );
+}}",
+                    self.attributes
+                ));
                 return self.reg(format!(
-                    "call i32 @tep.bytes.compare(ptr {}, ptr {}, i64 {})",
+                    "call i32 @tep.bytes.compare(ptr {}, ptr {}, {word} {})",
                     vals[0], vals[1], vals[2]
                 ));
             }
@@ -193,9 +199,11 @@ different:
                     Move => ("memmove.p0.p0", "ptr"),
                     _ => ("memset.p0", "i8"),
                 };
-                self.declare(format!("void @llvm.{intrinsic}.i64(ptr, {src}, i64, i1)"));
+                self.declare(format!(
+                    "void @llvm.{intrinsic}.{word}(ptr, {src}, {word}, i1)"
+                ));
                 self.line(format!(
-                    "  call void @llvm.{intrinsic}.i64(ptr {}, {src} {}, i64 {}, i1 false)",
+                    "  call void @llvm.{intrinsic}.{word}(ptr {}, {src} {}, {word} {}, i1 false)",
                     vals[0], vals[1], vals[2]
                 ));
             }
@@ -223,8 +231,8 @@ impl Emitter<'_> {
             (Div, true) => "fdiv",
             (Eq, true) => "fcmp oeq",
             (Lt, true) => "fcmp olt",
-            (Add | Sum, false) => "add",
-            (Sub, false) => "sub",
+            (Add | Sum | SaturatingAdd, false) => "add",
+            (Sub | SaturatingSub, false) => "sub",
             (Mul, false) => "mul",
             (Eq, false) => "icmp eq",
             (Lt, false) if matches!(&**elem,Ty::Int(i) if i.signed) => "icmp slt",
@@ -251,7 +259,27 @@ impl Emitter<'_> {
         let result_vec = format!("<{n} x {result_elem}>");
         let mut result = "poison".to_string();
         let out_ty = self.ty(out);
-        let packed = if self.program.world.config.flag("simd_scalar") {
+        let fallback = self.program.world.config.flag("simd_scalar");
+        // Saturating LLVM intrinsics select NEON uqadd/sqsub, WebAssembly
+        // add_sat/sub_sat, or scalar instructions for the selected subtarget.
+        let saturation = if matches!(op, SaturatingAdd | SaturatingSub) {
+            let sign = if matches!(&**elem,Ty::Int(i) if i.signed) {
+                "s"
+            } else {
+                "u"
+            };
+            let (ty, suffix) = if fallback {
+                (&scalar, scalar.clone())
+            } else {
+                (&vector, format!("v{n}{scalar}"))
+            };
+            let name = format!("@llvm.{sign}{inst}.sat.{suffix}");
+            self.declare(format!("{ty} {name}({ty}, {ty})"));
+            Some(name)
+        } else {
+            None
+        };
+        let packed = if fallback {
             None
         } else {
             let values: Vec<_> = lanes
@@ -274,6 +302,11 @@ impl Emitter<'_> {
                     "shufflevector {vector} {}, {vector} poison, <{n} x i32> <{mask}>",
                     values[0]
                 ))
+            } else if let Some(name) = &saturation {
+                self.reg(format!(
+                    "call {vector} {name}({vector} {}, {vector} {})",
+                    values[0], values[1]
+                ))
             } else {
                 self.reg(format!("{inst} {vector} {}, {}", values[0], values[1]))
             })
@@ -283,6 +316,11 @@ impl Emitter<'_> {
                 self.reg(format!("extractelement {result_vec} {v}, i32 {i}"))
             } else if let Shuffle(mask) = op {
                 lanes[0][mask[i]].clone()
+            } else if let Some(name) = &saturation {
+                self.reg(format!(
+                    "call {scalar} {name}({scalar} {}, {scalar} {})",
+                    lanes[0][i], lanes[1][i]
+                ))
             } else {
                 self.reg(format!("{inst} {scalar} {}, {}", lanes[0][i], lanes[1][i]))
             };
@@ -296,24 +334,26 @@ impl Emitter<'_> {
 
 impl Emitter<'_> {
     pub(super) fn check_address(&mut self, p: &str, ty: &Ty, span: Span) {
+        let word = self.word();
         let null = self.reg(format!("icmp eq ptr {p}, null"));
         self.guard(&null, span, "null pointer access");
         if let Ok(layout) = self.program.world.layout(ty, span)
             && layout.align > 1
         {
-            let addr = self.reg(format!("ptrtoint ptr {p} to i64"));
-            let bits = self.reg(format!("and i64 {addr}, {}", layout.align - 1));
-            let bad = self.reg(format!("icmp ne i64 {bits}, 0"));
+            let addr = self.reg(format!("ptrtoint ptr {p} to {word}"));
+            let bits = self.reg(format!("and {word} {addr}, {}", layout.align - 1));
+            let bad = self.reg(format!("icmp ne {word} {bits}, 0"));
             self.guard(&bad, span, "misaligned pointer access");
         }
     }
     pub(super) fn check_extent(&mut self, elem: &Ty, count: &str, span: Span) {
+        let word = self.word();
         if let Ok(layout) = self.program.world.layout(elem, span)
             && layout.size > 0
         {
             let bad = self.reg(format!(
-                "icmp ugt i64 {count}, {}",
-                i64::MAX as u64 / layout.size
+                "icmp ugt {word} {count}, {}",
+                self.max_offset() / layout.size
             ));
             self.guard(&bad, span, "raw pointer extent exceeds isize");
         }

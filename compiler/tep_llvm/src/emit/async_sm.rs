@@ -1,6 +1,6 @@
 //! LLVM IR lowering for pinned `async fn` state machines and the uniform Future ABI.
 //!
-//! Future value ABI (`{ ptr state, ptr vtable }`, 16 bytes, align 8):
+//! Future value ABI (`{ ptr state, ptr vtable }`, two pointer-sized words):
 //! - `vtable[0]`: `void @drop_fn(ptr %state)` — drops active child future and all live
 //!   frame locals, then frees `%state` via `tep_rt_free`.
 //! - `vtable[1]`: `i8 @poll_fn(ptr %state, ptr %cx, ptr %out)` — returns `0` for `Pending`,
@@ -30,13 +30,14 @@ fn sanitize_async_symbol(name: &str) -> String {
 
 impl Emitter<'_> {
     fn async_panic(&mut self, span: Span, msg: &str) {
+        let word = self.word();
         let src = &self.sources[span.file];
         let (line, col) = src.location(span.start);
         let site = self.string(&format!("{}:{line}:{col}", src.path.display()));
         let ptr = self.string(msg);
-        self.declare("void @tep_rt_panic(ptr, ptr, i64) noreturn");
+        self.declare(format!("void @tep_rt_panic(ptr, ptr, {word}) noreturn"));
         self.line(format!(
-            "  call void @tep_rt_panic(ptr {site}, ptr {ptr}, i64 {})",
+            "  call void @tep_rt_panic(ptr {site}, ptr {ptr}, {word} {})",
             msg.len()
         ));
     }
@@ -65,13 +66,14 @@ impl Emitter<'_> {
 
     /// Emit `tep_rt_async_block_on` entry glue inside C `main` when tep `main` is `async fn`.
     pub(super) fn emit_async_main(&mut self, entry: &str, output: &Ty) {
+        let int_arg = self.runtime_arg("i32");
         self.declare("void @tep_rt_async_block_on(ptr, ptr, ptr)");
         let fut = self.reg(format!("call {{ ptr, ptr }} @tep.{entry}()"));
         let state = self.reg(format!("extractvalue {{ ptr, ptr }} {fut}, 0"));
         let vtable = self.reg(format!("extractvalue {{ ptr, ptr }} {fut}, 1"));
         if output.is_adt("Result") {
             let ty = self.ty(output);
-            self.declare("void @tep_rt_io_error(i32, i32)");
+            self.declare(format!("void @tep_rt_io_error({int_arg}, {int_arg})"));
             let slot = self.reg(format!("alloca {ty}"));
             self.line(format!("  store {ty} zeroinitializer, ptr {slot}"));
             self.line(format!(
@@ -83,7 +85,9 @@ impl Emitter<'_> {
             self.line(format!("  br i1 {ok}, label %success, label %failure"));
             self.line("success:\n  ret i32 0\nfailure:");
             let err = self.reg(format!("extractvalue {ty} {result}, 2, 0"));
-            self.line(format!("  call void @tep_rt_io_error(i32 1, i32 {err})"));
+            self.line(format!(
+                "  call void @tep_rt_io_error({int_arg} 1, {int_arg} {err})"
+            ));
             self.line("  ret i32 1");
         } else if *output == Ty::Unit {
             self.line(format!(
@@ -180,6 +184,7 @@ impl Emitter<'_> {
         flags_field: Option<usize>,
         machine: &async_lower::AsyncMachine,
     ) {
+        let word = self.word();
         self.next = 0;
         let arg_tys = self.program.world.functions[&body.name].args.clone();
         let params = arg_tys
@@ -206,10 +211,10 @@ impl Emitter<'_> {
             body.name
         ));
         self.line("entry:");
-        self.declare("ptr @tep_rt_async_alloc(i64)");
+        self.declare(format!("ptr @tep_rt_async_alloc({word})"));
         let frame_size =
-            format!("ptrtoint (ptr getelementptr ({frame_ty}, ptr null, i32 1) to i64)");
-        let frame = self.reg(format!("call ptr @tep_rt_async_alloc(i64 {frame_size})"));
+            format!("ptrtoint (ptr getelementptr ({frame_ty}, ptr null, i32 1) to {word})");
+        let frame = self.reg(format!("call ptr @tep_rt_async_alloc({word} {frame_size})"));
         for (i, ty) in arg_tys.iter().enumerate().take(body.args) {
             let arg_ty = self.ty(ty);
             let dst = self.reg(format!(
@@ -325,10 +330,12 @@ impl Emitter<'_> {
         machine: &async_lower::AsyncMachine,
         span: Span,
     ) -> Result<()> {
+        let byte_result = self.runtime_result("i8");
+        let word = self.word();
         self.next = 0;
         let output = self.program.world.functions[&body.name].output.clone();
         self.line(format!(
-            "define internal i8 {poll_sym}(ptr %frame, ptr %cx, ptr %out) {{"
+            "define internal {byte_result} {poll_sym}(ptr %frame, ptr %cx, ptr %out) {{"
         ));
         self.line("entry:");
         let state_ptr = self.reg(format!(
@@ -407,7 +414,8 @@ impl Emitter<'_> {
                     let pair = self.reg(format!("load {{ ptr, ptr }}, ptr {cslot}"));
                     let c_state = self.reg(format!("extractvalue {{ ptr, ptr }} {pair}, 0"));
                     let c_vtable = self.reg(format!("extractvalue {{ ptr, ptr }} {pair}, 1"));
-                    let poll_slot = self.reg(format!("getelementptr ptr, ptr {c_vtable}, i64 1"));
+                    let poll_slot =
+                        self.reg(format!("getelementptr ptr, ptr {c_vtable}, {word} 1"));
                     let c_poll = self.reg(format!("load ptr, ptr {poll_slot}"));
                     let out_ptr = if ap.output == Ty::Unit || ap.output == Ty::Never {
                         "null".to_string()
@@ -415,7 +423,7 @@ impl Emitter<'_> {
                         self.address(body, &ap.dst)
                     };
                     let status = self.reg(format!(
-                        "call i8 {c_poll}(ptr {c_state}, ptr %cx, ptr {out_ptr})"
+                        "call {byte_result} {c_poll}(ptr {c_state}, ptr %cx, ptr {out_ptr})"
                     ));
                     let ready = self.reg(format!("icmp ne i8 {status}, 0"));
                     self.line(format!(

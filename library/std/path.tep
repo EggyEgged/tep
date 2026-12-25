@@ -1,4 +1,43 @@
-## POSIX path spelling. Lexical operations preserve dot and parent components.
+fn separator(byte: u8) -> bool:
+    return byte == 47 or (cfg("target_os=windows") and byte == 92)
+
+fn native_separator() -> char:
+    if cfg("target_os=windows"):
+        return '\\'
+    return '/'
+
+# A Windows prefix is a drive designator or a UNC server/share pair.
+# This length excludes the following separator, if any.
+
+fn prefix_len(text: &str) -> usize:
+    if not cfg("target_os=windows") or text.len() < 2:
+        return 0
+    let b = text.bytes()
+    let letter = (b[0] >= 65 and b[0] <= 90) or (b[0] >= 97 and b[0] <= 122)
+    if letter and b[1] == 58:
+        return 2
+    if not separator(b[0]) or not separator(b[1]):
+        return 0
+    var end: usize = 2
+    for i in 0..2:
+        let start = end
+        while end < b.len() and not separator(b[end]):
+            end += 1
+        if end == start:
+            return 0
+        if i == 0:
+            if end == b.len():
+                return 0
+            end += 1
+    return end
+
+fn root_len(text: &str) -> usize:
+    let prefix = prefix_len(text)
+    if prefix < text.len() and separator(text.bytes()[prefix]):
+        return prefix + 1
+    return prefix
+
+## UTF-8 path spelling. Lexical operations follow the compilation target.
 pub struct PathBuf:
     text: String
 
@@ -11,62 +50,71 @@ impl PathBuf:
     pub fn as_str(&self) -> &str:
         return self.text.as_str()
 
-    ## Return whether the path begins with '/'.
+    ## On Windows a drive root or UNC share is absolute. A single leading
+    ## separator is relative to the current drive.
     pub fn is_absolute(&self) -> bool:
-        return self.text.starts_with("/")
+        let name = self.as_str()
+        if not cfg("target_os=windows"):
+            return name.starts_with("/")
+        let prefix = prefix_len(name)
+        return prefix > 2 or (prefix == 2 and root_len(name) == 3)
 
-    ## Return whether the path does not begin with '/'.
+    ## Return whether this path depends on the current drive or directory.
     pub fn is_relative(&self) -> bool:
         return not self.is_absolute()
 
-    ## Append child onto self, replacing self if child is absolute.
+    ## Join child to this path. A rooted Windows child inherits the drive or share.
     pub fn join(&self, child: &str) -> PathBuf:
-        if child.starts_with("/") or self.text.is_empty():
-            return PathBuf.from(child)
-        var result = String.from(&self.text)
-        if not result.ends_with("/") and not child.is_empty():
-            result.push('/')
-        result.push_str(child)
-        return PathBuf(text=result)
+        var result = PathBuf.from(self.as_str())
+        result.push(child)
+        return result
 
-    ## Mutate self in place by appending child, replacing self if child is absolute.
+    ## A new drive or UNC share in child replaces the previous path.
     pub fn push(&mut self, child: &str):
-        if child.starts_with("/") or self.text.is_empty():
+        if child.is_empty():
+            return
+        if self.text.is_empty() or prefix_len(child) != 0:
             self.text = String.from(child)
             return
-        if not self.text.ends_with("/") and not child.is_empty():
-            self.text.push('/')
+        let prefix = prefix_len(self.as_str())
+        if separator(child.bytes()[0]):
+            self.text.truncate(prefix)
+        elif not separator(self.text.bytes()[self.text.len() - 1]):
+            if prefix != 2 or self.text.len() != 2:
+                self.text.push(native_separator())
         self.text.push_str(child)
 
     fn trimmed(&self) -> &str:
         var end = self.text.len()
+        let root = root_len(self.as_str())
         let bytes = self.text.bytes()
-        while end > 1 and bytes[end - 1] == 47:
+        while end > root and separator(bytes[end - 1]):
             end -= 1
         return self.text.get_range(0..end).expect("separator boundary")
 
     ## Return the parent directory slice, if any.
     pub fn parent(&self) -> Option[&str]:
         let name = self.trimmed()
-        if name == "/" or name.is_empty():
+        let root = root_len(name)
+        if name.len() <= root:
             return None
-        var end = name.rfind("/").unwrap_or(0)
-        if end == 0 and self.is_absolute():
-            end = 1
-        while end > 1 and name.bytes()[end - 1] == 47:
+        var end = name.len()
+        while end > root and not separator(name.bytes()[end - 1]):
+            end -= 1
+        while end > root and separator(name.bytes()[end - 1]):
             end -= 1
         return name.get_range(0..end)
 
     ## Return the final path component, if any.
     pub fn file_name(&self) -> Option[&str]:
         let name = self.trimmed()
-        if name == "/" or name.is_empty():
+        let root = root_len(name)
+        if name.len() <= root:
             return None
-        match name.rfind("/"):
-            case Some(i):
-                return name.get_range(i + 1..name.len())
-            case None:
-                return Some(name)
+        var start = name.len()
+        while start > root and not separator(name.bytes()[start - 1]):
+            start -= 1
+        return name.get_range(start..name.len())
 
     ## Return the file extension without the leading dot, if present.
     pub fn extension(&self) -> Option[&str]:
@@ -85,34 +133,46 @@ impl PathBuf:
             case None:
                 return Some(name)
 
-    ## Split the path into non-empty slash-separated components.
+    ## Return the non-empty components after any drive or UNC prefix.
     pub fn components(&self) -> Vec[&str]:
         var parts: Vec[&str] = []
-        for part in self.text.split("/"):
-            if not part.is_empty():
-                parts.push(part)
+        let bytes = self.text.bytes()
+        var start = root_len(self.as_str())
+        while start < bytes.len():
+            var end = start
+            while end < bytes.len() and not separator(bytes[end]):
+                end += 1
+            if end > start:
+                parts.push(self.text.get_range(start..end).expect("separator boundary"))
+            if end == bytes.len():
+                break
+            start = end + 1
         return parts
 
-    ## Lexically normalize redundant separators, '.' components, and resolvable '..' components.
+    ## Remove redundant separators and dots, keeping parents within the root.
     pub fn normalize(&self) -> PathBuf:
-        let abs = self.is_absolute()
+        let name = self.as_str()
+        let prefix = prefix_len(name)
+        let rooted = root_len(name) > prefix or prefix > 2
         var stack: Vec[&str] = []
-        for part in self.text.split("/"):
-            if part.is_empty() or part == ".":
+        let parts = self.components()
+        for i in 0..parts.len():
+            let part = parts[i]
+            if part == ".":
                 continue
             if part == "..":
                 if not stack.is_empty() and stack[stack.len() - 1] != "..":
                     let _ = stack.pop()
-                elif not abs:
+                elif not rooted:
                     stack.push("..")
             else:
                 stack.push(part)
-        var out = String.new()
-        if abs:
-            out.push('/')
+        var out = String.from(name.get_range(0..prefix).expect("prefix"))
+        if rooted:
+            out.push(native_separator())
         for i in 0..stack.len():
             if i > 0:
-                out.push('/')
+                out.push(native_separator())
             out.push_str(stack[i])
         if out.is_empty():
             out.push('.')
@@ -124,9 +184,7 @@ impl PathBuf:
             case Some(dir):
                 return PathBuf.from(dir).join(name)
             case None:
-                if self.is_absolute():
-                    return PathBuf.from("/").join(name)
-                return PathBuf.from(name)
+                return self.join(name)
 
     ## Return a copy with the file extension replaced or removed (when empty).
     pub fn with_extension(&self, ext: &str) -> PathBuf:
@@ -140,10 +198,25 @@ impl PathBuf:
             case None:
                 return PathBuf(text=self.text.clone())
 
+    fn same_root(&self, other: &PathBuf) -> bool:
+        let a = self.as_str()
+        let b = other.as_str()
+        let prefix = prefix_len(a)
+        if prefix != prefix_len(b):
+            return false
+        if prefix <= 2 and root_len(a) != root_len(b):
+            return false
+        for i in 0..prefix:
+            let x = a.bytes()[i]
+            let y = b.bytes()[i]
+            if x != y and not (separator(x) and separator(y)):
+                return false
+        return true
+
     ## Return whether self begins with all path components of prefix.
     pub fn starts_with(&self, prefix: &str) -> bool:
         let other = PathBuf.from(prefix)
-        if self.is_absolute() != other.is_absolute():
+        if not self.same_root(&other):
             return false
         let a = self.components()
         let b = other.components()
@@ -157,7 +230,7 @@ impl PathBuf:
     ## Strip prefix components from self, returning the relative remainder if matched.
     pub fn strip_prefix(&self, prefix: &str) -> Option[PathBuf]:
         let other = PathBuf.from(prefix)
-        if self.is_absolute() != other.is_absolute():
+        if not self.same_root(&other):
             return None
         let a = self.components()
         let b = other.components()
@@ -169,7 +242,7 @@ impl PathBuf:
         var out = String.new()
         for i in b.len()..a.len():
             if i > b.len():
-                out.push('/')
+                out.push(native_separator())
             out.push_str(a[i])
         return Some(PathBuf(text=out))
 

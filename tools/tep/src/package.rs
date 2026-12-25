@@ -13,6 +13,8 @@ use tep_compiler::Layer;
 struct Manifest {
     package: Package,
     #[serde(default)]
+    target: BTreeMap<String, Platform>,
+    #[serde(default)]
     build: Build,
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
@@ -33,9 +35,56 @@ struct Package {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Build {
+    target: Option<String>,
     runtime: Option<String>,
     kind: Option<String>,
 }
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Platform {
+    pub cpu: Option<String>,
+    pub profile: Option<String>,
+    pub sysroot: Option<PathBuf>,
+    pub linker: Option<PathBuf>,
+    pub runner: Option<String>,
+    #[serde(default)]
+    pub cfg: Vec<String>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, Dependency>,
+}
+
+fn manifest(root: &Path) -> Result<Manifest> {
+    let file = root.join("tep.toml");
+    toml::from_str(&fs::read_to_string(&file)?)
+        .with_context(|| format!("invalid {}", file.display()))
+}
+pub fn default_target(root: Option<&Path>) -> Result<Target> {
+    if let Some(root) = root
+        && let Some(name) = manifest(root)?.build.target
+    {
+        return target::lookup(&name);
+    }
+    target::lookup(HOST)
+}
+pub fn settings(root: Option<&Path>, t: Target) -> Result<Platform> {
+    let Some(root) = root else {
+        return Ok(Platform::default());
+    };
+    let mut settings = manifest(root)?.target.remove(t.triple).unwrap_or_default();
+    if let Some(p) = settings.sysroot.as_mut() {
+        *p = root.join(&*p);
+    }
+    if let Some(p) = settings.linker.as_mut()
+        && p.components().count() > 1
+    {
+        *p = root.join(&*p);
+    }
+    for key in &settings.cfg {
+        parse_flag(key).map_err(anyhow::Error::msg)?;
+    }
+    Ok(settings)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dependency {
@@ -65,6 +114,8 @@ pub struct Node {
 }
 #[derive(Clone, Debug)]
 pub struct Graph {
+    pub target: Target,
+    conditional: bool,
     pub root: PathBuf,
     pub nodes: BTreeMap<PathBuf, Node>,
 }
@@ -110,28 +161,43 @@ impl Graph {
     pub fn inspect(root: &Path) -> Result<Self> {
         let mut graph = Self {
             root: root.into(),
+            target: default_target(Some(root))?,
+            conditional: false,
             nodes: BTreeMap::new(),
         };
         graph.visit(root, &mut BTreeSet::new(), None)?;
         Ok(graph)
     }
 
-    pub fn resolve(manifest: Option<&Path>, locked: bool) -> Result<Self> {
+    pub fn resolve(manifest: Option<&Path>, locked: bool, target: Option<Target>) -> Result<Self> {
         let root = discover(manifest)?;
-        let (graph, pending) = Self::prepare(root, locked, None)?;
+        let (graph, pending) = Self::prepare(root, locked, None, target)?;
         if let Some(file) = pending {
-            file.persist(graph.root.join("tep.lock"))?;
+            file.persist(graph.lock_path())?;
         }
         Ok(graph)
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.root.join(if self.conditional {
+            format!("tep.{}.lock", self.target.triple)
+        } else {
+            "tep.lock".to_owned()
+        })
+    }
     fn prepare(
         root: PathBuf,
         locked: bool,
         replacement: Option<&str>,
+        target: Option<Target>,
     ) -> Result<(Self, Option<tempfile::NamedTempFile>)> {
         let mut graph = Self {
             root: root.clone(),
+            target: match target {
+                Some(t) => t,
+                None => default_target(Some(&root))?,
+            },
+            conditional: false,
             nodes: BTreeMap::new(),
         };
         graph
@@ -174,7 +240,7 @@ impl Graph {
             format: 1,
             package: packages,
         })?;
-        let path = root.join("tep.lock");
+        let path = graph.lock_path();
         if fs::read_to_string(&path).ok().as_ref() != Some(&lock) {
             ensure!(
                 !locked,
@@ -217,8 +283,21 @@ impl Graph {
             contents = fs::read_to_string(&file)?;
             &contents
         };
-        let manifest: Manifest =
+        let mut manifest: Manifest =
             toml::from_str(text).with_context(|| format!("invalid {}", file.display()))?;
+        for (name, platform) in manifest.target {
+            let t = target::lookup(&name)?;
+            ensure!(t.triple == name, "use canonical target '{}'", t.triple);
+            self.conditional |= !platform.dependencies.is_empty();
+            if self.target == t {
+                for (alias, dep) in platform.dependencies {
+                    ensure!(
+                        manifest.dependencies.insert(alias.clone(), dep).is_none(),
+                        "duplicate dependency {alias}"
+                    );
+                }
+            }
+        }
         let pkg = manifest.package;
         ensure!(valid_name(&pkg.name), "invalid package name '{}'", pkg.name);
         ensure!(pkg.edition == "1", "expected edition 1");

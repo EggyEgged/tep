@@ -8,6 +8,7 @@
 // and async.inc. Reuses dlopen'd OpenSSL (tls.inc) so non-TLS binaries never
 // require -lssl/-lcrypto.
 
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,10 +24,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
+
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 // ---------------------------------------------------------------------------
 // Result-slot writers (ABI offsets supplied by emit/async_io.rs)
@@ -85,7 +87,11 @@ static int tep_async_io_dup_fd(uint64_t src, uint64_t *out) {
     int err = tep_async_io_check_fd(src, &fd);
     if (err) return err;
     int copy;
+#ifdef _WIN32
+    copy = _dup(fd);
+#else
     do { copy = fcntl(fd, F_DUPFD_CLOEXEC, 0); } while (copy < 0 && errno == EINTR);
+#endif
     if (copy < 0) return io_failure();
     *out = (uint64_t)copy;
     return 0;
@@ -102,6 +108,7 @@ static int tep_async_io_dup_bytes(const unsigned char *src, size_t len, unsigned
     return 0;
 }
 
+#ifndef _WIN32
 static int tep_async_io_dup_cstr(const unsigned char *src, size_t len, char **out) {
     *out = NULL;
     if (len == SIZE_MAX || (len && (!src || memchr(src, 0, len)))) return EINVAL;
@@ -112,6 +119,8 @@ static int tep_async_io_dup_cstr(const unsigned char *src, size_t len, char **ou
     *out = copy;
     return 0;
 }
+
+#endif
 
 static int tep_async_io_dup_buf_list(const TepBuffer *src, size_t count,
                                      TepBuffer **out_list, size_t *out_count) {
@@ -144,6 +153,15 @@ static void tep_async_io_free_buf_list(TepBuffer *list, size_t count) {
     free(list);
 }
 
+#ifdef _WIN32
+int tep_rt_async_fd_close(uint64_t fd) { return tep_rt_close(fd); }
+int tep_rt_async_process_reap(uint64_t pid) {
+    uint64_t status;
+    (void)tep_rt_child_kill(pid);
+    int err = tep_rt_child_wait(pid, &status);
+    return err == ECHILD ? 0 : err;
+}
+#else
 static void tep_async_io_close_reactor_fd(int fd) {
     if (fd < 0) return;
     (void)tep_rt_async_reactor_deregister_fd(fd);
@@ -409,7 +427,7 @@ static uint8_t tep_async_io_tcp_listen_poll(void *raw, void *cx, void *out) {
     const struct sockaddr *addr = NULL;
     socklen_t addrlen = 0;
     while (tep_async_io_dns_next(&s->dns, &family, &proto, &addr, &addrlen)) {
-        int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
+        int fd = tep_socket(family, SOCK_STREAM, proto, 1);
         if (fd < 0) {
             err = io_failure();
             continue;
@@ -472,7 +490,7 @@ static uint8_t tep_async_io_tcp_accept_poll(void *raw, void *cx, void *out) {
         return 1;
     }
     for (;;) {
-        int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        int cfd = tep_accept(lfd, 1);
         if (cfd >= 0) {
             tep_async_io_reset_fd(cfd);
             tep_async_io_write_ok_u64(out, s->ok_off, (uint64_t)cfd);
@@ -584,7 +602,7 @@ static uint8_t tep_async_io_tcp_connect_poll(void *raw, void *cx, void *out) {
             tep_async_io_write_err(out, s->err_off, s->last_err ? s->last_err : EADDRNOTAVAIL);
             return 1;
         }
-        int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
+        int fd = tep_socket(family, SOCK_STREAM, proto, 1);
         if (fd < 0) {
             s->last_err = io_failure();
             continue;
@@ -1000,7 +1018,7 @@ static uint8_t tep_async_io_udp_bind_poll(void *raw, void *cx, void *out) {
     const struct sockaddr *addr = NULL;
     socklen_t addrlen = 0;
     while (tep_async_io_dns_next(&s->dns, &family, &proto, &addr, &addrlen)) {
-        int fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
+        int fd = tep_socket(family, SOCK_DGRAM, proto, 1);
         if (fd < 0) {
             err = io_failure();
             continue;
@@ -1175,7 +1193,7 @@ static uint8_t tep_async_io_udp_recv_poll(void *raw, void *cx, void *out) {
     for (;;) {
         // Peek 1 byte first so waiting tasks keep zero heap buffer allocated.
         unsigned char probe = 0;
-        ssize_t peek = recvfrom(fd, &probe, 1, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT, NULL, NULL);
+        ssize_t peek = recvfrom(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT, NULL, NULL);
         if (peek < 0) {
             int e = errno ? errno : EIO;
             if (e == EINTR) continue;
@@ -1194,19 +1212,16 @@ static uint8_t tep_async_io_udp_recv_poll(void *raw, void *cx, void *out) {
         TepBuffer addr;
         tep_rt_buffer(&data, 0, 1);
         tep_rt_buffer(&addr, 0, 1);
-        size_t alloc_want = (size_t)peek;
-        if (alloc_want > s->limit) alloc_want = s->limit;
-        if (alloc_want && !grow(&data, alloc_want, 1)) {
+        // A peek indicates readiness only. A competing receiver can change
+        // the next datagram and some kernels report only the single byte.
+        if (!grow(&data, s->limit, 1)) {
             tep_async_io_write_err(out, s->err_off, ENOMEM);
             return 1;
         }
         struct sockaddr_storage ss;
-        socklen_t slen = sizeof(ss);
         ssize_t n;
         do {
-            slen = sizeof(ss);
-            n = recvfrom(fd, data.data, s->limit, MSG_TRUNC | MSG_DONTWAIT,
-                         (struct sockaddr *)&ss, &slen);
+            n = read_datagram(fd, data.data, s->limit, MSG_DONTWAIT, &ss);
         } while (n < 0 && errno == EINTR);
         if (n < 0) {
             int e = errno ? errno : EIO;
@@ -1691,7 +1706,7 @@ static uint8_t tep_async_io_tls_connect_poll(void *raw, void *cx, void *out) {
                 tep_async_io_write_err(out, s->err_off, s->last_err ? s->last_err : EADDRNOTAVAIL);
                 return 1;
             }
-            int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
+            int fd = tep_socket(family, SOCK_STREAM, proto, 1);
             if (fd < 0) {
                 s->last_err = io_failure();
                 continue;
@@ -1833,7 +1848,7 @@ static uint8_t tep_async_io_tls_accept_poll(void *raw, void *cx, void *out) {
                 tep_async_io_write_err(out, s->err_off, EBADF);
                 return 1;
             }
-            int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            int cfd = tep_accept(lfd, 1);
             if (cfd >= 0) {
                 tep_async_io_reset_fd(cfd);
                 TepSsl *ssl = tls_api.SSL_new(s->acc->ctx);
@@ -2175,6 +2190,7 @@ void tep_rt_async_tls_shutdown_new(uint64_t handle, size_t err_off, TepAsyncFutu
 }
 
 // ---------------------------------------------------------------------------
+#endif
 // Blocking-pool Async Filesystem (ref-counted, cancellation-safe)
 // ---------------------------------------------------------------------------
 

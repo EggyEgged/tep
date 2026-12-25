@@ -101,6 +101,40 @@ A DMA buffer must stay live and at a stable address until hardware completion. E
 - Run the trace, a long constant input and repeated transitions. Verify identical results in development and optimized profiles.
 - Test the panic route and platform startup in an emulator before hardware trials. Publish actual target names and measured budgets only after a reproducible run.
 
+## Cortex-M, AArch64 and RISC-V in QEMU
+
+The [pulse counter](../../examples/systems/boards/README.md) runs on
+`thumbv7m-none-eabi`, `aarch64-unknown-none` and
+`riscv64imac-unknown-none-elf`. The same source selects UART registers
+and exception handling with `@cfg`. Cortex-M uses PendSV, AArch64 an
+assembly vector and C export for EL1 SVC, and RISC-V a machine software
+interrupt. Their linker scripts define the memory regions and stack bounds.
+
+```sh
+cargo build --locked
+target/debug/tep build examples/systems/boards/pulses.tep \
+    --target examples/systems/boards/cortex_m.toml -o target/pulses.elf
+python3 scripts/boards.py
+```
+
+A bare triple alone is useful for checking or emitting code. To start a
+complete image, supply a trusted TOML with `triple`, `startup`,
+`linker_script`, `entry` and an optional `panic_handler`. Paths resolve
+relative to the TOML. The driver assembles startup separately and links
+without a host CRT. The default core budget excludes dynamic allocation.
+
+The [heap example](../../examples/systems/boards/aarch64_heap.toml)
+also sets `heap_provider` to a C file. Its `uintptr_t tep_heap_start(void)`
+and `uintptr_t tep_heap_end(void)` return stable bounds of an exclusive
+writable region, with an **exclusive** end address. Startup must initialize
+BSS. The allocator rounds the base up to 16 bytes. No interrupt handler or
+second CPU may enter this allocator. The sample repeatedly grows and drops
+vectors and checks a failed reservation. Arbitrary allocation APIs, floating
+formatting and compiler helper routines may require further platform code.
+
+Use the supplied scripts only in isolated emulators. They attach no host
+disks and perform no bootloader or firmware installation.
+
 ## Build and boot the x86-64 demonstrations
 
 Use trusted source files and target descriptions. From the repository root with
@@ -140,7 +174,7 @@ checks feature queries against individual bits before exiting.
 ### Target and platform contracts
 
 * `--target` accepts a TOML path on `build` and `check`. See the
-  [board description](../../examples/systems/kernel/qemu.toml). The supported
+  [board description](../../examples/systems/kernel/qemu.toml). The PC
   triple is `x86_64-unknown-none-elf`, with little-endian 64-bit pointers and
   System V C calls. The driver checks against core, disables hosted main
   generation and the red zone, and omits all default libraries. An image

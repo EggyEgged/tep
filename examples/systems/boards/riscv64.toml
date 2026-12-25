@@ -1,0 +1,5 @@
+triple = "riscv64imac-unknown-none-elf"
+entry = "reset"
+startup = "riscv64.S"
+linker_script = "riscv64.ld"
+panic_handler = "fault"

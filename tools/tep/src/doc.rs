@@ -90,13 +90,15 @@ fn render_source_html(src: &Source, title: &str) -> Result<String> {
 }
 
 fn render_module_sections(
+    config: &Config,
     src: &Source,
     src_href: &str,
     mod_prefix: Option<&str>,
     start_id: usize,
 ) -> Result<(String, String, usize)> {
     let (tokens, _) = lex(src);
-    let (module, _) = parse(src, &tokens);
+    let (mut module, _) = parse(src, &tokens);
+    module.items.retain(|i| config.enabled(i));
     let mut index = String::new();
     let mut entries = String::new();
     let mut count = start_id;
@@ -212,12 +214,29 @@ fn render_page(title: &str, nav: &str, entries: &str) -> String {
         .replacen("{{entries}}", entries, 1)
 }
 
-pub fn render_workspace_index(root: &Path, members: &[(String, PathBuf)]) -> Result<PathBuf> {
+pub fn render_workspace_index(
+    root: &Path,
+    members: &[(String, PathBuf)],
+    selected: Option<Target>,
+) -> Result<PathBuf> {
     let mut nav = String::from("<div class=\"mod-nav\"><strong>Workspace members</strong>");
     let mut entries = String::new();
-    for (name, _) in members {
+    let explicit = selected.filter(|t| t.triple != HOST);
+    for (name, member) in members {
         let escaped = escape(name);
-        let href = format!("../{}/doc/index.html", escape(name));
+        let triple = if let Some(t) = selected {
+            t
+        } else {
+            package::default_target(Some(member))?
+        }
+        .triple;
+        let prefix = if explicit.is_some() { "../.." } else { ".." };
+        let component = if triple == HOST {
+            String::new()
+        } else {
+            format!("{triple}/")
+        };
+        let href = format!("{prefix}/{}/{component}doc/index.html", escape(name));
         writeln!(nav, "<a href=\"{href}\">{escaped}</a>")?;
         writeln!(
             entries,
@@ -227,7 +246,10 @@ pub fn render_workspace_index(root: &Path, members: &[(String, PathBuf)]) -> Res
     nav.push_str("</div>");
     let html = render_page("Workspace API", &nav, &entries);
     let key = blake3::hash(html.as_bytes()).to_hex();
-    let path = root.join("build/doc/index.html");
+    let path = root
+        .join("build")
+        .join(explicit.map_or("", |t| t.triple))
+        .join("doc/index.html");
     artifact::build(&path, &key, |file| Ok(fs::write(file, html)?))?;
     Ok(path)
 }
@@ -274,7 +296,21 @@ pub fn generate(opts: &Common, dir: Option<PathBuf>) -> Result<i32> {
         eprintln!("error: no matching target");
         return Ok(2);
     }
+    let title = if opts.spec().triple == HOST {
+        title
+    } else {
+        format!("{title} · {}", opts.spec().triple)
+    };
     let out_dir = dir.unwrap_or_else(|| {
+        if opts.spec().triple != HOST {
+            return opts
+                .project
+                .workspace_output
+                .clone()
+                .unwrap_or_else(|| root.join("build"))
+                .join(opts.spec().triple)
+                .join("doc");
+        }
         opts.project
             .workspace_output
             .as_ref()
@@ -341,13 +377,19 @@ pub fn generate(opts: &Common, dir: Option<PathBuf>) -> Result<i32> {
     for (idx, (label, slug, text)) in unique_sources.iter().enumerate() {
         let src = Source::new(idx, Path::new(label), text.clone());
         let src_href = format!("src/{slug}.html");
-        let (mod_index, mod_entries, new_id) =
-            render_module_sections(&src, &src_href, multi.then_some(label.as_str()), next_id)?;
+        let (mod_index, mod_entries, new_id) = render_module_sections(
+            &opts.config()?,
+            &src,
+            &src_href,
+            multi.then_some(label.as_str()),
+            next_id,
+        )?;
         next_id = new_id;
         all_index.push_str(&mod_index);
         all_entries.push_str(&mod_entries);
         if multi {
-            let (page_index, page_entries, _) = render_module_sections(&src, &src_href, None, 0)?;
+            let (page_index, page_entries, _) =
+                render_module_sections(&opts.config()?, &src, &src_href, None, 0)?;
             let page_html = render_page(
                 &format!("{title} · {label}"),
                 &format!("{mod_nav}{page_index}"),

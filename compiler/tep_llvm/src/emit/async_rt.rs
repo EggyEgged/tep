@@ -3,7 +3,8 @@ use super::*;
 
 impl Emitter<'_> {
     fn async_align_expr(&self, ty: &str) -> String {
-        format!("ptrtoint (ptr getelementptr ({{ i1, {ty} }}, ptr null, i32 0, i32 1) to i64)")
+        let word = self.word();
+        format!("ptrtoint (ptr getelementptr ({{ i1, {ty} }}, ptr null, i32 0, i32 1) to {word})")
     }
 
     fn async_size_expr(&self, ty: &Ty) -> String {
@@ -44,7 +45,8 @@ impl Emitter<'_> {
     }
 
     fn async_field_offset(&self, aggregate_ty: &str, indices: &str) -> String {
-        format!("ptrtoint (ptr getelementptr ({aggregate_ty}, ptr null, {indices}) to i64)")
+        let word = self.word();
+        format!("ptrtoint (ptr getelementptr ({aggregate_ty}, ptr null, {indices}) to {word})")
     }
 
     fn async_try_send_result(
@@ -213,6 +215,9 @@ impl Emitter<'_> {
         args: &[Local],
         span: Span,
     ) -> Result<String> {
+        let int_result = self.runtime_result("i32");
+        let byte_arg = self.runtime_arg("i8");
+        let word = self.word();
         match op {
             // ---------------------------------------------------------------
             // Runtime lifecycle
@@ -225,9 +230,9 @@ impl Emitter<'_> {
             }
             AsyncOp::RuntimeMultiThread => {
                 let workers = self.load(body, args[0]);
-                self.declare("ptr @tep_rt_async_rt_multi_thread(i64)");
+                self.declare(format!("ptr @tep_rt_async_rt_multi_thread({word})"));
                 let rt = self.reg(format!(
-                    "call ptr @tep_rt_async_rt_multi_thread(i64 {workers})"
+                    "call ptr @tep_rt_async_rt_multi_thread({word} {workers})"
                 ));
                 self.async_guard_non_null(&rt, span, "async runtime allocation failed");
                 Ok(rt)
@@ -309,9 +314,9 @@ impl Emitter<'_> {
                 } else {
                     "tep_rt_async_spawn_local"
                 };
-                self.declare(format!("ptr @{sym}(ptr, ptr, ptr, i64, i64, ptr)"));
+                self.declare(format!("ptr @{sym}(ptr, ptr, ptr, {word}, {word}, ptr)"));
                 let task = self.reg(format!(
-                    "call ptr @{sym}(ptr {rt_val}, ptr {state}, ptr {vtable}, i64 {size}, i64 {align}, ptr {drop_fn})"
+                    "call ptr @{sym}(ptr {rt_val}, ptr {state}, ptr {vtable}, {word} {size}, {word} {align}, ptr {drop_fn})"
                 ));
                 self.async_guard_non_null(&task, span, "task spawn failed");
                 Ok(task)
@@ -324,9 +329,11 @@ impl Emitter<'_> {
                 let size = self.async_size_expr(elem);
                 let task = self.load(body, args[0]);
                 let slot = self.scratch("{ ptr, ptr }");
-                self.declare("void @tep_rt_async_task_join_new(ptr, i64, ptr)");
+                self.declare(format!(
+                    "void @tep_rt_async_task_join_new(ptr, {word}, ptr)"
+                ));
                 self.line(format!(
-                    "  call void @tep_rt_async_task_join_new(ptr {task}, i64 {size}, ptr {slot})"
+                    "  call void @tep_rt_async_task_join_new(ptr {task}, {word} {size}, ptr {slot})"
                 ));
                 Ok(self.reg(format!("load {{ ptr, ptr }}, ptr {slot}")))
             }
@@ -338,9 +345,9 @@ impl Emitter<'_> {
             }
             AsyncOp::TaskIsFinished => {
                 let task = self.async_load_ref_ptr(body, args[0]);
-                self.declare("i32 @tep_rt_async_task_is_finished(ptr)");
+                self.declare(format!("{int_result} @tep_rt_async_task_is_finished(ptr)"));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_async_task_is_finished(ptr {task})"
+                    "call {int_result} @tep_rt_async_task_is_finished(ptr {task})"
                 ));
                 Ok(self.reg(format!("icmp ne i32 {rc}, 0")))
             }
@@ -389,9 +396,11 @@ impl Emitter<'_> {
                 let state = self.reg(format!("extractvalue {{ ptr, ptr }} {fut}, 0"));
                 let vtable = self.reg(format!("extractvalue {{ ptr, ptr }} {fut}, 1"));
                 let slot = self.scratch("{ ptr, ptr }");
-                self.declare("void @tep_rt_async_timeout_ms_new(i64, ptr, ptr, i64, i8, ptr)");
+                self.declare(format!(
+                    "void @tep_rt_async_timeout_ms_new(i64, ptr, ptr, {word}, {byte_arg}, ptr)"
+                ));
                 self.line(format!(
-                    "  call void @tep_rt_async_timeout_ms_new(i64 {ms}, ptr {state}, ptr {vtable}, i64 {ok_offset}, i8 {has_val}, ptr {slot})"
+                    "  call void @tep_rt_async_timeout_ms_new(i64 {ms}, ptr {state}, ptr {vtable}, {word} {ok_offset}, {byte_arg} {has_val}, ptr {slot})"
                 ));
                 Ok(self.reg(format!("load {{ ptr, ptr }}, ptr {slot}")))
             }
@@ -440,10 +449,10 @@ impl Emitter<'_> {
                 let b_vt = self.reg(format!("extractvalue {{ ptr, ptr }} {fb}, 1"));
                 let slot = self.scratch("{ ptr, ptr }");
                 self.declare(
-                    "void @tep_rt_async_join2_new(ptr, ptr, i64, i64, ptr, ptr, ptr, i64, i64, ptr, i64, i64, i8, i8, ptr)",
+                    format!("void @tep_rt_async_join2_new(ptr, ptr, {word}, {word}, ptr, ptr, ptr, {word}, {word}, ptr, {word}, {word}, {byte_arg}, {byte_arg}, ptr)"),
                 );
                 self.line(format!(
-                    "  call void @tep_rt_async_join2_new(ptr {a_state}, ptr {a_vt}, i64 {a_size}, i64 {a_align}, ptr {a_drop}, ptr {b_state}, ptr {b_vt}, i64 {b_size}, i64 {b_align}, ptr {b_drop}, i64 {a_off}, i64 {b_off}, i8 {a_has}, i8 {b_has}, ptr {slot})"
+                    "  call void @tep_rt_async_join2_new(ptr {a_state}, ptr {a_vt}, {word} {a_size}, {word} {a_align}, ptr {a_drop}, ptr {b_state}, ptr {b_vt}, {word} {b_size}, {word} {b_align}, ptr {b_drop}, {word} {a_off}, {word} {b_off}, {byte_arg} {a_has}, {byte_arg} {b_has}, ptr {slot})"
                 ));
                 Ok(self.reg(format!("load {{ ptr, ptr }}, ptr {slot}")))
             }
@@ -466,14 +475,18 @@ impl Emitter<'_> {
                 };
                 let elem_drop = self.async_drop_fn(elem);
                 let vec_val = self.load(body, args[0]);
-                let data = self.reg(format!("extractvalue {{ ptr, i64, i64 }} {vec_val}, 0"));
-                let len = self.reg(format!("extractvalue {{ ptr, i64, i64 }} {vec_val}, 1"));
+                let data = self.reg(format!(
+                    "extractvalue {{ ptr, {word}, {word} }} {vec_val}, 0"
+                ));
+                let len = self.reg(format!(
+                    "extractvalue {{ ptr, {word}, {word} }} {vec_val}, 1"
+                ));
                 let slot = self.scratch("{ ptr, ptr }");
                 self.declare(
-                    "void @tep_rt_async_join_all_new(ptr, i64, i64, i64, i64, ptr, i8, ptr)",
+                    format!("void @tep_rt_async_join_all_new(ptr, {word}, {word}, {word}, {word}, ptr, {byte_arg}, ptr)"),
                 );
                 self.line(format!(
-                    "  call void @tep_rt_async_join_all_new(ptr {data}, i64 {len}, i64 {elem_size}, i64 {elem_align}, i64 {elem_stride}, ptr {elem_drop}, i8 {has_val}, ptr {slot})"
+                    "  call void @tep_rt_async_join_all_new(ptr {data}, {word} {len}, {word} {elem_size}, {word} {elem_align}, {word} {elem_stride}, ptr {elem_drop}, {byte_arg} {has_val}, ptr {slot})"
                 ));
                 // The input Vec's future pairs were moved into the join_all state; free only the outer Vec buffer.
                 self.declare("void @tep_rt_free(ptr)");
@@ -510,10 +523,10 @@ impl Emitter<'_> {
                 let b_vt = self.reg(format!("extractvalue {{ ptr, ptr }} {fb}, 1"));
                 let slot = self.scratch("{ ptr, ptr }");
                 self.declare(
-                    "void @tep_rt_async_select2_new(ptr, ptr, ptr, ptr, i64, i64, i8, i8, ptr)",
+                    format!("void @tep_rt_async_select2_new(ptr, ptr, ptr, ptr, {word}, {word}, {byte_arg}, {byte_arg}, ptr)"),
                 );
                 self.line(format!(
-                    "  call void @tep_rt_async_select2_new(ptr {a_state}, ptr {a_vt}, ptr {b_state}, ptr {b_vt}, i64 {first_off}, i64 {second_off}, i8 {a_has}, i8 {b_has}, ptr {slot})"
+                    "  call void @tep_rt_async_select2_new(ptr {a_state}, ptr {a_vt}, ptr {b_state}, ptr {b_vt}, {word} {first_off}, {word} {second_off}, {byte_arg} {a_has}, {byte_arg} {b_has}, ptr {slot})"
                 ));
                 Ok(self.reg(format!("load {{ ptr, ptr }}, ptr {slot}")))
             }
@@ -547,9 +560,11 @@ impl Emitter<'_> {
             }
             AsyncOp::CancelTokenIsCancelled => {
                 let tok = self.async_load_ref_ptr(body, args[0]);
-                self.declare("i32 @tep_rt_async_cancel_token_is_cancelled(ptr)");
+                self.declare(format!(
+                    "{int_result} @tep_rt_async_cancel_token_is_cancelled(ptr)"
+                ));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_async_cancel_token_is_cancelled(ptr {tok})"
+                    "call {int_result} @tep_rt_async_cancel_token_is_cancelled(ptr {tok})"
                 ));
                 Ok(self.reg(format!("icmp ne i32 {rc}, 0")))
             }
@@ -579,9 +594,11 @@ impl Emitter<'_> {
                     self.async_align_expr(&elem_ty)
                 };
                 let drop_fn = self.async_drop_fn(elem);
-                self.declare("ptr @tep_rt_async_mutex_new(ptr, i64, i64, ptr)");
+                self.declare(format!(
+                    "ptr @tep_rt_async_mutex_new(ptr, {word}, {word}, ptr)"
+                ));
                 let m = self.reg(format!(
-                    "call ptr @tep_rt_async_mutex_new(ptr %l{}, i64 {size}, i64 {align}, ptr {drop_fn})",
+                    "call ptr @tep_rt_async_mutex_new(ptr %l{}, {word} {size}, {word} {align}, ptr {drop_fn})",
                     args[0]
                 ));
                 self.async_guard_non_null(&m, span, "async mutex allocation failed");
@@ -604,9 +621,11 @@ impl Emitter<'_> {
                 let m = self.async_load_ref_ptr(body, args[0]);
                 let data_slot = self.scratch("ptr");
                 self.line(format!("  store ptr null, ptr {data_slot}"));
-                self.declare("i32 @tep_rt_async_mutex_try_lock(ptr, ptr)");
+                self.declare(format!(
+                    "{int_result} @tep_rt_async_mutex_try_lock(ptr, ptr)"
+                ));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_async_mutex_try_lock(ptr {m}, ptr {data_slot})"
+                    "call {int_result} @tep_rt_async_mutex_try_lock(ptr {m}, ptr {data_slot})"
                 ));
                 let ok = self.reg(format!("icmp ne i32 {rc}, 0"));
                 let data = self.reg(format!("load ptr, ptr {data_slot}"));
@@ -650,9 +669,11 @@ impl Emitter<'_> {
                 };
                 let drop_fn = self.async_drop_fn(elem);
                 let cap = self.load(body, args[0]);
-                self.declare("ptr @tep_rt_async_chan_bounded(i64, i64, i64, i64, ptr)");
+                self.declare(format!(
+                    "ptr @tep_rt_async_chan_bounded({word}, {word}, {word}, {word}, ptr)"
+                ));
                 let ch = self.reg(format!(
-                    "call ptr @tep_rt_async_chan_bounded(i64 {cap}, i64 {size}, i64 {align}, i64 {size}, ptr {drop_fn})"
+                    "call ptr @tep_rt_async_chan_bounded({word} {cap}, {word} {size}, {word} {align}, {word} {size}, ptr {drop_fn})"
                 ));
                 self.async_guard_non_null(&ch, span, "async channel allocation failed");
                 Ok(self.async_pair_ptr(&ch))
@@ -673,9 +694,11 @@ impl Emitter<'_> {
                     self.async_align_expr(&elem_ty)
                 };
                 let drop_fn = self.async_drop_fn(elem);
-                self.declare("ptr @tep_rt_async_chan_unbounded(i64, i64, i64, ptr)");
+                self.declare(format!(
+                    "ptr @tep_rt_async_chan_unbounded({word}, {word}, {word}, ptr)"
+                ));
                 let ch = self.reg(format!(
-                    "call ptr @tep_rt_async_chan_unbounded(i64 {size}, i64 {align}, i64 {size}, ptr {drop_fn})"
+                    "call ptr @tep_rt_async_chan_unbounded({word} {size}, {word} {align}, {word} {size}, ptr {drop_fn})"
                 ));
                 self.async_guard_non_null(&ch, span, "async channel allocation failed");
                 Ok(self.async_pair_ptr(&ch))
@@ -707,18 +730,22 @@ impl Emitter<'_> {
                     self.async_field_offset(&res_llvm, "i32 0, i32 2, i32 0, i32 1, i32 0");
                 let ch = self.async_load_ref_ptr(body, args[0]);
                 let slot = self.scratch("{ ptr, ptr }");
-                self.declare("void @tep_rt_async_chan_send_new(ptr, ptr, i64, i64, ptr)");
+                self.declare(format!(
+                    "void @tep_rt_async_chan_send_new(ptr, ptr, {word}, {word}, ptr)"
+                ));
                 self.line(format!(
-                    "  call void @tep_rt_async_chan_send_new(ptr {ch}, ptr %l{}, i64 {err_tag_off}, i64 {err_val_off}, ptr {slot})",
+                    "  call void @tep_rt_async_chan_send_new(ptr {ch}, ptr %l{}, {word} {err_tag_off}, {word} {err_val_off}, ptr {slot})",
                     args[1]
                 ));
                 Ok(self.reg(format!("load {{ ptr, ptr }}, ptr {slot}")))
             }
             AsyncOp::AsyncChanTrySend => {
                 let ch = self.async_load_ref_ptr(body, args[0]);
-                self.declare("i32 @tep_rt_async_chan_try_send(ptr, ptr)");
+                self.declare(format!(
+                    "{int_result} @tep_rt_async_chan_try_send(ptr, ptr)"
+                ));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_async_chan_try_send(ptr {ch}, ptr %l{})",
+                    "call {int_result} @tep_rt_async_chan_try_send(ptr {ch}, ptr %l{})",
                     args[1]
                 ));
                 self.async_try_send_result(body, out, args[1], &rc)
@@ -740,9 +767,11 @@ impl Emitter<'_> {
                 };
                 let ch = self.async_load_ref_ptr(body, args[0]);
                 let slot = self.scratch("{ ptr, ptr }");
-                self.declare("void @tep_rt_async_chan_recv_new(ptr, i64, ptr)");
+                self.declare(format!(
+                    "void @tep_rt_async_chan_recv_new(ptr, {word}, ptr)"
+                ));
                 self.line(format!(
-                    "  call void @tep_rt_async_chan_recv_new(ptr {ch}, i64 {ok_off}, ptr {slot})"
+                    "  call void @tep_rt_async_chan_recv_new(ptr {ch}, {word} {ok_off}, ptr {slot})"
                 ));
                 Ok(self.reg(format!("load {{ ptr, ptr }}, ptr {slot}")))
             }
@@ -753,21 +782,25 @@ impl Emitter<'_> {
                 let elem_ty = self.ty(&out_args[0]);
                 let slot = self.scratch(&elem_ty);
                 let ch = self.async_load_ref_ptr(body, args[0]);
-                self.declare("i32 @tep_rt_async_chan_try_recv(ptr, ptr)");
+                self.declare(format!(
+                    "{int_result} @tep_rt_async_chan_try_recv(ptr, ptr)"
+                ));
                 let rc = self.reg(format!(
-                    "call i32 @tep_rt_async_chan_try_recv(ptr {ch}, ptr {slot})"
+                    "call {int_result} @tep_rt_async_chan_try_recv(ptr {ch}, ptr {slot})"
                 ));
                 self.async_try_recv_result(out, &slot, &rc)
             }
             AsyncOp::AsyncChanLen => {
                 let ch = self.async_load_ref_ptr(body, args[0]);
-                self.declare("i64 @tep_rt_async_chan_len(ptr)");
-                Ok(self.reg(format!("call i64 @tep_rt_async_chan_len(ptr {ch})")))
+                self.declare(format!("{word} @tep_rt_async_chan_len(ptr)"));
+                Ok(self.reg(format!("call {word} @tep_rt_async_chan_len(ptr {ch})")))
             }
             AsyncOp::AsyncChanIsClosed => {
                 let ch = self.async_load_ref_ptr(body, args[0]);
-                self.declare("i32 @tep_rt_async_chan_is_closed(ptr)");
-                let rc = self.reg(format!("call i32 @tep_rt_async_chan_is_closed(ptr {ch})"));
+                self.declare(format!("{int_result} @tep_rt_async_chan_is_closed(ptr)"));
+                let rc = self.reg(format!(
+                    "call {int_result} @tep_rt_async_chan_is_closed(ptr {ch})"
+                ));
                 Ok(self.reg(format!("icmp ne i32 {rc}, 0")))
             }
             _ => self.async_io_op(body, out, op, args, span),

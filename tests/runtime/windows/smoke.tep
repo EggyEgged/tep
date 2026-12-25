@@ -1,0 +1,70 @@
+# Run in an empty working directory with the MinGW target, locally or in Wine.
+import std.env
+import std.fs
+import std.io
+import std.net
+import std.process
+import std.random
+import std.thread
+import std.time
+
+async fn main() -> Result[(), io.Error]:
+    let args = env.args()?
+    if args.len() > 1:
+        print(args[1])
+        return Ok(())
+
+    let filename = "δοκιμή-🐍.txt"
+    let body = "UTF-8 λ"
+    assert(not fs.exists(filename)?)
+    (await fs.write_text_async(filename, body))?
+    let file = (await fs.read_text_async(filename))?
+    assert(file.as_str() == body)
+    assert(fs.file_size(filename)? == 8)
+    let tmp = fs.temp_file("tep-")?
+    fs.write_text_atomic(&tmp, body)?
+    assert(fs.read_text(&tmp)?.as_str() == body)
+    fs.remove_file(&tmp)?
+    fs.remove_file(filename)?
+    assert(fs.read_text(filename).unwrap_err().is_not_found())
+    assert(not env.get("PATH")?.is_empty())
+    assert(not env.current_dir()?.is_empty())
+    assert(random.fill_bytes(12)?.len() == 12)
+    assert(time.Timestamp.now()?.unix_seconds() > 0)
+    let worker = thread.spawn(move || 42).expect("thread")
+    assert(worker.join() == 42)
+
+    let listener = net.TcpListener.bind("127.0.0.1", 0)?
+    var client = net.TcpStream.connect("127.0.0.1", listener.local_port()?)?
+    var server = listener.accept()?
+    server.set_timeout(5000)?
+    client.write_all("x".bytes())?
+    let data = server.read(1)?
+    assert(data.len() == 1 and data[0] == 120)
+    server.close()?
+    client.close()?
+    listener.close()?
+
+    var udp = net.UdpSocket.bind("127.0.0.1", 0)?
+    udp.set_timeout(5000)?
+    let port = udp.local_port()?
+    udp.send_to("oversize".bytes(), "127.0.0.1", port)?
+    assert(udp.receive(1).is_err())
+    udp.send_to("ok".bytes(), "127.0.0.1", port)?
+    let (packet, _, _) = udp.receive_from(2)?
+    assert(String.from_utf8(packet).expect("UTF-8").as_str() == "ok")
+    udp.close()?
+
+    let exe = env.executable()?
+    var cmd = process.Command.new(&exe)
+    cmd.arg("quoted \"value\" and 🎉")
+    cmd.timeout_ms(15000)
+    let response = (await cmd.output_async())?
+    assert(response.status == 0)
+    assert(response.stdout_text()?.trim() == "quoted \"value\" and 🎉")
+    var unsupported = process.Command.new(&exe)
+    unsupported.arg("child")
+    unsupported.env_clear()
+    assert(unsupported.status().is_err())
+    print("Windows runtime checks passed")
+    return Ok(())

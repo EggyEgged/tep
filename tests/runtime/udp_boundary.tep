@@ -1,0 +1,15 @@
+import std.net
+
+async fn main():
+    var rx = (await net.AsyncUdpSocket.bind("127.0.0.1", 0)).expect("receiver")
+    let tx = (await net.AsyncUdpSocket.bind("127.0.0.1", 0)).expect("sender")
+    let port = rx.local_port().expect("port")
+    (await tx.send_to("oversize".bytes(), "127.0.0.1", port)).expect("send")
+    assert((await rx.recv_from(2)).is_err())
+    let msg = "abc".repeat(1000)
+    (await tx.send_to(msg.bytes(), "127.0.0.1", port)).expect("send")
+    let (bytes, _, _) = (await rx.recv_from(msg.len())).expect("exact size")
+    assert(String.from_utf8(bytes).expect("UTF-8").as_str() == msg.as_str())
+    (await tx.send_to("".bytes(), "127.0.0.1", port)).expect("empty")
+    let (empty, _, _) = (await rx.recv_from(1)).expect("empty receive")
+    assert(empty.len() == 0)

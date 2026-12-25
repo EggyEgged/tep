@@ -1,0 +1,17 @@
+import std.dynamic
+
+fn probe(path: &str, name: &str):
+    unsafe:
+        let lib = dynamic.Library.open(path).expect("library")
+        assert(lib.symbol(name).is_some())
+        assert(lib.symbol("tep_missing_test_symbol").is_none())
+        assert(lib.symbol("").is_none())
+        assert(dynamic.Library.open("").is_none())
+
+fn main():
+    if cfg("target_os=windows"):
+        probe("kernel32.dll", "GetCurrentProcessId")
+    elif cfg("target_os=macos"):
+        probe("/usr/lib/libSystem.B.dylib", "puts")
+    else:
+        probe("libc.so.6", "puts")

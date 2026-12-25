@@ -4,6 +4,42 @@
 
 The first [byte-counting experiment](../../benchmarks/count/README.md) covers one Linux host. The [implementation tracker](../../PROGRESS.md) lists current conformance tests. This chapter defines the evidence required before making claims about correctness, ease of use, safety, native performance or replacement readiness.
 
+## Cross-platform checks for 0.6
+
+Run these after the locked native builds. Install matching LLVM tools, Node,
+Zig or a WASI SDK, QEMU and a guest glibc as described in the
+[cross-compilation guide](../tools/cross-compilation.md). All the scripts
+fail on missing required tools. Select only the checks you can reproduce.
+
+```sh
+python3 scripts/targets.py --objects --browser --hosted wasm32-wasip1
+python3 scripts/targets.py --hosted x86_64-pc-linux-gnu --cc gcc
+python3 scripts/targets.py --hosted aarch64-unknown-linux-gnu \
+    --runner "qemu-aarch64 -L /usr/aarch64-linux-gnu" \
+    --cc "zig cc -target aarch64-linux-gnu.2.36" --simd-cpu neon
+python3 scripts/targets.py --hosted riscv64-unknown-linux-gnu --simd-cpu rv64gcv \
+    --runner "qemu-riscv64 -cpu rv64,v=true -L /usr/riscv64-linux-gnu"
+python3 scripts/boards.py
+target/release/tep run tests/runtime/udp_boundary.tep
+target/release/tep run tests/runtime/dynamic.tep
+```
+
+For the full Linux application suite, provide absolute guest paths and a
+C driver with the **guest** SQLite headers and library available. A wrapper
+can pass the right library directory and glibc version to Zig. For example,
+a Debian 13 SQLite library using `fmod@GLIBC_2.38` requires a newer glibc
+than the default Zig 2.36 selection. This run used 2.41 for that suite.
+
+```sh
+python3 scripts/apps.py --release --target aarch64-unknown-linux-gnu \
+    --linker aarch64-linux-gnu-gcc --runner "qemu-aarch64 -L /usr/aarch64-linux-gnu"
+```
+
+The [manual CI workflow](../../.github/workflows/portability.yml) expects
+a preprovisioned trusted x64 Linux runner with the `tep-cross` label.
+It does not install packages or run on incoming pull requests. See
+[platform evidence](platforms.md) and [Wine checks](../systems/platform-runtime.md).
+
 ## Test structure
 
 Keep source fixtures with expected acceptance, diagnostic code and primary span for rejected cases, or output bytes, status and observable cleanup events for successful cases. Declare required runtime layer, targets and profiles for each case. Run complete programs separately from fragments needing a fixture. Include regression cases for every confirmed compiler defect.

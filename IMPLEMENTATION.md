@@ -10,6 +10,77 @@ Use stable Rust with Cargo, rustfmt and Clippy. The initial host is x86-64 Linux
 Clang/LLVM 23 and a system C toolchain. Use `cargo test --workspace --locked` as the
 workspace test command. Keep new code formatted and add a regression test for each fix.
 
+## 0.6.0-dev.1 cross-compilation and WebAssembly
+
+Start with the [cross-compilation guide](docs/tools/cross-compilation.md),
+[platform evidence](docs/project/platforms.md) and
+[portable examples](examples/portable/README.md). Earlier sections describe
+the implementation at those checkpoints. In particular, x86-64 sizes in
+older examples apply only to that ABI.
+
+### From a source file to target code
+
+1. Cargo's build target determines the host of the installed tep driver.
+   [Target descriptions](compiler/tep_compiler/src/target.rs) give the
+   language compiler an independent choice of program ABI. The driver
+   resolves that choice before traversing imports and conditional package
+   edges. The editor and documentation generator use the same target facts.
+   Keep the canonical tep triple distinct from LLVM's spelling.
+2. Pass the selected target through compiler configuration. Use its pointer
+   width for address-sized integers, checked constant arithmetic, metadata,
+   offsets, alignment and object size bounds. A pointer and count occupy
+   two target words. File tokens, clocks and explicitly sized values retain
+   their declared widths. The interpreter must reject out-of-range values
+   even when the host could represent them.
+3. LLVM modules declare the matching data layout and triple. Lower C scalar
+   extensions at both ends of each call, including indirect callbacks.
+   RV64 requires sign extension of 32-bit ABI values even for unsigned
+   inputs. Keep C records behind pointers and verify the generated header
+   against an independent C translation unit. Validate CPU selections
+   against the program target before emitting instructions.
+4. [Capability checks](compiler/tep_compiler/src/check/capabilities.rs)
+   follow reachable operations and cleanup paths. An unsupported leaf can
+   be present in an unused library function. Known unavailable calls produce
+   E0622. The linker still diagnoses unknown externals. Keep checks in sync
+   with the [runtime service table](docs/systems/platform-runtime.md).
+
+### Driver and runtime boundaries
+
+[Driver policy](tools/tep/src/target.rs) handles local registration,
+manifest overrides and execution. [Toolchain discovery](compiler/tep_llvm/src/toolchain.rs)
+separates the Clang IR consumer from the C compiler and final linker.
+Cargo embeds runtime sources alongside the native object. Cross builds
+compile the adapter with target headers and the selected C driver.
+Bundled tep modules are checked and lowered with the selected package.
+A cross runner receives the finished program and arguments. It does not
+participate in compilation.
+
+Keep target, CPU, runtime, graph, tool identity and flags in build keys.
+Conditional dependencies can require different lock files. Explicit sysroots
+and board links bypass early product reuse. External libraries require a
+fresh link. See the [cache caveats](docs/tools/cross-compilation.md) for
+tool wrappers and implicit SDK changes.
+
+Hosted adapters share buffer, collection and task contracts. Windows uses
+wide system interfaces, Winsock and completion-port wakeups. Darwin uses
+kqueue. Linux retains epoll. The [WebAssembly guide](docs/systems/webassembly.md)
+defines JS borrowing, allocation and trapping. The browser runtime uses
+[linear memory](runtime/linear.c) while Preview 1 commands use wasi-libc.
+A [board](examples/systems/boards/README.md) selects startup assembly, linker
+script, interrupt convention and optional heap. The AArch64 heap example
+reuses the bounded allocation logic with a linker-defined end address.
+
+### Adding another ABI
+
+Add target facts, compare the LLVM layout to Clang, then check layout,
+integer and capability diagnostics before linking. Extend the
+[compiler](compiler/tep_compiler/tests/targets.rs),
+[backend](compiler/tep_llvm/tests/targets.rs) and
+[driver](tools/tep/tests/cross.rs) tests. Run the
+[object checks](scripts/targets.py) and an independent C caller, and record
+link and execution results separately. Keep native host regressions in
+the [validation suite](docs/project/validation.md).
+
 ## 0.5.0-dev.1 systems implementation
 
 The [systems examples](examples/systems/README.md) exercise the full pipeline.

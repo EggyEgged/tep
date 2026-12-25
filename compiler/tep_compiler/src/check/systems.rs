@@ -12,7 +12,15 @@ fn text_literal(expr: &Expr) -> DResult<&str> {
     }
 }
 
-fn register(s: &str) -> bool {
+fn register(arch: &str, s: &str) -> bool {
+    // Portable assembly uses only the target's general register class. Fixed
+    // registers and x86-only constraints are deliberately target-specific.
+    if !matches!(arch, "x86" | "x86_64") {
+        return s == "r";
+    }
+    if arch == "x86" && s.starts_with("{r") {
+        return false;
+    }
     matches!(
         s,
         "r" | "q"
@@ -46,8 +54,57 @@ fn register(s: &str) -> bool {
             | "{r15}"
     )
 }
-fn word(t: &Ty) -> bool {
-    matches!(t, Ty::Int(i) if i.bits != 128) || matches!(t, Ty::Raw(..))
+// Keep the first non-x86 subset deliberately small. Clang still validates
+// operand spellings and encodings. Assembly remains an unsafe operation.
+fn instruction(arch: &str, op: &str) -> bool {
+    match arch {
+        "arm" | "aarch64" => {
+            matches!(
+                op,
+                "nop"
+                    | "wfi"
+                    | "wfe"
+                    | "sev"
+                    | "yield"
+                    | "dmb"
+                    | "dsb"
+                    | "isb"
+                    | "mrs"
+                    | "msr"
+                    | "mov"
+                    | "add"
+                    | "sub"
+                    | "and"
+                    | "orr"
+                    | "eor"
+                    | "rev"
+                    | "rev16"
+                    | "clz"
+                    | "rbit"
+                    | "svc"
+            ) || (arch == "arm" && matches!(op, "cpsie" | "cpsid" | "bkpt"))
+        }
+        "riscv64" => matches!(
+            op,
+            "nop"
+                | "wfi"
+                | "fence"
+                | "csrr"
+                | "csrw"
+                | "csrs"
+                | "csrc"
+                | "mv"
+                | "add"
+                | "sub"
+                | "and"
+                | "or"
+                | "xor"
+                | "ecall"
+                | "ebreak"
+        ),
+        "x86" | "x86_64" => true,
+        _ => false,
+    }
 }
 
 impl Checker<'_> {
@@ -61,7 +118,35 @@ impl Checker<'_> {
         if args.len() < 2 {
             return Err(bad("expected assembly template and constraint string"));
         }
+        let target = self.world.config.target;
+        let arch = target.arch;
+        if arch == "wasm32" {
+            return Err(bad("inline assembly is unavailable on WebAssembly"));
+        }
+        let word = |t: &Ty| {
+            matches!(t, Ty::Int(i) if i.width(target.pointer_width) <= target.pointer_width)
+                || matches!(t, Ty::Raw(..))
+        };
         let template = text_literal(&args[0].1)?;
+        for line in template.split([';', '\n', '\r']) {
+            if let Some(op) = line.split_whitespace().next()
+                && !instruction(arch, &op.to_ascii_lowercase())
+            {
+                return Err(Diagnostic::new(
+                    "E0620",
+                    span,
+                    format!(
+                        "assembly instruction '{op}' is unavailable for {}",
+                        target.triple
+                    ),
+                ));
+            }
+        }
+        let implicit: &[&str] = match arch {
+            "x86" | "x86_64" => &["~{memory}", "~{dirflag}", "~{fpsr}", "~{flags}"],
+            "arm" | "aarch64" => &["~{memory}", "~{cc}"],
+            _ => &["~{memory}"],
+        };
         let raw = text_literal(&args[1].1)?;
         let mut constraints = vec![];
         let count_out = raw.split(',').take_while(|c| c.starts_with('=')).count();
@@ -84,16 +169,15 @@ impl Checker<'_> {
         let mut clobber = false;
         for c in raw.split(',').filter(|_| !raw.is_empty()) {
             if let Some(reg) = c.strip_prefix('=') {
-                if constraints.len() >= count_out || !register(reg.strip_prefix('&').unwrap_or(reg))
+                if constraints.len() >= count_out
+                    || !register(arch, reg.strip_prefix('&').unwrap_or(reg))
                 {
                     return Err(bad("expected leading register output constraints"));
                 }
             } else if let Some(reg) = c.strip_prefix('~') {
-                if !(reg.starts_with('{') && register(reg)
-                    || matches!(
-                        reg,
-                        "{memory}" | "{cc}" | "{flags}" | "{dirflag}" | "{fpsr}"
-                    ))
+                if !(reg.starts_with('{') && register(arch, reg)
+                    || implicit.contains(&c)
+                    || (reg == "{cc}" && matches!(arch, "x86" | "x86_64")))
                 {
                     return Err(bad("unknown assembly clobber"));
                 }
@@ -103,7 +187,7 @@ impl Checker<'_> {
                     .parse::<usize>()
                     .ok()
                     .filter(|&i| i < count_out && c.len() == 1);
-                if clobber || !(register(c) || tied.is_some()) {
+                if clobber || !(register(arch, c) || tied.is_some()) {
                     return Err(bad("invalid register input or constraint order"));
                 }
                 let Some((_, expr)) = args.get(2 + inputs.len()) else {
@@ -145,7 +229,7 @@ impl Checker<'_> {
                 ));
             }
         }
-        for implicit in ["~{memory}", "~{dirflag}", "~{fpsr}", "~{flags}"] {
+        for &implicit in implicit {
             if !constraints.contains(&implicit) {
                 constraints.push(implicit);
             }
@@ -202,7 +286,24 @@ impl Checker<'_> {
                 arity(args.len(), 0, span)?;
                 (Ty::Unit, Fence(method == "fence"), vec![])
             }
+            ("core.arch", "has") => {
+                arity(args.len(), 1, span)?;
+                let feature = text_literal(&args[0].1)?;
+                let cfg = &self.world.config;
+                if !cfg.target.features.contains(&feature)
+                    && !["simd128", "rv64gcv", "x86-64-v4"]
+                        .iter()
+                        .any(|cpu| cfg.target.cpu_feature(cpu, feature))
+                {
+                    return Err(bad("unknown feature for the selected target"));
+                }
+                let enabled = cfg.flag(&format!("target_feature={feature}"));
+                return Ok(self.constant(Ty::Bool, Constant::Bool(enabled), span));
+            }
             ("core.arch.x86_64", "has") => {
+                if self.world.config.target.arch != "x86_64" {
+                    return Err(bad("CPUID requires the x86_64 target"));
+                }
                 arity(args.len(), 1, span)?;
                 let (edx, bit) = match text_literal(&args[0].1)? {
                     "sse2" => (true, 26),
@@ -225,7 +326,12 @@ impl Checker<'_> {
                 let Ty::Int(i) = ty else {
                     return Err(bad("expected an integer with a known width"));
                 };
-                if method.ends_with("_le") || i.bits == 8 {
+                let native = if self.world.config.target.endian == "little" {
+                    "_le"
+                } else {
+                    "_be"
+                };
+                if method.ends_with(native) || i.bits == 8 {
                     return Ok(id);
                 }
                 (ty, ByteSwap, vec![id])
@@ -414,6 +520,11 @@ impl Checker<'_> {
         }
         let mut ids = vec![a];
         let op = match method {
+            "saturating_add" if matches!(**elem, Ty::Int(_)) => SaturatingAdd,
+            "saturating_sub" if matches!(**elem, Ty::Int(_)) => SaturatingSub,
+            "saturating_add" | "saturating_sub" => {
+                return Err(bad("saturating operations require integer lanes"));
+            }
             "add" => Add,
             "sub" => Sub,
             "mul" => Mul,

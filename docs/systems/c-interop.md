@@ -116,6 +116,32 @@ The initial validator rejects direct boundary use of `bool`, `char`, 128-bit int
 
 `extern "C"` selects the target calling convention. An exported body requires `pub` and `@export` with a unique symbol. Imported names default to their declared identifier. Unknown conventions, duplicate symbols and unsupported signatures are compile errors. A generated header may include only fully representable types. Reject silent approximations.
 
+## Check a target ABI
+
+Build the [statistics library](../../examples/portable/shared) for the
+same target as the C caller. See [cross-compilation](../tools/cross-compilation.md)
+for linker and sysroot selection. Regenerate headers on a target change.
+
+The compiler classifies scalar parameters, results and callback signatures.
+For example, the RISC-V 64 ABI sign-extends both signed and unsigned
+32-bit arguments to the register width. Narrow C integers on AArch64
+Darwin require explicit extension attributes. Windows and AArch64 Linux
+use the platform convention without these attributes. Passing a record
+by value is rejected. Use a pointer to an explicitly represented record.
+
+The header checks the C pointer width. With C11 or newer it also checks
+record size, alignment and ordinary member offsets. These assertions
+cannot establish bitfield ordering, function calling convention or
+pointer validity. Run `cargo test --locked -p tep_compiler --test targets`
+to check generated declarations against Clang's freestanding C frontend.
+Use the [platform matrix](../project/platforms.md) to distinguish header
+checks from linked calls across the ABI.
+
+For `wasm32-unknown-unknown`, an imported C function names a fixed-signature
+host function in `env`. The names `memory`, `tep_alloc` and `tep_free` are
+reserved for the module's memory interface. Browser imports cannot be
+variadic. Treat a pointer as an offset into one instance's linear memory.
+
 ## Ownership patterns
 
 | Foreign contract | Adapter strategy |
@@ -129,7 +155,7 @@ The initial validator rejects direct boundary use of `bool`, `char`, 128-bit int
 
 Never free memory with an unrelated allocator. Avoid sharing vector internals. Opaque handles must specify which functions consume them, how double use is prevented in safe wrappers and whether calls may occur concurrently. A safe callback abstraction must survive forgotten guards. If a library cannot guarantee that no callback will occur after release, it cannot safely lend stack references to that library.
 
-`*const T` and `*mut T` may nest up to depth 16 in 0.3.0-dev.2 (for example
+`*const T` and `*mut T` may nest up to depth 16 (for example
 `*mut *mut sqlite3` in [taskapi](../../examples/apps/taskapi/src/sqlite.tep)),
 and generated headers emit `const`-correct pointer-to-pointer spellings.
 [Explicit layouts](layout.md) include C unions, packed and aligned records and bitfields. C macros and C++ exceptions still require shims. No exceptions, panics or nonlocal jumps may unwind across tep frames. A panic terminates the process under this draft.

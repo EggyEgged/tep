@@ -4,6 +4,14 @@
 
 A package has one `tep.toml` manifest, an optional library and zero or more executables and tests. Virtual workspaces share a build directory and keep one lockfile per member. The proposed design begins with local packages. Registry examples describe future behavior and use illustrative names.
 
+## Target selection in 0.6
+
+The [cross build example](cross-compilation.md#one-project-several-targets)
+shows `[build].target`, `[target.TRIPLE]` profiles and conditional path
+dependencies. Use `tep tree --target TRIPLE` to inspect the selected graph.
+Keep each `tep.TRIPLE.lock` alongside the manifest when conditional dependencies
+are present. Normal graphs retain the existing `tep.lock` format.
+
 ## Manifest
 
 ```toml

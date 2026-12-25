@@ -81,6 +81,24 @@ pub fn integer(n: Int, ptr: u8, op: &str, a: u128, b: u128) -> Eval<C> {
     };
     Ok(C::Int(bits & mask))
 }
+/// Saturation is defined in terms of the *target* signed range, including
+/// when the host type has no wider integer available.
+pub(crate) fn saturating(n: Int, ptr: u8, op: &str, a: u128, b: u128) -> Eval<C> {
+    match integer(n, ptr, op, a, b) {
+        Err(OVERFLOW) => {
+            let low = if !n.signed {
+                op == "-"
+            } else if op == "*" {
+                (a ^ b) & n.min_bits(ptr) != 0
+            } else {
+                a & n.min_bits(ptr) != 0
+            };
+            Ok(C::Int(if low { n.min_bits(ptr) } else { n.max(ptr) }))
+        }
+        result => result,
+    }
+}
+
 pub fn unary(t: &Ty, ptr: u8, op: &str, value: &C) -> Eval<C> {
     match (t, op, value) {
         (Ty::Bool, "not", C::Bool(b)) => Ok(C::Bool(!b)),

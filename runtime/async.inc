@@ -10,7 +10,9 @@
 //              returns 0 = Pending, 1 = Ready (result written to *out when non-null)
 //
 // Preserved entry points:
-//   void *tep_rt_async_alloc(size_t size);
+//   #endif
+
+void *tep_rt_async_alloc(size_t size);
 //   void tep_rt_async_block_on(void *state, const void *const *vtable, void *out);
 //
 // Internal C helper contract for async I/O (runtime/async_io.inc):
@@ -63,8 +65,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include "kqueue.inc"
+#elif !defined(_WIN32)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+typedef struct epoll_event TepReadyEvent;
+#define tep_reactor_wait epoll_wait
+static void tep_reactor_delete(int q, int fd) {
+    (void)epoll_ctl(q, EPOLL_CTL_DEL, fd, NULL);
+}
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -154,7 +165,17 @@ static uint64_t tep_async_add_sat(uint64_t a, uint64_t b) {
     return (b > UINT64_MAX - a) ? UINT64_MAX : a + b;
 }
 
-static void tep_async_eventfd_signal(int fd) {
+#ifdef __APPLE__
+#define tep_reactor_signal tep_kqueue_signal
+#elif defined(_WIN32)
+// Completion packets from the blocking I/O pool, worker queues and timers
+// share the same reactor wake channel. No CRT descriptor crosses this API.
+static void tep_reactor_signal(HANDLE port) {
+    if (!PostQueuedCompletionStatus(port, 0, 0, NULL))
+        tep_async_panic("completion port wake failed");
+}
+#else
+static void tep_reactor_signal(int fd) {
     if (fd < 0) return;
     uint64_t one = 1;
     for (;;) {
@@ -175,6 +196,8 @@ static void tep_async_eventfd_drain(int fd) {
         return;
     }
 }
+
+#endif
 
 void *tep_rt_async_alloc(size_t size) {
     void *ptr = calloc(1, size ? size : 1);
@@ -300,8 +323,12 @@ struct TepAsyncRuntime {
     _Atomic int shutting_down;
 
     // epoll + eventfd reactor.
+#ifdef _WIN32
+    HANDLE wake_fd;
+#else
     int epoll_fd;
     int wake_fd;
+#endif
     _Atomic int wake_pending;
 
     // Active task registry (guarded by tasks_mu).
@@ -379,8 +406,14 @@ static TepAsyncRuntime *tep_async_rt_retain_core(TepAsyncRuntime *rt) {
 static void tep_async_rt_release_core(TepAsyncRuntime *rt) {
     if (!rt) return;
     if (atomic_fetch_sub_explicit(&rt->core_refs, 1, memory_order_acq_rel) != 1) return;
+#ifdef _WIN32
+    CloseHandle(rt->wake_fd);
+#else
     if (rt->epoll_fd >= 0) close(rt->epoll_fd);
+#ifndef __APPLE__
     if (rt->wake_fd >= 0) close(rt->wake_fd);
+#endif
+#endif
     free(rt->timers);
     free(rt->fd_buckets);
     free(rt->workers);
@@ -483,7 +516,7 @@ void tep_rt_async_waker_drop(void *waker) {
 static void tep_async_signal_rt(TepAsyncRuntime *rt) {
     if (!rt) return;
     if (!atomic_exchange_explicit(&rt->wake_pending, 1, memory_order_seq_cst)) {
-        tep_async_eventfd_signal(rt->wake_fd);
+        tep_reactor_signal(rt->wake_fd);
     }
 }
 
@@ -949,6 +982,17 @@ static int tep_async_next_timeout_ms(TepAsyncRuntime *rt) {
 // epoll reactor fd table & internal helpers for runtime/async_io.inc
 // ---------------------------------------------------------------------------
 
+#ifdef _WIN32
+static void tep_async_poll_reactor(TepAsyncRuntime *rt, int timeout_ms) {
+    DWORD bytes;
+    ULONG_PTR key;
+    OVERLAPPED *result;
+    DWORD timeout = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
+    if (!GetQueuedCompletionStatus(rt->wake_fd, &bytes, &key, &result, timeout)
+        && GetLastError() != WAIT_TIMEOUT)
+        tep_async_panic("completion port wait failed");
+}
+#else
 static size_t tep_async_fd_hash(TepAsyncRuntime *rt, int fd) {
     return ((size_t)(unsigned)fd * 2654435761u) & (rt->fd_bucket_count - 1);
 }
@@ -989,6 +1033,12 @@ static int tep_async_fd_update_epoll_locked(TepAsyncRuntime *rt, TepAsyncFdEntry
     uint32_t want = events | EPOLLET | EPOLLERR | EPOLLHUP;
     if (want & (EPOLLIN | EPOLLPRI)) want |= EPOLLRDHUP;
     uint32_t combined = e->armed_events | want;
+#ifdef __APPLE__
+    if (combined != e->armed_events &&
+        tep_kqueue_update(rt->epoll_fd, e->fd, combined, e->token) < 0) return -1;
+    e->in_epoll = 1;
+    e->armed_events = combined;
+#else
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = combined;
@@ -1009,6 +1059,7 @@ static int tep_async_fd_update_epoll_locked(TepAsyncRuntime *rt, TepAsyncFdEntry
         }
         e->armed_events = combined;
     }
+#endif
     return 0;
 }
 
@@ -1132,7 +1183,7 @@ int tep_rt_async_reactor_deregister_fd(int fd) {
             *link = removed->next;
             rt->fd_count--;
             if (removed->in_epoll && rt->epoll_fd >= 0) {
-                (void)epoll_ctl(rt->epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+                tep_reactor_delete(rt->epoll_fd, fd);
             }
             old_r = removed->read_waker;
             old_w = removed->write_waker;
@@ -1150,11 +1201,11 @@ int tep_rt_async_reactor_deregister_fd(int fd) {
     return removed ? 0 : -1;
 }
 
-static void tep_async_poll_epoll(TepAsyncRuntime *rt, int timeout_ms) {
-    struct epoll_event events[TEP_ASYNC_EPOLL_BATCH];
+static void tep_async_poll_reactor(TepAsyncRuntime *rt, int timeout_ms) {
+    TepReadyEvent events[TEP_ASYNC_EPOLL_BATCH];
     int n = 0;
     do {
-        n = epoll_wait(rt->epoll_fd, events, TEP_ASYNC_EPOLL_BATCH, timeout_ms);
+        n = tep_reactor_wait(rt->epoll_fd, events, TEP_ASYNC_EPOLL_BATCH, timeout_ms);
     } while (n < 0 && errno == EINTR);
     if (n <= 0) return;
 
@@ -1163,6 +1214,7 @@ static void tep_async_poll_epoll(TepAsyncRuntime *rt, int timeout_ms) {
     size_t cap = 64;
     size_t count = 0;
 
+#ifndef __APPLE__
     int saw_wake = 0;
     for (int i = 0; i < n; i++) {
         if (events[i].data.u64 == 0) {
@@ -1171,6 +1223,7 @@ static void tep_async_poll_epoll(TepAsyncRuntime *rt, int timeout_ms) {
         }
     }
     if (saw_wake) tep_async_eventfd_drain(rt->wake_fd);
+#endif
 
     pthread_mutex_lock(&rt->io_mu);
     for (int i = 0; i < n; i++) {
@@ -1225,6 +1278,7 @@ static void tep_async_poll_epoll(TepAsyncRuntime *rt, int timeout_ms) {
 }
 
 // ---------------------------------------------------------------------------
+#endif
 // Lazy bounded blocking-I/O helper worker pool
 // ---------------------------------------------------------------------------
 
@@ -1358,7 +1412,7 @@ static void *tep_async_mt_reactor(void *arg) {
         (void)tep_async_fire_timers(rt);
         int timeout_ms = tep_async_next_timeout_ms(rt);
         if (timeout_ms == 0) continue;
-        tep_async_poll_epoll(rt, timeout_ms);
+        tep_async_poll_reactor(rt, timeout_ms);
     }
     tep_async_set_current_rt(NULL);
     return NULL;
@@ -1376,8 +1430,10 @@ static TepAsyncRuntime *tep_async_rt_create(int multi_thread, size_t workers) {
     atomic_init(&rt->shutting_down, 0);
     atomic_init(&rt->wake_pending, 0);
     rt->multi_thread = multi_thread ? 1 : 0;
+#ifndef _WIN32
     rt->epoll_fd = -1;
     rt->wake_fd = -1;
+#endif
 
     if (pthread_mutex_init(&rt->life_mu, NULL) != 0 ||
         pthread_mutex_init(&rt->tasks_mu, NULL) != 0 ||
@@ -1390,10 +1446,19 @@ static TepAsyncRuntime *tep_async_rt_create(int multi_thread, size_t workers) {
         tep_async_panic("runtime mutex/condvar initialization failed");
     }
 
+#ifdef _WIN32
+    rt->wake_fd = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    if (!rt->wake_fd) tep_async_panic("completion port creation failed");
+#else
     rt->fd_bucket_count = 64;
     rt->fd_buckets = (TepAsyncFdEntry **)calloc(rt->fd_bucket_count, sizeof(*rt->fd_buckets));
     if (!rt->fd_buckets) tep_async_panic("fd table allocation failed");
 
+#ifdef __APPLE__
+    rt->epoll_fd = tep_kqueue_open();
+    if (rt->epoll_fd < 0) tep_async_panic("kqueue creation failed");
+    rt->wake_fd = rt->epoll_fd;
+#else
     rt->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (rt->epoll_fd < 0) tep_async_panic("epoll_create1 failed");
     rt->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -1406,10 +1471,12 @@ static TepAsyncRuntime *tep_async_rt_create(int multi_thread, size_t workers) {
     if (epoll_ctl(rt->epoll_fd, EPOLL_CTL_ADD, rt->wake_fd, &ev) != 0) {
         tep_async_panic("epoll_ctl wake_fd failed");
     }
+#endif
+#endif
 
     if (rt->multi_thread) {
         if (workers == 0) {
-            long n = sysconf(_SC_NPROCESSORS_ONLN);
+            long n = tep_online_cpus();
             workers = (n > 0) ? (size_t)n : 2;
         }
         if (workers > TEP_ASYNC_MAX_WORKERS) workers = TEP_ASYNC_MAX_WORKERS;
@@ -1453,7 +1520,7 @@ void tep_rt_async_rt_shutdown(void *rt_ptr) {
     pthread_cond_broadcast(&rt->queue_cv);
     pthread_mutex_unlock(&rt->queue_mu);
 
-    tep_async_eventfd_signal(rt->wake_fd);
+    tep_reactor_signal(rt->wake_fd);
 
     pthread_mutex_lock(&rt->pool_mu);
     rt->pool_stop = 1;
@@ -1538,7 +1605,8 @@ void tep_rt_async_rt_shutdown(void *rt_ptr) {
         tep_async_timer_release(tm);
     }
 
-    // Drain epoll fd entries.
+#ifndef _WIN32
+    // Drain reactor fd entries.
     for (size_t i = 0; i < rt->fd_bucket_count; i++) {
         for (;;) {
             TepAsyncFdEntry *e = NULL;
@@ -1550,7 +1618,7 @@ void tep_rt_async_rt_shutdown(void *rt_ptr) {
                 rt->fd_buckets[i] = e->next;
                 rt->fd_count--;
                 if (e->in_epoll && rt->epoll_fd >= 0) {
-                    (void)epoll_ctl(rt->epoll_fd, EPOLL_CTL_DEL, e->fd, NULL);
+                    tep_reactor_delete(rt->epoll_fd, e->fd);
                 }
                 wr = e->read_waker;
                 ww = e->write_waker;
@@ -1564,6 +1632,7 @@ void tep_rt_async_rt_shutdown(void *rt_ptr) {
             free(e);
         }
     }
+#endif
 }
 
 void tep_rt_async_rt_drop(void *rt_ptr) {
@@ -1645,7 +1714,7 @@ void tep_rt_async_rt_block_on(void *rt_ptr, void *state, const void *const *vtab
             size_t remaining = rt->q_len;
             pthread_mutex_unlock(&rt->queue_mu);
             int timeout_ms = (remaining > 0) ? 0 : tep_async_next_timeout_ms(rt);
-            tep_async_poll_epoll(rt, timeout_ms);
+            tep_async_poll_reactor(rt, timeout_ms);
         }
     }
 

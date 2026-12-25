@@ -301,11 +301,7 @@ pub fn load(
     tests: bool,
     options: &Common,
 ) -> Result<Option<Unit>> {
-    let config = Config {
-        cfg: options.cfg.iter().cloned().collect(),
-        freestanding: options.target.is_some(),
-        ..Config::default()
-    };
+    let config = options.config()?;
     let (unit, errors) = configured_snapshot(file, graph, tests, &BTreeMap::new(), config)?;
     for d in &errors {
         options.diagnostic(&unit.db, d)
@@ -319,7 +315,16 @@ pub fn snapshot(
     tests: bool,
     overlays: &BTreeMap<PathBuf, String>,
 ) -> Result<(Unit, Vec<Diagnostic>)> {
-    configured_snapshot(file, graph, tests, overlays, Config::default())
+    let mut config = Config::default();
+    if let Some(g) = graph {
+        let platform = package::settings(Some(&g.root), g.target)?;
+        config = config
+            .with_target(g.target)
+            .with_cpu(platform.cpu.as_deref())
+            .map_err(anyhow::Error::msg)?;
+        config.cfg.extend(platform.cfg);
+    }
+    configured_snapshot(file, graph, tests, overlays, config)
 }
 fn configured_snapshot(
     file: &Path,
@@ -328,6 +333,7 @@ fn configured_snapshot(
     overlays: &BTreeMap<PathBuf, String>,
     config: Config,
 ) -> Result<(Unit, Vec<Diagnostic>)> {
+    let board_heap = config.freestanding && config.layer == tep_compiler::Layer::Alloc;
     let mut loader = Loader {
         overlays,
         graph,
@@ -348,8 +354,15 @@ fn configured_snapshot(
         loader.unit.config.layer = g.node().layer;
         loader.unit.config.executable = file == g.root.join("src/main.tep");
     }
+    if loader.unit.config.target.os == "unknown" {
+        loader.unit.config.executable = false;
+    }
     if loader.unit.config.freestanding {
-        loader.unit.config.layer = tep_compiler::Layer::Core;
+        loader.unit.config.layer = if board_heap {
+            tep_compiler::Layer::Alloc
+        } else {
+            tep_compiler::Layer::Core
+        };
         loader.unit.config.executable = false;
     }
     let path = if overlays.contains_key(file) {
@@ -376,9 +389,18 @@ impl Loader<'_> {
         let mut names = Exports::new();
         let mut exports = Exports::new();
         for mut item in parsed.items {
+            if !self.unit.config.enabled(&item) {
+                continue;
+            }
             if !matches!(item.kind, ItemKind::Impl { .. } | ItemKind::Import(_)) {
                 let n = item.name.kind.clone();
-                let key = format!("__lib{id}_{n}");
+                // An imported C declaration names its external symbol verbatim.
+                let key = if matches!(&item.kind,ItemKind::Function(f) if f.abi.is_some() && f.body.is_none())
+                {
+                    n.clone()
+                } else {
+                    format!("__lib{id}_{n}")
+                };
                 names.insert(n.clone(), key.clone());
                 if item.public {
                     exports.insert(n, key.clone());
@@ -569,6 +591,20 @@ impl Loader<'_> {
                     let import = dotted(path);
                     let (module, member) = import.rsplit_once('.').unwrap_or(("", ""));
                     let hosted = match import.as_str() {
+                        "std.dynamic" => {
+                            if !matches!(self.unit.config.target.os, "linux" | "macos" | "windows")
+                            {
+                                return Err(vec![Diagnostic::new(
+                                    "E0622",
+                                    span,
+                                    format!(
+                                        "{} has no dynamic loader",
+                                        self.unit.config.target.triple
+                                    ),
+                                )]);
+                            }
+                            Some(include_str!("../../../library/std/dynamic.tep"))
+                        }
                         "std.memory" => Some(include_str!("../../../library/std/memory.tep")),
                         "std.path" => Some(include_str!("../../../library/std/path.tep")),
                         "std.ffi" => Some(include_str!("../../../library/std/ffi.tep")),

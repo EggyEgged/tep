@@ -97,8 +97,13 @@ static int tls_ensure_init(void) {
         pthread_mutex_unlock(&tls_lock);
         return ok ? 0 : ENOSYS;
     }
+#ifdef __APPLE__
+    static const char *const ssl_names[] = {"libssl.4.dylib", "libssl.3.dylib", "libssl.dylib"};
+    static const char *const crypto_names[] = {"libcrypto.4.dylib", "libcrypto.3.dylib", "libcrypto.dylib"};
+#else
     static const char *const ssl_names[] = {"libssl.so.4", "libssl.so.3", "libssl.so"};
     static const char *const crypto_names[] = {"libcrypto.so.4", "libcrypto.so.3", "libcrypto.so"};
+#endif
     tls_lib_crypto = tls_dlopen_first(crypto_names, 3);
     tls_lib_ssl = tls_dlopen_first(ssl_names, 3);
     if (!tls_lib_ssl || !tls_lib_crypto) {
@@ -263,6 +268,7 @@ static TepSigpipeGuard tls_sigpipe_block(void) {
 
 static void tls_sigpipe_unblock(const TepSigpipeGuard *g) {
     if (!g->restore) return;
+#ifndef __APPLE__ // Darwin sockets have SO_NOSIGPIPE.
     if (g->drain) {
         sigset_t set;
         sigemptyset(&set);
@@ -270,6 +276,7 @@ static void tls_sigpipe_unblock(const TepSigpipeGuard *g) {
         struct timespec zero = {0, 0};
         while (sigtimedwait(&set, NULL, &zero) < 0 && errno == EINTR) {}
     }
+#endif
     pthread_sigmask(SIG_SETMASK, &g->old, NULL);
 }
 
@@ -481,7 +488,7 @@ int tep_rt_tls_accept(uint64_t handle, uint64_t *out) {
     }
 
     int cfd;
-    do { cfd = accept4(acc.fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK); }
+    do { cfd = tep_accept(acc.fd, 1); }
     while (cfd < 0 && errno == EINTR);
     if (cfd < 0) return net_io_error();
 
