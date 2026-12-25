@@ -147,6 +147,16 @@ impl Definition {
     }
 }
 
+/// Length and type parameters occupy disjoint substitution slots. Keep this
+/// key consistent across resolution, trait matching and specialization.
+pub(crate) fn parameter_key(g: &Generic) -> String {
+    if g.constant {
+        format!("#{}", g.name.kind)
+    } else {
+        g.name.kind.clone()
+    }
+}
+
 pub fn type_params(item: &Item) -> DResult<Vec<String>> {
     let mut params = vec![];
     let mut seen = BTreeMap::new();
@@ -159,13 +169,7 @@ pub fn type_params(item: &Item) -> DResult<Vec<String>> {
             return Err(Diagnostic::new("E0202", n.span, "reserved parameter name"));
         }
         if !n.kind.starts_with('\'') {
-            // Keep length and type parameters in disjoint namespaces. "#" is not a
-            // legal source identifier, so a length cannot become a value type.
-            params.push(if g.constant {
-                format!("#{}", n.kind)
-            } else {
-                n.kind.clone()
-            })
+            params.push(parameter_key(g))
         }
     }
     Ok(params)

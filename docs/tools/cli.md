@@ -22,11 +22,16 @@ In a package, `tep add math --path ../math --requirement '^0.1'` adds a local
 library and `tep remove math` removes it. The path is relative to the invoking
 directory and is recorded relative to the manifest. Resolution precedes both edits.
 Use `-p NAME` or `--package NAME` at a [virtual workspace](packages.md#workspaces)
-root to select a member. Registry operations are pending.
+root to select a member. Use [the registry guide](packages.md) for
+`tep registry init`, `tep add NAME`, search, publication, withdrawal,
+vendoring and verification. See [installation](install.md) for toolchains
+and [the ecosystem guide](ecosystem.md) for templates, interactive sessions,
+test attributes, timeouts, coverage, benchmarks and watch mode.
 
-`tep expand FILE` prints the file after local [macro](../reference/macros.md)
-substitution. It does not execute the program, resolve imports or print
-generated derive bodies. Run `tep check FILE` to check the complete program.
+`tep expand FILE` prints a standalone file after local [macro](../reference/macros.md)
+substitution. Use `tep expand` in a package for imported macros. Expansion
+does not run the program or print generated derive bodies. Use `tep check`
+for semantic checks.
 `tep doc` includes generated implementation signatures. The editor shares
 the parser and compiler diagnostics, including expansion sites. Renaming
 template fragments across expansions is outside the supported editor subset.
@@ -45,10 +50,11 @@ includes public signatures, documentation comments, public fields, variants,
 trait members and public inherent methods. The local search field filters
 declarations by all typed words. Re-exports are shown as imports.
 `tep test --doc` compiles and runs ```` ```tep ```` examples extracted from
-documentation comments.
+documentation comments. Use `tep doc --versioned` for a single package
+and `tep doc --serve --open` to browse generated pages on loopback.
 
 `tep lsp` uses framed JSON-RPC on standard input and output with UTF-16 positions.
-It accepts full document updates and provides diagnostics, formatting, declaration
+It accepts full and incremental document updates and provides diagnostics, formatting, declaration
 and dot completion, document symbols, `workspace/symbol`, hover,
 `textDocument/references`, `textDocument/prepareRename`, and definition lookup
 powered by a read-only checked workspace index (`tools/tep/src/lsp/index.rs`)
@@ -57,8 +63,9 @@ For existing local files the server checks the package entry with unsaved
 buffers overlaid on disk sources, including path dependencies. It publishes
 versioned diagnostics for open files reachable from that entry. It never
 writes a lockfile, builds native code or runs a project. Unresolved projects
-and new files can fall back to syntax diagnostics. Rename is restricted to
-unambiguous private functions in checked standalone sources without imports or tests.
+and new files can fall back to syntax diagnostics. Rename checks ordinary functions and unshadowed locals in affected targets.
+The [editor guide](editor.md) covers the limits of rename, extraction,
+hints, selection, semantic tokens, imports and macro inspection.
 The [TextMate grammar](../../editors/tep.tmLanguage.json) provides syntax highlighting.
 
 ## From one file to a package
@@ -81,6 +88,11 @@ Without a source argument, discover the nearest `tep.toml` walking up from the w
 
 ## Command contracts
 
+The rest of this chapter includes design goals. Run `tep help COMMAND`
+for the precise flags currently available. In particular `tep update`
+refreshes the selected project graph. Test JSON is a stream of events.
+For the supported debugging commands see [native debugging](debugger.md).
+
 | Command | Effect |
 | --- | --- |
 | `tep version --verbose` | Print toolchain, backend, host, supported editions and build identity |
@@ -96,7 +108,7 @@ Without a source argument, discover the nearest `tep.toml` walking up from the w
 | `tep doc` | Generate browsable public API documentation locally |
 | `tep add NAME`, `tep remove NAME` | Edit direct dependencies and resolve the lockfile transactionally |
 | `tep fetch` | Populate dependency cache without building |
-| `tep update NAME` | Reconsider the selected package and necessary dependencies |
+| `tep update` | Reconsider versions in the selected graph |
 | `tep tree` | Explain resolved dependencies, versions, features and duplicate packages |
 | `tep clean` | Remove only products recorded under the selected build directory |
 | `tep lsp` | Serve editor requests over standard input and output |
@@ -182,7 +194,7 @@ tep lint --deny-warnings
 tep build --release --frozen
 ```
 
-The hosted harness isolates execution by process so one panic cannot hide later failures. Capture standard streams and show them on failure. Sort reported results by qualified name regardless of execution order. Print any random seed used. Documentation tests opt in with a `tep,test` fence. Ordinary handbook fragments are examples and need individual fixtures before execution.
+The hosted harness isolates execution by process so one panic cannot hide later failures. Capture standard streams and show them on failure. Sort reported results by qualified name regardless of execution order. Print any random seed used. Documentation tests run fenced `tep` blocks in documentation comments. Use `tep,no_run` to check without executing or `tep,ignore` to skip a fragment. Ordinary handbook fragments are examples and need individual fixtures before execution.
 
 ## Editor and automation contract
 

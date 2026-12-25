@@ -215,7 +215,9 @@ impl<'a> Checker<'a> {
                     sig.span,
                     "closure result may contain a borrowed capture",
                 )
-                .help("return an owned value or borrow from a single shared input of a noncapturing closure"));
+                .help(
+                    "return an owned value or borrow from shared inputs of a noncapturing closure",
+                ));
             }
             std::mem::swap(&mut self.body, body);
             self.finish(sig)?;

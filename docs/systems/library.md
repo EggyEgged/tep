@@ -31,7 +31,7 @@ design targets. The following guides describe the running code and examples.
 | core systems | [core.simd, core.arch, core.arch.x86_64 and core.mmio](hardware.md), [core.bytes and core.buffer](allocators.md). Target-specific operations require native code |
 | Hosted storage | [std.memory](allocators.md) and explicit allocation functions in core.ptr use the hosted allocation registry |
 | alloc | Box, String, Vec and [alloc.collections](collections.md) require buffer allocation and release. Eq, Hash and Ord are available in the prelude |
-| std with numeric or allocation helpers | [std.math and std.random](numerics.md), [std.json and std.csv](structured.md), decimal parsing. Native math uses libm where needed |
+| std with numeric or allocation helpers | [std.math and std.random](numerics.md), [std.json, std.codec and std.csv](structured.md), decimal parsing. Native math uses libm where needed |
 | Native concurrency | [std.thread, std.sync, std.channel, std.par](concurrency.md) for OS threads, locks, atomics, message transfer and parallel algorithms |
 | Native async | [std.task](async.md), async files, processes, sockets, TLS and HTTP/1.1 |
 | C interop | [core.ffi.CStr and std.ffi.CString](c-interop.md) for borrowed and owned NUL-terminated bytes |

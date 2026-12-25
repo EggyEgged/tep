@@ -1,0 +1,6 @@
+[package]
+name = "temperatures"
+version = "1.1.0"
+edition = "1"
+description = "Whole-degree temperature conversions"
+license = "MIT"

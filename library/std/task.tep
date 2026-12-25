@@ -191,6 +191,17 @@ pub fn select[A, B](a: Future[A], b: Future[B]) -> Future[Either[A, B]]:
 # CancellationToken
 # ---------------------------------------------------------------------------
 
+## Run work until completion or cancellation, returning Err(Cancelled) after
+## dropping the unfinished future. Pass token.child() to retain the parent.
+pub async fn cancellable[T](token: CancellationToken, work: Future[T]) -> Result[T, TaskError]:
+    if token.is_cancelled():
+        return Err(TaskError.Cancelled)
+    match await select(token.cancelled(), work):
+        case Either.First(_):
+            return Err(TaskError.Cancelled)
+        case Either.Second(value):
+            return Ok(value)
+
 ## Hierarchical cooperative cancellation token.
 pub struct CancellationToken:
     raw: *mut u8

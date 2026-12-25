@@ -304,10 +304,13 @@ impl Checker<'_> {
         sig.inputs = (0..body.args)
             .map(|i| Regions::from([(vec![], format!("'capture{i}"))]))
             .collect();
-        // A noncapturing unary closure can have a single elided input
-        // region. Validate its fully inferred signature after inference.
-        if free.is_empty() && inputs.len() == 1 {
-            sig.result_life = sig.inputs[0].clone();
+        // Only argument loans can escape a noncapturing closure. The
+        // callable contract conservatively retains all shared input loans.
+        // Validate the fully inferred types before verifying the body.
+        if free.is_empty() && !inputs.is_empty() {
+            let shared = Regions::from([(vec![], "'#shared".into())]);
+            sig.inputs.fill(shared.clone());
+            sig.result_life = shared;
         }
         self.lifted.push((sig, body));
         let signature = Ty::Fn(inputs, Box::new(output));

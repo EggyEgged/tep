@@ -47,7 +47,9 @@ impl Checker<'_> {
                     || sig.export.is_some()
                     || (!sig.params.is_empty()
                         && !matches!(expected.map(|t| self.inf.resolve(t)), Some(Ty::Fn(..))))
-                    || self.world.has_ref(&sig.output)
+                    || (self.world.has_ref(&sig.output)
+                        && (!sig.params.is_empty()
+                            || !self.world.shared_fn_result(&sig.args, &sig.output)))
                     || sig
                         .inputs
                         .iter()
@@ -56,7 +58,7 @@ impl Checker<'_> {
                     return Err(Diagnostic::new(
                         "E0303",
                         span,
-                        "expected a safe tep function without a borrowed result or static input, generic values require a concrete fn type",
+                        "expected a safe tep function with no static input and an owned or shared-input result, generic values require a concrete fn type",
                     ));
                 }
                 let subs = self.call_substitutions(sig, span);

@@ -1,0 +1,8 @@
+fn greeting() -> &str:
+    return "Hello, world!"
+
+fn main():
+    print(greeting())
+
+test "greeting":
+    assert(greeting() == "Hello, world!")

@@ -200,7 +200,8 @@ pub fn format_with_width(src: &Source, width: usize) -> Result<String, Vec<Diagn
         }
         output.push('\n');
     }
-    let check = Source::new(src.id, &src.path, &output);
+    let mut check = Source::new(src.id, &src.path, &output);
+    check.macros = src.macros.clone();
     let (again, errors) = lex(&check);
     fn spelling(t: &Token) -> (Kind, &str) {
         (t.kind, if t.kind == Kind::Nl { "" } else { &t.raw })
@@ -255,6 +256,7 @@ fn is_prefix_context(prev: &str) -> bool {
             | "return"
             | "in"
             | ".."
+            | "..="
             | "if"
             | "elif"
             | "case"
@@ -284,6 +286,13 @@ mod tests {
             "## hi\nfn add(a: i32, b: i32) -> i32:\n    # body\n    return a + b  #sum\n\nfn main():\n    let a = Point(x=1, y=2)\n    print(\"  literal  \")\n"
         );
         assert_eq!(format_source(&Source::new(0, "test", &out)).unwrap(), out)
+    }
+    #[test]
+    fn negative_inclusive_endpoint() {
+        let src = Source::new(0, "test", "fn main():\n  for i in -3..=-1:\n    print(i)\n");
+        let out = format_source(&src).unwrap();
+        assert!(out.contains("in -3..=-1:"), "{out}");
+        assert_eq!(out, format_source(&Source::new(0, "test", &out)).unwrap());
     }
     #[test]
     fn long_lists() {

@@ -1,0 +1,7 @@
+import temperatures
+
+fn main():
+    print(temperatures.fahrenheit(100))
+
+test "boiling":
+    assert(temperatures.fahrenheit(100) == 212)

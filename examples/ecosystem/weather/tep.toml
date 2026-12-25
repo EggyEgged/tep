@@ -1,0 +1,9 @@
+[package]
+name = "weather"
+version = "0.2.1"
+edition = "1"
+description = "Temperature display for a weather station"
+license = "MIT"
+
+[dependencies]
+temperatures = "^1.0"

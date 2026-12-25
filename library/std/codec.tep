@@ -1,0 +1,83 @@
+## A format-independent sequence of values and named fields.
+pub enum Event:
+    Null
+    Boolean(bool)
+    Signed(i64)
+    Unsigned(u64)
+    Number(f64)
+    Text(String)
+    BeginArray
+    EndArray
+    BeginObject
+    Key(String)
+    EndObject
+
+## Accept a complete UTF-8 chunk or return false to stop the producer.
+pub trait Sink:
+    fn write_chunk(&mut self, text: &str) -> bool
+
+impl Sink for String:
+    fn write_chunk(&mut self, text: &str) -> bool:
+        self.push_str(text)
+        return true
+
+## Consume one event.
+pub trait Encoder:
+    fn write_event(&mut self, event: Event) -> bool
+
+## A producer can target any encoder without building an intermediate tree.
+pub trait Encode:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool
+
+impl Encode for bool:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Boolean(*self))
+
+impl Encode for String:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Text(self.clone()))
+
+impl Encode for i32:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Signed(i64.from(*self)))
+
+impl Encode for i64:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Signed(*self))
+
+impl Encode for u64:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Unsigned(*self))
+
+impl Encode for f64:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Number(*self))
+
+impl[T: Encode] Encode for Vec[T]:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        if not encoder.write_event(Event.BeginArray):
+            return false
+        for item in self:
+            if not Encode.emit_events(item, encoder):
+                return false
+        return encoder.write_event(Event.EndArray)
+
+impl Encode for i8:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Signed(i64.from(*self)))
+
+impl Encode for i16:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Signed(i64.from(*self)))
+
+impl Encode for u8:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Unsigned(u64.from(*self)))
+
+impl Encode for u16:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Unsigned(u64.from(*self)))
+
+impl Encode for u32:
+    fn emit_events(&self, encoder: &mut dyn Encoder) -> bool:
+        return encoder.write_event(Event.Unsigned(u64.from(*self)))

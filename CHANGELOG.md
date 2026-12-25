@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### 0.8.0-dev.1 · experimental developer ecosystem
+
+- Added a [local registry](docs/tools/packages.md), named sources, Git
+  and path resolution, features, aliases, development dependencies,
+  version selection, caching, vendoring and verified source archives.
+- Added prefix installations, channel labels, project pins, rollback,
+  component management, doctor and [local bundles](distribution/README.md).
+- Packaged a [VS Code extension](docs/tools/editor.md) and expanded the
+  language server with incremental edits, navigation, diagnostics and
+  checked refactorings. Added LLVM source metadata, GDB support, readable
+  runtime values and [DAP debugging](docs/tools/debugger.md).
+- Added a REPL, a local WebAssembly playground, eleven project templates,
+  parallel builds and tests, watch commands, fixtures, parameterized and
+  seeded tests, snapshots, function coverage, timeouts and benchmark history.
+- Added versioned Markdown API pages with dependency links and a loopback
+  preview. Wrote a [project-based book](docs/guide/book.md) and a
+  [two-library delivery exercise](examples/ecosystem/README.md).
+- Extended macro imports and provenance, shared callable return loans,
+  const implementations, generic bounds, negative range formatting,
+  JSON streaming, allocator-backed byte storage and task cancellation.
+- Retained all 17 target descriptions. See [verification and remaining
+  work](PROGRESS.md#08-checkpoint) before using this development build.
+
 ### 0.7.0-dev.1 · experimental metaprogramming and language ergonomics
 
 - Extended bounded constant evaluation with text operations, array

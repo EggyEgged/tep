@@ -7,6 +7,7 @@ mod channel;
 mod checked;
 mod cleanup;
 mod data;
+mod debug;
 mod ffi;
 mod par;
 mod runtime;
@@ -27,7 +28,7 @@ pub fn llvm_ir(program: &Program, sources: &Sources) -> Result<String> {
     )
 }
 pub fn emit_entry(program: &Program, sources: &Sources, entry: Option<&str>) -> Result<String> {
-    emit_target(program, sources, entry, None, None)
+    emit_target(program, sources, entry, None, None, false)
 }
 pub fn llvm_ir_for(
     program: &Program,
@@ -35,12 +36,22 @@ pub fn llvm_ir_for(
     cpu: Option<&str>,
     panic: Option<&str>,
 ) -> Result<String> {
+    llvm_ir_with_debug(program, sources, cpu, panic, false)
+}
+pub fn llvm_ir_with_debug(
+    program: &Program,
+    sources: &Sources,
+    cpu: Option<&str>,
+    panic: Option<&str>,
+    debug: bool,
+) -> Result<String> {
     emit_target(
         program,
         sources,
         program.world.config.executable.then_some("main"),
         cpu,
         panic,
+        debug,
     )
 }
 fn emit_target(
@@ -49,6 +60,7 @@ fn emit_target(
     entry: Option<&str>,
     cpu: Option<&str>,
     panic: Option<&str>,
+    debug: bool,
 ) -> Result<String> {
     let target = program.world.config.target;
     let bare = program.world.config.freestanding;
@@ -79,6 +91,8 @@ fn emit_target(
         }
     }
     let mut emitter = Emitter {
+        debug: (debug && !sources.0.is_empty())
+            .then(|| debug::DebugInfo::new(&program.world, sources)),
         attributes,
         program,
         sources,
@@ -132,8 +146,9 @@ fn emit_target(
         };
         let int_arg = emitter.runtime_arg("i32");
         let int_result = emitter.runtime_result("i32");
+        let debug = emitter.debug_bridge(entry, main);
         emitter.line(format!(
-            "define {int_result} @{main}({int_arg} %argc, ptr %argv) {{"
+            "define {int_result} @{main}({int_arg} %argc, ptr %argv){debug} {{"
         ));
         if emitter
             .decls
@@ -168,6 +183,7 @@ fn emit_target(
             emitter.line("  ret i32 %status");
         }
         emitter.line("}");
+        emitter.debug_instructions();
     }
     let mut ir = format!(
         "; tep native module\ntarget datalayout = \"{}\"\ntarget triple = \"{}\"\n",
@@ -188,10 +204,14 @@ fn emit_target(
         let _ = writeln!(ir, "{decl}");
     }
     ir.push_str(&emitter.code);
+    if let Some(info) = emitter.debug {
+        info.finish(&mut ir);
+    }
     Ok(ir)
 }
 
 struct Emitter<'a> {
+    debug: Option<debug::DebugInfo<'a>>,
     attributes: String,
     program: &'a Program,
     sources: &'a Sources,
@@ -209,6 +229,7 @@ impl Emitter<'_> {
             // Attributes precede the optional section on all function definitions.
             let pos = s
                 .find(" section ")
+                .or_else(|| s.find(" !dbg "))
                 .or_else(|| s.find(" {\n"))
                 .or_else(|| s.rfind(" {"))
                 .expect("function body");
@@ -432,8 +453,9 @@ impl Emitter<'_> {
         } else {
             "internal"
         };
+        let debug = self.debug_function(body, &format!("tep.{}", body.name));
         self.line(format!(
-            "define {linkage} {output} @tep.{}({params}){} {{",
+            "define {linkage} {output} @tep.{}({params}){}{debug} {{",
             body.name,
             self.section(&body.name)
         ));
@@ -448,6 +470,7 @@ impl Emitter<'_> {
                 self.line(format!("  store {ty} %a{i}, ptr %l{i}"))
             }
         }
+        self.debug_locals(body);
         let stack = self.code.len();
         self.line("  br label %bb0");
         let reachable = body.reachable();
@@ -457,6 +480,7 @@ impl Emitter<'_> {
             }
             self.line(format!("bb{id}:"));
             for inst in &block.stmts {
+                self.debug_location(inst);
                 match &inst.kind {
                     Op::Set(dst, value) => {
                         let ty = self.program.world.place_ty(body, dst);
@@ -492,6 +516,7 @@ impl Emitter<'_> {
             }
         }
         self.line("}");
+        self.debug_instructions();
         self.code.insert_str(stack, &self.scratch);
         self.scratch.clear();
         Ok(())

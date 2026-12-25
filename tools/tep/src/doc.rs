@@ -44,6 +44,19 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+// Treat user HTML as text. Links use CommonMark’s safe URL handling.
+// Suppress external image loads on locally opened documentation pages.
+fn markdown(text: &str) -> String {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd, html};
+    let events = Parser::new(text).filter_map(|event| match event {
+        Event::Html(raw) | Event::InlineHtml(raw) => Some(Event::Text(raw)),
+        Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => None,
+        other => Some(other),
+    });
+    let mut result = String::new();
+    html::push_html(&mut result, events);
+    result
+}
 fn module_label(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     let rel = rel.strip_prefix("src").unwrap_or(rel);
@@ -121,19 +134,19 @@ fn render_module_sections(
             None => name.clone(),
         };
         let sig = escape(signature(src, &tokens, item));
-        let doc = escape(&item.doc);
+        let doc = markdown(&item.doc);
         let line = src.line(item.name.span.start) + 1;
         writeln!(index, "<a href=\"#api{count}\">{display_name}</a>")?;
         writeln!(
             entries,
-            "<article id=\"api{count}\"><a class=\"src\" href=\"{src_href}#L{line}\">[src]</a><small>Line {line}</small><h2>{display_name}</h2><pre>{sig}</pre><p>{doc}</p>"
+            "<article id=\"api{count}\"><a class=\"src\" href=\"{src_href}#L{line}\">[src]</a><small>Line {line}</small><h2>{display_name}</h2><pre>{sig}</pre>{doc}"
         )?;
         let detail = |entries: &mut String, label: &str, text: &str| {
             writeln!(
                 entries,
-                "<div><code>{}</code><p>{}</p></div>",
+                "<div><code>{}</code>{}</div>",
                 escape(label),
-                escape(text)
+                markdown(text)
             )
         };
         match &item.kind {
@@ -264,7 +277,7 @@ pub fn render_workspace_index(
     Ok(path)
 }
 
-pub fn generate(opts: &Common, dir: Option<PathBuf>) -> Result<i32> {
+pub fn generate(opts: &Common, dir: Option<PathBuf>, preview: &preview::Preview) -> Result<i32> {
     if opts.file.is_some()
         && (opts.project.manifest_path.is_some()
             || opts.project.package.is_some()
@@ -327,6 +340,19 @@ pub fn generate(opts: &Common, dir: Option<PathBuf>) -> Result<i32> {
             .map(|p| p.join("doc"))
             .unwrap_or_else(|| root.join("build/doc"))
     });
+    let out_dir = if preview.versioned {
+        out_dir.join(
+            &graph
+                .as_ref()
+                .context("versioned docs require a package")?
+                .node()
+                .version,
+        )
+    } else {
+        out_dir
+    };
+    let mut dependencies = BTreeMap::<String, (String, String, usize)>::new();
+    let mut dep_sources = Vec::new();
     let mut local_sources: Vec<(String, String, String, String)> = Vec::new();
     let mut seen = BTreeSet::new();
     for entry in files {
@@ -341,10 +367,30 @@ pub fn generate(opts: &Common, dir: Option<PathBuf>) -> Result<i32> {
             return Ok(1);
         }
         for (file_id, src) in unit.db.0.iter().enumerate() {
-            if unit.config.library_files.contains(&file_id)
-                || unit.config.packages.get(&file_id).copied().unwrap_or(0) != 0
-                || !seen.insert(src.path.clone())
-            {
+            if unit.config.library_files.contains(&file_id) || !seen.insert(src.path.clone()) {
+                continue;
+            }
+            if unit.config.packages.get(&file_id).copied().unwrap_or(0) != 0 {
+                if let Some(g) = &graph
+                    && let Some((base, node)) = g
+                        .nodes
+                        .iter()
+                        .find(|(base, _)| src.path.starts_with(base.join("src")))
+                {
+                    let key = format!("{}-{}", node.name, node.version);
+                    let (nav, entries, count) = dependencies.entry(key.clone()).or_default();
+                    let label = module_label(base, &src.path);
+                    let href = format!("src/{}.html", dep_sources.len());
+                    let (links, items, total) =
+                        render_module_sections(&unit.config, src, &href, Some(&label), *count)?;
+                    nav.push_str(&links);
+                    entries.push_str(&items);
+                    *count = total;
+                    dep_sources.push((
+                        out_dir.join("deps").join(href),
+                        render_source_html(src, &label)?,
+                    ));
+                }
                 continue;
             }
             let label = module_label(&root, &src.path);
@@ -369,7 +415,7 @@ pub fn generate(opts: &Common, dir: Option<PathBuf>) -> Result<i32> {
     }
 
     let multi = unique_sources.len() > 1;
-    let mod_nav = if multi {
+    let mut mod_nav = if multi {
         let mut s = String::from("<div class=\"mod-nav\"><strong>Modules</strong>");
         s.push_str("<a href=\"index.html\">All modules</a>");
         for (label, slug, _) in &unique_sources {
@@ -381,6 +427,24 @@ pub fn generate(opts: &Common, dir: Option<PathBuf>) -> Result<i32> {
         String::new()
     };
 
+    if !dependencies.is_empty() {
+        mod_nav.push_str("<div class=mod-nav><strong>Dependencies</strong>");
+        for (key, (nav, entries, _)) in dependencies {
+            let html = render_page(
+                &key,
+                &format!("<a href=\"../index.html\">Back to package</a>{nav}"),
+                &entries,
+            );
+            writeln!(mod_nav, "<a href=\"deps/{key}.html\">{key}</a>")?;
+            dep_sources.push((out_dir.join("deps").join(format!("{key}.html")), html));
+        }
+        mod_nav.push_str("</div>");
+        for (path, html) in dep_sources {
+            artifact::build(&path, &blake3::hash(html.as_bytes()).to_hex(), |file| {
+                Ok(fs::write(file, html)?)
+            })?;
+        }
+    }
     let mut all_index = String::new();
     let mut all_entries = String::new();
     let mut next_id = 0usize;
@@ -420,6 +484,7 @@ pub fn generate(opts: &Common, dir: Option<PathBuf>) -> Result<i32> {
     } else {
         println!("{}", path.display());
     }
+    preview.show(&path, None, false)?;
     Ok(0)
 }
 
@@ -517,7 +582,7 @@ pub fn lint(
     warnings
 }
 
-fn unused_imports(src: &Source) -> Vec<Diagnostic> {
+pub(crate) fn unused_imports(src: &Source) -> Vec<Diagnostic> {
     let (tokens, errors) = lex(src);
     if !errors.is_empty() {
         return vec![];

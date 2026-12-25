@@ -1,0 +1,12 @@
+import temperatures
+
+## Display a reading in **two units**.
+## ```tep
+## assert(weather.display(20).as_str() == "20 C / 68 F")
+## ```
+pub fn display(celsius: i32) -> String:
+    let f = temperatures.fahrenheit(celsius)
+    return f"{celsius} C / {f} F"
+
+test "minus forty":
+    assert(display(-40).as_str() == "-40 C / -40 F")

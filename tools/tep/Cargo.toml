@@ -20,3 +20,6 @@ blake3 = "1"
 tempfile.workspace = true
 anyhow.workspace = true
 toml_edit = "0.25"
+getrandom = "0.4"
+rustyline = { version = "17", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

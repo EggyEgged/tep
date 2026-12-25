@@ -1,4 +1,4 @@
-# File-local macros
+# Macro definitions and imports
 
 [Handbook](../../README.md) · [Grammar](grammar.md) · [Derivation](derive.md)
 
@@ -26,9 +26,41 @@ fn main():
     answer(passed * 6)
 ```
 
+## Sharing a template
+
+Macro definitions are private by default. A package can expose a template
+with `pub macro`. In a project, put this example in `src/math.tep`.
+
+```tep,project
+macro increment(n: expr) = n + 1
+pub macro twice_next(n: expr) = increment!(n) * 2
+```
+
+In `src/main.tep` import the name directly. An alias is optional.
+
+```tep,project
+import package.math.twice_next as calculate
+
+fn main():
+    print(calculate!(20))
+```
+
+Run `tep check`, `tep expand`, then `tep run` from the package directory.
+The program prints `42`. A public template in a dependency's `src/lib.tep`
+can be imported the same way, for example `import measures.twice_next`
+when `measures` is a declared dependency.
+
+Use the leading import section, before both templates and ordinary
+declarations. Each pattern of the same macro must have the same visibility.
+Nested helper invocations resolve in their definition module. A different
+`increment!` in the calling file cannot capture the invocation above.
+Private helpers are unavailable for direct import. Import cycles are rejected
+by the same checks as ordinary modules. Macro re-exports and qualified
+`module.name!()` calls are outside this subset.
+
 ## Expansion rules
 
-Definitions are file-local and collected before parsing ordinary items.
+Definitions are collected before parsing ordinary items.
 A macro name occupies its own namespace. Invoke with `name!(...)`. An
 expression rule uses `=`. An indented rule produces statements or
 declarations and its invocation occupies a whole logical line.
@@ -61,13 +93,16 @@ binding or declaration.
 
 Expansion errors use E0111. Argument tokens retain their source positions.
 Generated syntax points to the call. Expansion errors can also label the
-definition. There are at most 128 rules per name, 32 expansion levels and
+definition. Semantic errors at an expanded call include related locations
+for the applicable definitions, including nested helper modules. These labels
+are available in CLI text, diagnostic JSON and the [editor](../tools/editor.md).
+There are at most 128 rules per name, 32 expansion levels and
 8 MiB of charged template and substitution tokens per file (spelling length
 plus 64 per token). These are work limits, separate from the
 [constant evaluator](constants.md). No template runs host code or opens files.
 
 This subset excludes arbitrary token trees, nested repetition operators,
-macro imports, and literal `self`, `unsafe`, `extern`, import or interpolated
+macro re-exports, and literal `self`, `unsafe`, `extern`, import or interpolated
 string tokens in a template body. Template headers and delimiters are
 checked when collected. Body syntax is checked when expanded. The expanded
 program passes through ordinary privacy, capability, type and ownership

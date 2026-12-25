@@ -836,15 +836,18 @@ impl Point<'_> {
                             "borrowed generic callable results",
                         ));
                     };
-                    if !self.world.shared_fn_result(inputs, output) || args.len() != 1 {
+                    if !self.world.shared_fn_result(inputs, output) || args.len() != inputs.len() {
                         return Err(Diagnostic::unsupported(
                             self.span,
                             "borrowed indirect results",
                         ));
                     }
-                    // All admitted targets tie the sole output region to
-                    // this input. Retain its full loan even for a subview.
-                    origins = self.read(&Place::new(args[0]), true)?;
+                    // The pointer type erases which shared input was
+                    // selected. Preserve every possible origin, including
+                    // for subviews, while consuming ordinary value arguments.
+                    for &arg in args {
+                        origins.extend(self.read(&Place::new(arg), true)?);
+                    }
                 } else {
                     for &arg in args {
                         self.read(&Place::new(arg), true)?;

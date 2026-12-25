@@ -133,6 +133,8 @@ pub(super) struct CheckedUnit {
     pub root: Option<PathBuf>,
     pub package_name: Option<String>,
     pub db: Sources,
+    pub dependencies: Vec<String>,
+    lexed: Vec<std::cell::OnceCell<Vec<Token>>>,
     pub names: BTreeMap<FileId, BTreeMap<String, String>>,
     pub library_files: BTreeSet<FileId>,
     pub items: Vec<Item>,
@@ -164,9 +166,14 @@ impl CheckedUnit {
         } else {
             None
         };
+        let errors = errors.iter().map(|d| d.with_origins(&unit.db)).collect();
         Self {
             root,
             package_name,
+            dependencies: Vec::new(),
+            lexed: (0..unit.db.0.len())
+                .map(|_| std::cell::OnceCell::new())
+                .collect(),
             db: unit.db,
             names,
             library_files,
@@ -174,6 +181,10 @@ impl CheckedUnit {
             program,
             errors,
         }
+    }
+
+    fn tokens(&self, file: FileId) -> &[Token] {
+        self.lexed[file].get_or_init(|| lex(&self.db[file]).0)
     }
 
     pub fn file_for_path(&self, path: &Path) -> Option<FileId> {
@@ -240,12 +251,11 @@ impl CheckedUnit {
         )
     }
 
-    fn item_source_sig(&self, item: &Item) -> String {
+    pub(super) fn item_source_sig(&self, item: &Item) -> String {
         let Some(src) = self.db.0.get(item.name.span.file) else {
             return unmangle(&item.name.kind);
         };
-        let (tokens, _) = lex(src);
-        let sig = signature(src, &tokens, item);
+        let sig = signature(src, self.tokens(src.id), item);
         if sig.is_empty() {
             unmangle(&item.name.kind)
         } else {
@@ -269,7 +279,7 @@ impl CheckedUnit {
         }))
     }
 
-    fn enclosing_body(&self, file: FileId, at: usize) -> Option<(&Item, Option<&Body>)> {
+    pub(super) fn enclosing_body(&self, file: FileId, at: usize) -> Option<(&Item, Option<&Body>)> {
         let program = self.program.as_ref();
         for item in &self.items {
             if item.span.file != file || !(item.span.start..=item.span.end).contains(&at) {
@@ -301,7 +311,12 @@ impl CheckedUnit {
         None
     }
 
-    fn local_binding(&self, file: FileId, at: usize, name: &str) -> Option<(Ty, Span, bool)> {
+    pub(super) fn local_binding(
+        &self,
+        file: FileId,
+        at: usize,
+        name: &str,
+    ) -> Option<(Ty, Span, bool)> {
         let (_, Some(body)) = self.enclosing_body(file, at)? else {
             return None;
         };
@@ -315,7 +330,7 @@ impl CheckedUnit {
             .map(|(id, l)| (l.ty.clone(), l.span, id < body.args))
     }
 
-    fn resolve_chain_ty(&self, file: FileId, at: usize, parts: &[&str]) -> Option<Ty> {
+    pub(super) fn resolve_chain_ty(&self, file: FileId, at: usize, parts: &[&str]) -> Option<Ty> {
         let (&first, rest) = parts.split_first()?;
         let (mut ty, _, _) = self.local_binding(file, at, first)?;
         let world = &self.program.as_ref()?.world;
@@ -331,7 +346,7 @@ impl CheckedUnit {
         Some(ty)
     }
 
-    fn find_method_key(&self, ty: &Ty, method: &str) -> Option<String> {
+    pub(super) fn find_method_key(&self, ty: &Ty, method: &str) -> Option<String> {
         let world = &self.program.as_ref()?.world;
         let owner = type_owner_name(ty)?;
         for (key, target) in &world.methods {
@@ -527,6 +542,13 @@ impl CheckedUnit {
             .position(|t| t.kind == Kind::Name && (t.span.start..=t.span.end).contains(&at))?;
         let token = &doc.tokens[index];
 
+        if let Some(origin) = self.db[file]
+            .origins
+            .iter()
+            .find(|o| o.call.start == token.span.start && o.name == token.raw)
+        {
+            return self.span_location(origin.definition, &doc.src.path.to_string_lossy());
+        }
         // 1. Import path target.
         if let Some(loc) =
             self.import_target_location(&doc.tokens, index, file, &doc.src.path.to_string_lossy())
@@ -840,7 +862,7 @@ impl CheckedUnit {
         out
     }
 
-    fn find_item_by_key(&self, key: &str) -> Option<&Item> {
+    pub(super) fn find_item_by_key(&self, key: &str) -> Option<&Item> {
         if let Some(p) = &self.program
             && let Some(item) = p.world.items.get(key)
         {
@@ -850,7 +872,7 @@ impl CheckedUnit {
     }
 }
 
-fn dotted_chain_at(tokens: &[Token], index: usize) -> Vec<&str> {
+pub(super) fn dotted_chain_at(tokens: &[Token], index: usize) -> Vec<&str> {
     let mut parts = vec![tokens[index].raw.as_str()];
     let mut i = index;
     while i >= 2 && tokens[i - 1].raw == "." && tokens[i - 2].kind == Kind::Name {
@@ -883,6 +905,26 @@ pub(super) fn symbol_kind(kind: &ItemKind) -> u32 {
         ItemKind::Import(_) => 2,
         _ => 5,
     }
+}
+
+// Direct imports refer to the exported item before any local alias.
+// Renaming the export must update the import path and preserve the alias.
+fn import_key(unit: &CheckedUnit, file: FileId, tokens: &[Token], i: usize) -> Option<String> {
+    if tokens.get(i + 1).is_some_and(|t| t.raw == ".")
+        || !tokens[..i]
+            .iter()
+            .rev()
+            .take_while(|t| t.kind != Kind::Nl)
+            .any(|t| t.raw == "import")
+    {
+        return None;
+    }
+    let binding = if tokens.get(i + 1).is_some_and(|t| t.raw == "as") {
+        tokens.get(i + 2)?
+    } else {
+        &tokens[i]
+    };
+    unit.names.get(&file)?.get(&binding.raw).cloned()
 }
 
 pub(super) fn references(
@@ -932,7 +974,13 @@ pub(super) fn references(
             if i > 0 && doc.tokens[i - 1].raw == "." {
                 continue;
             }
-            if !include_decl && t.span == decl_span {
+            if !include_decl && t.span.start == decl_span.start {
+                continue;
+            }
+            if active
+                .local_binding(file, t.span.start, &t.raw)
+                .is_none_or(|(_, s, _)| s != decl_span)
+            {
                 continue;
             }
             results.push(json!({
@@ -946,7 +994,9 @@ pub(super) fn references(
     // Case 2: determine canonical key (top-level item, qualified item, or method).
     let target_key = if chain.len() > 1 {
         let full = chain.join(".");
-        if let Some(k) = active.names.get(&file).and_then(|m| m.get(&full)) {
+        if let Some(key) = import_key(active, file, &doc.tokens, index) {
+            Some(key)
+        } else if let Some(k) = active.names.get(&file).and_then(|m| m.get(&full)) {
             Some(k.clone())
         } else {
             let prefix = &chain[..chain.len() - 1];
@@ -994,18 +1044,16 @@ pub(super) fn references(
             if unit.library_files.contains(&fid) {
                 continue;
             }
-            let (tokens, _) = lex(src);
+            let tokens = unit.tokens(fid);
             for (i, t) in tokens.iter().enumerate() {
                 if t.kind != Kind::Name || t.raw != short_name {
                     continue;
                 }
-                let chain = dotted_chain_at(&tokens, i);
+                let chain = dotted_chain_at(tokens, i);
                 let resolved = if chain.len() > 1 {
                     let full = chain.join(".");
-                    unit.names
-                        .get(&fid)
-                        .and_then(|m| m.get(&full))
-                        .cloned()
+                    import_key(unit, fid, tokens, i)
+                        .or_else(|| unit.names.get(&fid).and_then(|m| m.get(&full)).cloned())
                         .or_else(|| {
                             let prefix = &chain[..chain.len() - 1];
                             let member = chain[chain.len() - 1];

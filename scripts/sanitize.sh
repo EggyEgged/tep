@@ -16,7 +16,7 @@ instrument() {
         "$work/instrumented.ll" "$work/runtime.o" "$@" -lm -o "$work/test"
 }
 export ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1
-for src in examples/*.tep examples/metaprogramming/*.tep examples/ffi/*.tep examples/systems/{allocator,layout,lookup,simd}.tep tests/runtime/storage.tep tests/runtime/{drop,guard,watch,failure,process}.tep; do
+for src in examples/*.tep examples/metaprogramming/*.tep examples/ffi/*.tep examples/systems/{allocator,layout,lookup,simd}.tep tests/runtime/storage.tep tests/runtime/{drop,guard,watch,failure,process,allocator_queue,stream_codec}.tep; do
     if [[ "$src" == examples/metaprogramming/wasm.tep ]]; then continue; fi
     instrument "$src"
     "$work/test" >/dev/null

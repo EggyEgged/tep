@@ -4,7 +4,37 @@
 
 The first [byte-counting experiment](../../benchmarks/count/README.md) covers one Linux host. The [implementation tracker](../../PROGRESS.md) lists current conformance tests. This chapter defines the evidence required before making claims about correctness, ease of use, safety, native performance or replacement readiness.
 
-## Reproducing the 0.7 checkpoint
+## Reproducing the 0.8 checkpoint
+
+Use the [installation prerequisites](../tools/install.md) and the
+[editor test instructions](../tools/editor.md#reproduce-the-tests).
+Run workspace tests after all compiler builds finish. In particular,
+avoid rewriting the driver during the cache tests. Limit test concurrency
+with `RUST_TEST_THREADS=2` on a busy host. The installed GDB must support
+DAP to reproduce the VS Code breakpoint test.
+
+```sh
+scripts/templates.sh
+python3 scripts/book.py
+python3 scripts/ecosystem.py
+scripts/playground.sh
+node tools/playground/test.cjs
+python3 scripts/dist.py linux-x64
+scripts/test-dist.sh
+```
+
+Run these after the locked Cargo builds below. For the packaging steps
+first build the VSIX and the matching compilers following the
+[distribution instructions](../../distribution/README.md). The browser
+check also supports a local Chromium binary with
+`CHROMIUM=/path/to/chromium node tools/playground/browser.cjs` and
+`playwright-core` on the Node module path. It exercises all examples,
+formatting, a diagnostic, snippet persistence and a narrow viewport.
+The ecosystem script creates a disposable registry, checks diagnostics
+over stdio, exercises the build and test watchers, inspects a native local,
+checks the documentation server and rebuilds with the registry disconnected.
+
+## Compiler and platform regression suites
 
 Run from the repository root. The native and platform scripts below need
 their usual Clang, LLVM, Node, QEMU and native library prerequisites.

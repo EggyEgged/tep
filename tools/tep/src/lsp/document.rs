@@ -12,8 +12,8 @@ pub(super) struct Document {
     pub version: i64,
     pub(super) src: Source,
     pub(super) tokens: Vec<Token>,
-    module: Module,
-    problems: Vec<Diagnostic>,
+    pub(super) module: Module,
+    pub(super) problems: Vec<Diagnostic>,
     pub(super) checked: Option<CheckedUnit>,
 }
 
@@ -36,7 +36,7 @@ impl Document {
                 .iter()
                 .any(|i| i.name.kind == "main" && matches!(i.kind, ItemKind::Function(_)));
             let overlays = BTreeMap::from([(src.path.clone(), src.text.clone())]);
-            if let Ok((mut unit, errors)) = modules::snapshot(&src.path, None, false, &overlays) {
+            if let Ok((mut unit, errors)) = modules::snapshot(&src.path, None, true, &overlays) {
                 unit.config.executable = executable;
                 let cu = CheckedUnit::from_snapshot(None, None, unit, errors);
                 problems = cu
@@ -57,7 +57,7 @@ impl Document {
             checked,
         }
     }
-    fn range(&self, s: Span) -> Value {
+    pub(super) fn range(&self, s: Span) -> Value {
         utf16_range(&self.src, s)
     }
     pub fn diagnostics(&self) -> Value {
@@ -279,9 +279,29 @@ impl Document {
         all_units: &[CheckedUnit],
     ) -> Result<Value, &'static str> {
         let active = indexed.or_else(|| self.checked.as_ref().map(|cu| (cu, 0)));
+        let source = active.map_or(&self.src, |(cu, file)| &cu.db[file]);
         match method {
+            "tep/expandMacro" => {
+                return tep_frontend::parser::expanded_source(source, &lex(source).0)
+                    .map(Value::String)
+                    .map_err(|_| "fix the macro expansion error first");
+            }
+            "textDocument/semanticTokens/full" => return Ok(self.semantic_tokens(active)),
+            "textDocument/inlayHint" => return Ok(self.inlay_hints(active, params)),
+            "textDocument/signatureHelp" => {
+                return Ok(self.signature_help(active, params).unwrap_or(Value::Null));
+            }
+            "textDocument/implementation" => {
+                return Ok(self.implementations(active, all_units, params));
+            }
+            "textDocument/selectionRange" => return Ok(self.selection_ranges(params)),
+            "textDocument/codeAction" => return Ok(self.actions(active, params)),
+            "textDocument/foldingRange" => return Ok(self.folds()),
+            "textDocument/rename" | "textDocument/prepareRename" => {
+                return self.rename_symbols(active, all_units, method, params);
+            }
             "textDocument/formatting" => {
-                let Ok(text) = format_source(&self.src) else {
+                let Ok(text) = format_source(source) else {
                     return Ok(json!([]));
                 };
                 if text == self.src.text {
@@ -297,8 +317,14 @@ impl Document {
             "textDocument/completion" => {
                 if let Some((cu, file)) = active
                     && let Some(dot_items) = cu.dot_completion(self, file, params)
+                    && (!dot_items.is_empty() || cu.program.is_some())
                 {
                     return Ok(Value::Array(dot_items));
+                }
+                if active.is_none_or(|(cu, _)| cu.program.is_none())
+                    && let Some(items) = self.recover_dot(active, params)
+                {
+                    return Ok(Value::Array(items));
                 }
                 // Keep top-level items first to preserve completion ordering contracts.
                 let mut results: Vec<_> = self
@@ -321,6 +347,7 @@ impl Document {
                         results.push(json!({"label":format!("{}!",pair[1].raw),"kind":3,"detail":self.src.line_text(self.src.line(pair[0].span.start)).trim()}));
                     }
                 }
+                results.extend(self.imports(active));
                 results.extend(lexer::KEYWORDS.iter().map(|k| json!({"label":k,"kind":14})));
                 return Ok(Value::Array(results));
             }
@@ -328,7 +355,7 @@ impl Document {
                 let Some((cu, file)) = active else {
                     return Ok(json!([]));
                 };
-                let slice: &[CheckedUnit] = if all_units.is_empty() {
+                let slice: &[CheckedUnit] = if cu.root.is_none() {
                     std::slice::from_ref(cu)
                 } else {
                     all_units
@@ -367,66 +394,7 @@ impl Document {
                     json!({"range":self.range(span),"contents":{"kind":"plaintext","value":contents.trim()}}),
                 )
             }
-            _ => self.rename(item, span, method, params),
+            _ => Ok(Value::Null),
         }
-    }
-    fn rename(
-        &self,
-        item: &Item,
-        span: Span,
-        method: &str,
-        params: &Value,
-    ) -> Result<Value, &'static str> {
-        let old = &item.name.kind;
-        if item.public
-            || old == "main"
-            || !matches!(&item.kind,ItemKind::Function(f) if f.abi.is_none())
-            || self
-                .module
-                .items
-                .iter()
-                .any(|i| matches!(i.kind, ItemKind::Import(_) | ItemKind::Test(_)))
-            || self.problems.iter().any(|p| !p.warning())
-        {
-            return Err("rename requires a checked private function in a standalone file");
-        }
-        let mut sites = vec![];
-        for (i, t) in self.tokens.iter().enumerate() {
-            if t.kind != Kind::Name || t.raw != *old {
-                continue;
-            }
-            if t.span != item.name.span
-                && (self.tokens.get(i + 1).is_none_or(|next| next.raw != "(")
-                    || (i > 0 && matches!(self.tokens[i - 1].raw.as_str(), "." | "fn" | "@")))
-            {
-                return Err("cannot disambiguate every use of this name");
-            }
-            sites.push(t.span);
-        }
-        if method.ends_with("prepareRename") {
-            return Ok(self.range(span));
-        }
-        let name = params["newName"]
-            .as_str()
-            .ok_or("missing replacement name")?;
-        if !lexer::valid_name(name) || name == "main" || self.tokens.iter().any(|t| t.raw == name) {
-            return Err("choose an unused tep identifier");
-        }
-        let mut candidate = self.src.text.clone();
-        for site in sites.iter().rev() {
-            candidate.replace_range(site.start..site.end, name)
-        }
-        if Self::new("rename.tep", &candidate, 0)
-            .problems
-            .iter()
-            .any(|d| !d.warning())
-        {
-            return Err("the renamed program would fail checking");
-        }
-        let edits: Vec<_> = sites
-            .iter()
-            .map(|s| json!({"range":self.range(*s),"newText":name}))
-            .collect();
-        Ok(json!({"changes":{(self.src.path.to_string_lossy()):edits}}))
     }
 }

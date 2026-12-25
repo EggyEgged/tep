@@ -1,6 +1,6 @@
 # tep implementation status
 
-**2026-12-25 UTC · 0.7.0-dev.1 · edition 1 · experimental metaprogramming and language ergonomics**
+**2026-12-25 UTC · 0.8.0-dev.1 · edition 1 · experimental developer ecosystem, tooling and distribution**
 
 This is a development checkpoint — **not** a stable release. The language,
 bundled interfaces, and private ABI can still change, and no independent
@@ -12,7 +12,130 @@ longer-term designs. Commit `eb84842` is the 0.3.0-dev.2 baseline,
 `a9a693f` is the 0.3.0-dev.1 checkpoint and
 `63ea455` is the original 0.1.0-dev baseline.
 
-## 0.7.0-dev.1 checkpoint
+## 0.8 checkpoint
+
+Work started from `bf495f4` (0.7.0-dev.1). The compiler reports
+`0.8.0-dev.1` and retains edition 1, the Rust frontend and checker, native
+LLVM generation, the ownership model, core/alloc/std boundaries and all
+17 target descriptions. The additional workspace member compiles the
+frontend and interpreter for the browser. The following sections describe
+this checkout. Older checkpoints below record the behavior at those dates.
+
+[Install](docs/tools/install.md) · [Learn tep](docs/guide/book.md) ·
+[VS Code](docs/tools/editor.md) · [Registry](docs/tools/packages.md) ·
+[Debug](docs/tools/debugger.md) · [Test and deliver](docs/tools/ecosystem.md) ·
+[Rebuild the distributions](distribution/README.md)
+
+### Try the local build
+
+Use the verified Linux host with Clang and LLVM 23 including opt, a C
+toolchain and Python-enabled GDB for debugging. From a trusted checkout
+these commands use isolated directories and affect only the current shell.
+
+```sh
+cargo build --locked --release -p tep
+export TEP_HOME="$PWD/target/my-tep" XDG_CACHE_HOME="$PWD/target/my-cache"
+target/release/tep toolchain install 0.8.0-dev.1
+export PATH="$TEP_HOME/bin:$PATH"
+tep doctor
+tep new thermometer --template cli
+(cd thermometer && tep test && tep run -- Ada)
+tep repl
+```
+
+Use `:quit` to leave the REPL. Run `python3 scripts/ecosystem.py` for a
+complete disposable workflow or add `--keep target/weather-demo` with a
+fresh directory to retain the installation, registry and applications.
+The [weather station](examples/ecosystem/README.md) exercises transitive
+dependencies, an unsaved diagnostic, live rebuilds, a debugger stop, HTTP
+documentation preview, a release executable, an AArch64 object, source
+delivery and a frozen run after removing access to both cache and registry.
+
+### What works and where the boundaries are
+
+| Area | Implemented | Current limits |
+| --- | --- | --- |
+| Packages | SemVer backtracking, features, optional and dev edges, aliases, paths, Git, multiple registries, deterministic locks, integrity checks, fetch, offline and frozen builds, vendor, package and unpack | 64 graph levels and 4,096 search attempts. Tested local Git. HTTPS transport remains unverified. Portable archives omit native assets, board files, lockfiles and path or Git dependencies |
+| Local registry | Immutable archives, versions, search, package info, README pages, OS-generated tokens, ownership, download counts, publish dry run, publish and withdrawal | Trusted filesystem writers. Read-only loopback web view. No remote service, package signatures, recovery or token rotation |
+| Installation | Versioned binaries, prefix launcher, project pins, default and rollback, local update checks, receipt verification, components and uninstall | Channels refer to trusted local files. Stable requires a non-prerelease compiler. No external channel index. Target registration probes local capabilities and does not install SDKs |
+| Editor | VSIX, TextMate and semantic tokens, completions and signatures, hover, references, navigation, implementations, formatting, folding, hints, fixes, imports, rename, selection, refactorings, run, tests, project creation, debugging | Affected targets recheck synchronously. No large-workspace latency claim. Rename excludes ambiguous references and generated code. Extraction and inlining accept narrow expression forms |
+| Debugger | Host DWARF in both profiles, GDB CLI and DAP, breakpoints, stepping, locals, arguments, threads, watches, panic traces and layout printers | C expression syntax, optimized-out variables and limited suspended async state. Linux x86-64 is the verified debugger host |
+| Interactive work | Multiline REPL with declarations, imports, history, completions, type inspection and file loading. Browser editor with format, diagnostics, examples, local snippets and themes | REPL rechecks and replays one synthetic program, including cleanup. Single-file interpreter limits apply to both. Browser code runs in a worker with Wasm memory, fuel, I/O and time limits and no OS access |
+| Tests and benchmarks | Module, integration and doc tests, filtering, fixtures, cases, seeded properties, isolated panic and failure expectations, snapshots, parallel processes, timeout, watch, JSON, coverage and benchmark history | Fixed integer generators without shrinking. Timeouts apply to direct children. Coverage counts native function entries. Benchmarks include process startup |
+| Documentation and templates | Local Markdown API pages, versions, source and dependency links, search, themes, copyable examples and doctests. A ten-chapter book and eleven templates | Examples run through the test harness. Search filters the current page. Device template tests check logic on the host. Boot verification uses the board and kernel regression projects |
+| Build system | Loaded-source fingerprints, module parse reuse, parallel workspace builds, profiles, timings, target settings, remapped source paths and receipted cleanup | A changed target still lowers and links as a unit. Reproducibility depends on toolchain and external inputs. Development symbols now require LLVM opt |
+| Language | Public macro imports and definition traces, const impls and Drop, repeated lengths, method bound checks, shared indirect results, range formatting and [a combined example](examples/readings.tep) | No arbitrary const arithmetic, fully general trait solving, borrowed captures, nested or mutable closure results, procedural macros or macro re-exports |
+| Library | Format-independent encode events, incremental JSON output, byte deque and arena/pool storage selection, cancellation that drops the losing future | No incremental JSON decoder or universal allocator parameter. Cancellation is cooperative and cannot undo external effects |
+
+### Distribution evidence
+
+The three local ZIP profiles live in `target/dist` with matching
+`.zip.sha256` sidecars. Each includes the compiler, installer, handbook,
+example sources, playground and VSIX. Use the checksum from a trusted build.
+The checksums are unsigned. The local handoff also includes a source snapshot and a standalone station ZIP. In an empty cache without a registry, the extracted station passed three frozen tests and printed `20 C / 68 F`. The VS Code package is also available as
+[editors/vscode/tep.vsix](editors/vscode/tep.vsix). No external release,
+registry, marketplace listing or global installation was created.
+
+| Bundle | Evidence |
+| --- | --- |
+| `tep-0.8.0-dev.1-linux-x64.zip` | Native ELF. Extracted and installed into a temporary prefix with a space in its name. Verified receipts, components, doctor, a fresh project, tests, release build, frozen run and uninstall |
+| `tep-0.8.0-dev.1-windows-x64.zip` | Linux cross-build, GNU PE32+ x64. Inspected imports. Wine ran version, check, interpretation, versioned install, launcher, verification and uninstall. No native Windows, PowerShell installer, debugger or native code-generation validation |
+| `tep-0.8.0-dev.1-macos-arm64.zip` | Linux cross-build, Mach-O arm64. Zig provided system stubs. Rust warned that xcrun and the Apple SDK were unavailable. No macOS execution, signing or notarization |
+
+### Validation record
+
+The host used Rust 1.100.1, Clang 23.1.7 and GDB 18.1. The
+[validation guide](docs/project/validation.md) lists reproduction commands.
+Results cover the development cycle. Platform and concurrency matrices
+ran before the final formatter, component receipt and documentation edits.
+
+| Check | Observed evidence |
+| --- | --- |
+| Workspace | 253 passed, zero failed and zero ignored in each of debug and release. Includes compiler acceptance, rejection snapshots, ownership, C ABI, existing projects, seven registry tests, editor protocol, debugger, macro import, REPL, testing, benchmark, docs, toolchain and library tests |
+| Static checks | Rust formatting and Clippy with warnings denied passed |
+| Differential | 63 examples matched interpreter and native dev and release status, stdout and stderr |
+| Memory instrumentation | 80 checks passed with LLVM verification, ASan, UBSan and leak detection, including stream and storage fixtures |
+| Concurrency | 32 programs passed dev, release, LLVM verification, ASan/UBSan and TSan. Three link checks passed |
+| Applications | 15 packages and 41 tests per mode in dev, release and sanitizer runs. Each included 64 HTTP checks, concurrent CRUD, rollback, persistence, bad inputs and logs |
+| Platform | Verified IR and C and palette object exports on all 17 targets. Linux x86-64 plus AArch64, ARMv7 hard float, i686 and RV64 under QEMU passed hosted, concurrency, metaprogramming and shared C library callback and layout checks |
+| WebAssembly | Browser ABI, JS imports, traps, UTF-8, memory, 256 grayscale inputs and 4,096 SIMD combinations under Node. WASI ownership, files, calculator and JSON passed |
+| Freestanding | Both core link profiles, six x86-64 PC boots and fourteen Cortex-M, AArch64 and RV64 board cases passed |
+| VS Code | Three Node tests and VSIX packaging passed. Isolated VS Code 1.151.1 loaded the packaged extension, navigated to a definition, formatted, reported an unsaved type error and stopped at a GDB breakpoint with stack and argument inspection |
+| Browser and guides | Node verified the Wasm compiler, diagnostics, formatting and fuel. Chromium ran all three examples, saved and restored a snippet, formatted code and checked narrow layout and diagnostics. Registry and API search, theme and source navigation passed. Nine book programs and all eleven project templates passed their checks |
+| Delivery | Temporary and retained workflows passed. Both watch commands detected a broken source file and recovered. Two different checkout paths produced identical native executables in the reproducibility test |
+
+Earlier runs exposed an invalid standalone test setup for a two-file macro
+example. The new regression reads both code blocks directly into a project,
+formats, checks, expands and executes them. Concurrent build and test runs
+also saw a cache miss while replacing the compiler, a refused HTTP connection
+and an executable-busy error. The original assertions and timeouts remain.
+The playground initially timed out during loading. Compiler loading now
+precedes the worker timer and the static server handles simultaneous requests.
+A browser test initially compared every asset URL with the complete index
+URL. It now checks the origin and HTTP status. Retaining the demo exposed
+a cache restoration path error that was fixed before repeating the exercise.
+
+### Continuation into 0.9
+
+The checkpoint supports baseline collection on Linux. Treat performance
+claims, complete source compatibility and stable releases as separate gates.
+
+1. Establish repeatable workloads for clean and incremental builds, LSP
+   edit latency, package resolution, REPL replay and native execution.
+   Capture host configuration, distributions, startup costs and memory.
+2. Reduce rechecking with a dependency-aware query cache and cancellable
+   editor work. Measure scaling on large mixed-source workspaces and add
+   rename coverage for parameters, fields, aliases and interpolation.
+3. Run native Apple and Windows installation, SDK, link, update, uninstall,
+   editor and debugger tests. Investigate the observed busy-executable and
+   connection timing failures under deliberate process contention.
+4. Extend region inference and coherence with negative tests before
+   broadening borrowed captures, exclusive results or const expressions.
+   Add streaming decode, additional caller-selected storage and cancellation
+   tests across hosted I/O. Audit archive, installer and debugger trust
+   boundaries before any wider distribution.
+
+## Historical 0.7.0-dev.1 checkpoint
 
 Starting revision `e961abb` supplied the 0.6 compiler. The workspace now
 reports 0.7.0-dev.1. The native compiler host remains x86-64 Linux. All 17

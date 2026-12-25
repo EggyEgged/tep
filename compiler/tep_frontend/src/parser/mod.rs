@@ -4,7 +4,7 @@ mod derive;
 mod expr;
 mod items;
 mod macros;
-pub use macros::expanded_source;
+pub use macros::{MacroOrigin, MacroScope, expanded_source, macro_imports};
 mod spec;
 mod stmt;
 
@@ -17,13 +17,35 @@ pub fn parse(src: &Source, tokens: &[Token]) -> (Module, Vec<Diagnostic>) {
         .any(|t| matches!(t.raw.as_str(), "macro" | "!"))
     {
         expanded = match macros::expand(src, tokens) {
-            Ok(t) => t,
+            Ok((t, _, _)) => t,
             Err(e) => return (Module::default(), vec![e]),
         };
         &expanded
     } else {
         tokens
     };
+    parse_expanded(src, tokens)
+}
+
+/// Package loaders record macro templates and provenance for later compiler
+/// diagnostics and editor requests. The parser itself performs no file I/O.
+pub fn parse_recording(src: &mut Source, tokens: &[Token]) -> (Module, Vec<Diagnostic>) {
+    if !tokens
+        .iter()
+        .any(|t| matches!(t.raw.as_str(), "macro" | "!"))
+    {
+        return parse_expanded(src, tokens);
+    }
+    let (expanded, macros, origins) = match macros::expand(src, tokens) {
+        Ok(parts) => parts,
+        Err(e) => return (Module::default(), vec![e]),
+    };
+    src.macros = macros;
+    src.origins = origins;
+    parse_expanded(src, &expanded)
+}
+
+fn parse_expanded(src: &Source, tokens: &[Token]) -> (Module, Vec<Diagnostic>) {
     let mut p = Parser {
         src,
         tokens: tokens

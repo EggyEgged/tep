@@ -526,11 +526,13 @@ impl World {
     pub fn value_ty(&self, t: &Type) -> DResult<Ty> {
         self.value_with(t, &Substitution::new())
     }
-    /// One borrowed pointer convention. The result can retain the entire
-    /// input loan. Neither side has deeper, independently stored regions.
+    /// Elided shared callable results retain every possible input loan.
+    /// Neither side may have deeper, independently stored regions.
     pub(crate) fn shared_fn_result(&self, inputs: &[Ty], output: &Ty) -> bool {
         let shared = |t: &Ty| matches!(t, Ty::Ref(false, inner) if !self.has_ref(inner));
-        matches!(inputs, [input] if shared(input)) && shared(output)
+        shared(output)
+            && inputs.iter().any(shared)
+            && inputs.iter().all(|t| shared(t) || !self.has_ref(t))
     }
 
     pub fn ty(&self, t: &Type) -> DResult<Ty> {
@@ -794,12 +796,15 @@ impl World {
                 self.ensure_sized(&output, result.span)?;
                 if self.has_ref(&output)
                     && !(self.shared_fn_result(&inputs, &output)
-                        && matches!(args[0].kind, TypeKind::Ref(None, false, _))
+                        && args.iter().zip(&inputs).all(|(syntax, ty)| {
+                            !self.has_ref(ty)
+                                || matches!(syntax.kind, TypeKind::Ref(None, false, _))
+                        })
                         && matches!(result.kind, TypeKind::Ref(None, false, _)))
                 {
                     return Err(Diagnostic::unsupported(
                         result.span,
-                        "borrowed function pointer results except fn(&T) -> &U with elided lifetimes and no nested borrows",
+                        "borrowed function pointer results except shared references with elided lifetimes, shared inputs and no nested borrows",
                     ));
                 }
                 Ty::Fn(inputs, Box::new(output))
@@ -843,6 +848,26 @@ impl World {
                 .map(|n| (n.clone(), Ty::Param(n.clone())))
                 .collect();
             let ty = self.value_with(target, &params)?;
+            for g in item.params.iter().filter(|g| g.constant) {
+                let expected = Ty::Param(crate::data::parameter_key(g));
+                let mut remaining = vec![&ty];
+                while let Some(current) = remaining.pop() {
+                    if current == &expected {
+                        break;
+                    }
+                    remaining.extend(current.children());
+                    if remaining.is_empty() {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            g.name.span,
+                            format!(
+                                "constant parameter '{}' must appear in the impl target",
+                                g.name.kind
+                            ),
+                        ));
+                    }
+                }
+            }
             let is_lib = builtin || self.config.library_files.contains(&item.span.file);
             if !is_lib && let Some(package) = self.config.packages.get(&item.span.file) {
                 let local = |key: &str| {
@@ -1046,9 +1071,11 @@ fn covered_local(ty: &Ty, local: &impl Fn(&str) -> bool) -> bool {
     match ty {
         Ty::Adt(n, _) if local(n) => true,
         Ty::Param(_) => false,
-        Ty::Ref(_, inner) | Ty::Raw(_, inner) | Ty::Array(inner, _) | Ty::Slice(inner) => {
-            covered_local(inner, local)
-        }
+        Ty::Ref(_, inner)
+        | Ty::Raw(_, inner)
+        | Ty::Array(inner, _)
+        | Ty::BoundArray(inner, _)
+        | Ty::Slice(inner) => covered_local(inner, local),
         Ty::Adt(_, args) | Ty::Tuple(args) => {
             for arg in args {
                 if matches!(arg, Ty::Param(_)) {

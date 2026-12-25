@@ -1,0 +1,223 @@
+{
+  "name": "tep",
+  "displayName": "tep",
+  "description": "Edit, navigate, run, test and debug tep projects with the tep compiler.",
+  "publisher": "tep-lang",
+  "version": "0.8.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./extension.js",
+  "icon": "icon.png",
+  "categories": [
+    "Programming Languages",
+    "Debuggers",
+    "Formatters"
+  ],
+  "activationEvents": [
+    "onLanguage:tep",
+    "onDebugResolve:tep"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "package": "vsce package --pre-release --skip-license --out tep.vsix",
+    "vscode:prepublish": "node -e \"require('node:fs').copyFileSync('../tep.tmLanguage.json', 'tep.tmLanguage.json')\"",
+    "test:host": "npm run package && node tests/launch.js"
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/test-electron": "^4.0.0",
+    "@vscode/vsce": "4.1.1",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.4.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EggyEgged/tep.git",
+    "directory": "editors/vscode"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "tep",
+        "extensions": [
+          ".tep"
+        ],
+        "aliases": [
+          "tep"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tep",
+        "scopeName": "source.tep",
+        "path": "./tep.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "tep",
+        "path": "./snippets.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "tep.run",
+        "category": "tep",
+        "title": "Run",
+        "icon": "$(play)"
+      },
+      {
+        "command": "tep.test",
+        "category": "tep",
+        "title": "Run Tests",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "tep.debug",
+        "category": "tep",
+        "title": "Start Debugging",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "tep.expand",
+        "category": "tep",
+        "title": "Show Macro Expansion"
+      },
+      {
+        "command": "tep.new",
+        "category": "tep",
+        "title": "Create Project"
+      },
+      {
+        "command": "tep.restart",
+        "category": "tep",
+        "title": "Restart Language Server"
+      },
+      {
+        "command": "tep.removeUnused",
+        "category": "tep",
+        "title": "Remove Unused Imports"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "tep.run",
+          "when": "resourceLangId == tep && resourceScheme == file",
+          "group": "navigation@1"
+        },
+        {
+          "command": "tep.test",
+          "when": "resourceLangId == tep && resourceScheme == file",
+          "group": "navigation@2"
+        },
+        {
+          "command": "tep.debug",
+          "when": "resourceLangId == tep && resourceScheme == file",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configurationDefaults": {
+      "[tep]": {
+        "editor.insertSpaces": true,
+        "editor.tabSize": 4,
+        "editor.semanticHighlighting.enabled": true
+      }
+    },
+    "configuration": {
+      "title": "tep",
+      "properties": {
+        "tep.executable": {
+          "type": "string",
+          "default": "tep",
+          "scope": "machine",
+          "description": "Compiler command or absolute path. Restart the language server after changing."
+        },
+        "tep.inlayHints": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inferred binding types in the editor."
+        },
+        "tep.projectMode": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use the nearest tep.toml for run, test and debug."
+        },
+        "tep.runArguments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Program arguments for Run."
+        }
+      }
+    },
+    "breakpoints": [
+      {
+        "language": "tep"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "tep",
+        "label": "tep (GDB)",
+        "languages": [
+          "tep"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "source": {
+                "type": "string",
+                "description": "Source file to build. Defaults to the active editor."
+              },
+              "program": {
+                "type": "string",
+                "description": "Existing native executable. Skips compilation."
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the executable."
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "stopAtBeginningOfMainSubprogram": {
+                "type": "boolean",
+                "default": false,
+                "description": "Stop at the native main entry."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "tep",
+            "name": "Debug tep",
+            "request": "launch",
+            "source": "${file}"
+          }
+        ]
+      }
+    ]
+  }
+}

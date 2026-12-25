@@ -1,0 +1,7 @@
+## Double a signed integer with wrapping arithmetic.
+@export("tep_double")
+pub extern "C" fn twice(n: i32) -> i32:
+    return n.wrapping_add(n)
+
+test "double":
+    assert(twice(21) == 42)

@@ -1,5 +1,5 @@
 //! Trait contracts, structural implementation matching, coherence, and projection.
-use crate::{World, types::*};
+use crate::{World, data::parameter_key, types::*};
 use std::collections::{BTreeMap, BTreeSet};
 use tep_frontend::{DResult, Diagnostic, Span, ast::*};
 
@@ -33,7 +33,7 @@ fn impl_type_params(generics: &[Generic]) -> BTreeSet<String> {
     generics
         .iter()
         .filter(|g| !g.name.kind.starts_with('\''))
-        .map(|g| g.name.kind.clone())
+        .map(parameter_key)
         .collect()
 }
 
@@ -100,6 +100,14 @@ fn unify_inner(a: &Ty, b: &Ty, subs: &mut Substitution, depth: usize) -> bool {
         }
         (Ty::Slice(t1), Ty::Slice(t2)) => unify_inner(t1, t2, subs, depth - 1),
         (Ty::Array(t1, n1), Ty::Array(t2, n2)) => n1 == n2 && unify_inner(t1, t2, subs, depth - 1),
+        (Ty::BoundArray(t1, n1), Ty::BoundArray(t2, n2)) => {
+            unify_inner(n1, n2, subs, depth - 1) && unify_inner(t1, t2, subs, depth - 1)
+        }
+        (Ty::BoundArray(t1, n1), Ty::Array(t2, n2))
+        | (Ty::Array(t2, n2), Ty::BoundArray(t1, n1)) => {
+            unify_inner(n1, &Ty::Const(*n2), subs, depth - 1)
+                && unify_inner(t1, t2, subs, depth - 1)
+        }
         (Ty::Tuple(ts1), Ty::Tuple(ts2)) if ts1.len() == ts2.len() => ts1
             .iter()
             .zip(ts2)
@@ -156,6 +164,14 @@ fn match_inner(
         (Ty::Slice(t1), Ty::Slice(t2)) => match_inner(t1, t2, params, out, depth - 1),
         (Ty::Array(t1, n1), Ty::Array(t2, n2)) => {
             n1 == n2 && match_inner(t1, t2, params, out, depth - 1)
+        }
+        (Ty::BoundArray(t1, n1), Ty::BoundArray(t2, n2)) => {
+            match_inner(n1, n2, params, out, depth - 1)
+                && match_inner(t1, t2, params, out, depth - 1)
+        }
+        (Ty::BoundArray(t1, n1), Ty::Array(t2, n2)) => {
+            match_inner(n1, &Ty::Const(*n2), params, out, depth - 1)
+                && match_inner(t1, t2, params, out, depth - 1)
         }
         (Ty::Tuple(ts1), Ty::Tuple(ts2)) if ts1.len() == ts2.len() => ts1
             .iter()
@@ -234,6 +250,38 @@ impl World {
         }
         Ok(members)
     }
+    // Marker bounds do not introduce methods or associated type slots.
+    // Compare their canonical sets, independent of spelling order.
+    fn method_bounds(&self, param: &Generic) -> DResult<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        for bound in &param.bounds {
+            let name = match &bound.kind {
+                TypeKind::Path(path, args) if args.is_empty() => {
+                    self.canonical(&dotted(path), bound.span)
+                }
+                TypeKind::Lifetime(life) if life == "'static" => life.clone(),
+                _ => String::new(),
+            };
+            if !matches!(
+                name.as_str(),
+                "Copy" | "Display" | "Send" | "Sync" | "'static"
+            ) {
+                return Err(Diagnostic::unsupported(
+                    bound.span,
+                    "generic trait method bounds other than Copy, Display, Send, Sync or 'static",
+                ));
+            }
+            if !out.insert(name) {
+                return Err(Diagnostic::new(
+                    "E0501",
+                    bound.span,
+                    "duplicate generic method bound",
+                ));
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn requirements(&self, name: &str, span: Span) -> DResult<Vec<Item>> {
         let Some(Item {
             kind: ItemKind::Trait(items),
@@ -251,16 +299,19 @@ impl World {
             || items.iter().any(|m| {
                 m.params
                     .iter()
-                    .any(|p| p.name.kind.starts_with('\'') || p.constant || !p.bounds.is_empty())
+                    .any(|p| p.name.kind.starts_with('\'') || p.constant)
             })
         {
             return Err(Diagnostic::unsupported(
                 span,
-                "constrained generic trait methods",
+                "constant or lifetime generic trait methods",
             ));
         }
         let mut seen = BTreeMap::new();
         for item in items {
+            for param in &item.params {
+                self.method_bounds(param)?;
+            }
             if let Some(old) = seen.insert(&item.name.kind, item.span) {
                 return Err(
                     Diagnostic::new("E0502", item.span, "duplicate trait member")
@@ -446,7 +497,7 @@ impl World {
         let mut params: Substitution = generics
             .iter()
             .filter(|g| !g.name.kind.starts_with('\''))
-            .map(|g| (g.name.kind.clone(), Ty::Param(g.name.kind.clone())))
+            .map(|g| (parameter_key(g), Ty::Param(parameter_key(g))))
             .collect();
         params.insert("Self".into(), ty.clone());
         // Populate associated types on impl type parameter bounds (e.g. `T.Item`)
@@ -563,10 +614,10 @@ impl World {
                 .iter()
                 .map(|p| &p.name.kind)
                 .eq(implementation.params.iter().map(|p| &p.name.kind))
-                || implementation
-                    .params
-                    .iter()
-                    .any(|p| !p.bounds.is_empty() || params.contains_key(&p.name.kind))
+                || implementation.params.iter().any(|p| {
+                    generics.iter().any(|g| g.name.kind == p.name.kind)
+                        || params.contains_key(&p.name.kind)
+                })
                 || f.rest
                 || f.defaults.iter().any(Option::is_some)
                 || f.async_
@@ -579,7 +630,15 @@ impl World {
                 .label(r.span, "required here"));
             }
             let mut params = params.clone();
-            for p in &r.params {
+            for (p, actual) in r.params.iter().zip(&implementation.params) {
+                if self.method_bounds(p)? != self.method_bounds(actual)? {
+                    return Err(Diagnostic::new(
+                        "E0501",
+                        actual.name.span,
+                        "generic method bounds do not match the trait declaration",
+                    )
+                    .label(p.name.span, "required bounds declared here"));
+                }
                 params.insert(p.name.kind.clone(), Ty::Param(p.name.kind.clone()));
             }
             let signature = |f: &Function| -> DResult<_> {
@@ -667,8 +726,8 @@ impl World {
                     .filter(|g| !g.name.kind.starts_with('\''))
                     .map(|g| {
                         (
-                            g.name.kind.clone(),
-                            Ty::Param(format!("{key}::{}", g.name.kind)),
+                            parameter_key(g),
+                            Ty::Param(format!("{key}::{}", parameter_key(g))),
                         )
                     })
                     .collect();
@@ -676,7 +735,7 @@ impl World {
                     if param.name.kind.starts_with('\'') {
                         continue;
                     }
-                    let id = format!("{key}::{}", param.name.kind);
+                    let id = format!("{key}::{}", parameter_key(&param));
                     for bound in param.bounds {
                         if let TypeKind::Lifetime(life) = &bound.kind {
                             if life != "'static" {
@@ -816,6 +875,16 @@ impl World {
             }
             m.public = true;
             let key = format!("{param}.__trait_{name}.{}", m.name.kind);
+            // Synthesized abstract methods do not occur in the item snapshot
+            // used by contracts(). Keep their obligations at generic call sites.
+            for generic in &m.params {
+                let bounds = self.method_bounds(generic)?;
+                if !bounds.is_empty() {
+                    self.traits
+                        .bounds
+                        .insert(format!("{key}::{}", generic.name.kind), bounds);
+                }
+            }
             self.install_method(param, name, &Ty::Param(param.into()), &assoc, key, m, true)?;
         }
         Ok(())
@@ -878,7 +947,7 @@ impl World {
             if g.name.kind.starts_with('\'') {
                 continue;
             }
-            let Some(actual) = subs.get(&g.name.kind) else {
+            let Some(actual) = subs.get(&parameter_key(g)) else {
                 return false;
             };
             for bound in &g.bounds {
@@ -938,7 +1007,7 @@ impl World {
             if g.name.kind.starts_with('\'') {
                 continue;
             }
-            let actual = subs.get(&g.name.kind)?;
+            let actual = subs.get(&parameter_key(g))?;
             for bound in &g.bounds {
                 if let TypeKind::Lifetime(life) = &bound.kind {
                     if life != "'static" {

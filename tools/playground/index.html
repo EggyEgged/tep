@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>tep · Playground</title>
+<style>
+:root{color-scheme:light;--paper:#f3f3ee;--page:#fff;--ink:#1b2827;--muted:#596967;--line:#d6ddd9;--green:#00664e;--key:#7340ba;--lit:#9e4911;--mint:#cef5df}
+:root.dark{color-scheme:dark;--paper:#111917;--page:#182320;--ink:#e0ede7;--muted:#99aca7;--line:#334740;--green:#91e2bb;--key:#d5b0ff;--lit:#ffbb89;--mint:#204635}
+*{box-sizing:border-box}
+body{margin:auto;padding:0 5vw 2rem;max-width:1520px;background:var(--paper);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+header,footer,.bar,h2{display:flex;align-items:center;gap:.65rem}header{padding:1.6rem 0}strong{font:bold 31px/1 monospace;letter-spacing:-2px;color:var(--green)}h1{font-size:19px;font-weight:500;border-left:1px solid var(--line);padding-left:.9rem}
+button,select{font:inherit;border-radius:7px;border:1px solid var(--line);background:var(--page);color:inherit;padding:.55rem .85rem;cursor:pointer}button:hover,select:hover{border-color:var(--green)}
+#run{background:var(--green);color:var(--page);border-color:transparent;font-weight:650;min-width:7rem}
+.right{margin-left:auto}.bar{margin-bottom:1rem;flex-wrap:wrap}
+main{display:grid;grid-template-columns:1.65fr 1fr;gap:1rem;min-height:64vh}
+article{background:var(--page);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+h2{font:600 13px/1.2 system-ui;margin:0;padding:1rem;border-bottom:1px solid var(--line)}
+pre,textarea{font:15px/1.75 ui-monospace,monospace;tab-size:4;padding:1rem;margin:0;white-space:pre;overflow:auto}aside{display:grid;gap:1rem;grid-template-rows:1.4fr 1fr 1fr;min-width:0}
+aside pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:32vh}#stderr,#diagnostics{color:var(--lit)}
+#editor{position:relative;flex:1;min-height:46vh}#editor>*{position:absolute;inset:0;width:100%;height:100%;border:0;resize:none;background:transparent}
+textarea{color:transparent;caret-color:var(--ink);outline-offset:-3px}#paint{pointer-events:none;overflow:hidden}
+#paint b{color:var(--key);font-weight:400}#paint em{color:var(--lit);font-style:normal}#paint i{color:var(--muted)}
+footer{margin-top:1rem;color:var(--muted);font-size:13px;flex-wrap:wrap}
+#status{background:var(--mint);color:var(--green);padding:.25rem .7rem;border-radius:1rem;font-size:12px}
+@media(max-width:780px){main{display:block}article{margin-bottom:.7rem}aside{display:block}aside pre{min-height:6rem}#theme{font-size:13px}.bar{gap:.4rem}button,select{padding:.5rem}}
+</style>
+<header><strong>tep</strong><h1>Playground</h1><button class="right" id="theme">Toggle theme</button></header>
+<div class="bar"><select aria-label="Examples and saved snippets" id="examples"></select><button id="save">Save locally</button><button id="format" class="right">Format</button><button id="run">▶ &nbsp; Run</button></div>
+<main><article><h2>main.tep <span id="status" class="right">Ready</span></h2>
+<div id="editor"><pre id="paint" aria-hidden="true"></pre><textarea id="source" aria-label="tep source" wrap="off" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea></div></article>
+<aside><article><h2>Standard output</h2><pre id="stdout"></pre></article><article><h2>Standard error</h2><pre id="stderr"></pre></article><article><h2>Diagnostics</h2><pre id="diagnostics"></pre></article></aside></main>
+<footer>Runs in your browser · WebAssembly interpreter · Single file, no OS access<span class="right">Ctrl / ⌘ + Enter to run</span></footer>
+<script src="app.js"></script></html>

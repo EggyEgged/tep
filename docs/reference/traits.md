@@ -147,8 +147,9 @@ for the library types with special behavior.
 ## Experimental implementation
 
 [Pair](../../examples/impl.tep) supports generic inherent methods and a trait
-implementation. The supported head binds each type parameter exactly once,
-in order. All substitutions share the same implementation. Overlapping heads
+implementation. An implementation can match repeated parameters,
+concrete arguments and [constant lengths](constants.md#constant-parameters).
+Overlapping heads
 for one trait and nominal owner produce E0502. A method supplied by two
 visible traits produces E0503 at the ambiguous call. Use `Width.width(&pair)`
 to select one implementation. Multiple ordinary bounds use `+`.
@@ -175,18 +176,21 @@ fn apply[S: Scale[i32]](s: S) -> i32:
 ```
 
 Trait parameters must be unconstrained type names. Parameterized traits
-cannot supply default method bodies. Generic method requirements such as
-`fn keep[T](&self, x: T) -> T` also use unconstrained parameters with the
-same names in the implementation. These interfaces require static dispatch.
-Borrowed associated types and specialized overlapping heads remain outside
-the supported subset.
+cannot supply default method bodies. A generic method requirement can use
+`Copy`, `Display`, `Send`, `Sync` or `'static` bounds. For example,
+`fn pair[T: Copy](&self, x: T) -> (T, T)` can duplicate its input.
+Use the same method parameter names and set of bounds in the implementation.
+Order is immaterial. Calls through another generic parameter still check
+the method's bounds. Methods with type parameters require static dispatch.
+Other generic method bounds, borrowed associated types and overlapping
+specializations remain outside the supported subset.
 
 [Shape](../../examples/dispatch.tep) demonstrates two tables for the same
 interface. The supported objects are shared or exclusive references to
 non-generic nominal implementations. Each method needs a borrowed receiver,
 owned arguments and an owned result. Associated types and other uses of
 `Self` disqualify the interface. E0504 points to the incompatible member.
-The compiler rejects owned `Box[dyn Trait]` objects.
+The compiler also accepts [owned trait objects](../../examples/box_dyn.tep) for supported object-safe traits.
 
 The experimental bundled collections module supplies `Eq`, `Hash` and `Ord`
 implementations for selected scalar and string keys. Bounds use the existing

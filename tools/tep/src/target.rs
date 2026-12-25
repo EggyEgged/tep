@@ -219,6 +219,12 @@ impl Common {
         } else {
             None
         };
+        if self.project.target.is_empty()
+            && let Some(root) = &root
+            && let Some(path) = package::board(root)?
+        {
+            self.project.target.push(path);
+        }
         let t = match self.project.target.first() {
             Some(p) if p.extension().is_some_and(|e| e == "toml") => {
                 let board = Board::load(p)?;
@@ -234,7 +240,9 @@ impl Common {
         let project = package::settings(root.as_deref(), t)?;
         self.target_cpu = self.target_cpu.take().or(project.cpu);
         if !self.release && self.profile.is_none() {
-            self.profile = project.profile;
+            self.profile = project
+                .profile
+                .or_else(|| self.project.workspace_profile.clone());
         }
         if let Some(profile) = self.profile.as_deref()
             && !matches!(profile, "dev" | "release" | "size" | "test")
@@ -281,11 +289,12 @@ impl Common {
     }
     pub fn identity(&self) -> String {
         format!(
-            "{} {:?} {:?} {:?}",
+            "{} {:?} {:?} {:?} reproducible={}",
             fingerprint(&self.driver()),
             self.cfg,
             self.target_cpu,
-            self.spec()
+            self.spec(),
+            self.project.reproducible
         )
     }
 

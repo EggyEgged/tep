@@ -1,0 +1,10 @@
+const run = require('./worker.js')
+const assert = require('node:assert/strict')
+const wasm = require('node:fs').readFileSync(process.argv[2] || "target/playground/tep-playground.wasm")
+;(async () => {
+  assert.equal((await run(wasm, "run", 'fn main():\n    print("π")')).stdout, "π\n")
+  assert.match((await run(wasm, "run", "fn main():\n    print(unknown)")).diagnostics, /unknown/)
+  assert.match((await run(wasm, "format", "fn main():\n    let n=3")).formatted, /n = 3/)
+  assert.match((await run(wasm, "run", "fn main():\n    while true:\n        pass")).diagnostics, /limit|budget|fuel/)
+  console.log("Playground WASI execution, diagnostics, formatting and fuel passed")
+})()

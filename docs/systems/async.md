@@ -33,6 +33,34 @@ Scheduling is cooperative. A waker notifies the executor when a timer, descripto
 - [Async channels](../../examples/concurrency/async_channels.tep) suspend senders when a bounded queue fills. An unsuccessful send returns the payload. Dropping a pending send discards its still-owned payload. [Cleanup tests](../../tests/concurrency/cancel_cleanup.tep) exercise both queued sends and an async lock held across suspension.
 - `AsyncMutex.lock()` returns a future. The future and then its guard retain the allocation. Dropping a guard hands the lock to a waiter. Keep critical sections short. A task waiting on itself can deadlock even with an async mutex.
 
+### Return a cancellation result
+
+Use `task.cancellable` when the caller needs to join a worker and distinguish
+cancellation from success. Pass a child token to keep the root in the caller.
+
+```tep
+import std.task
+
+async fn main():
+    let root = task.CancellationToken.new()
+    let worker = task.spawn(task.cancellable(root.child(), task.sleep_ms(60000)))
+    root.cancel()
+    match await worker.join():
+        case Err(task.TaskError.Cancelled):
+            print("cancelled")
+        case Ok(_):
+            print("completed")
+```
+
+A token cancelled before the first poll prevents the work from being polled.
+Otherwise the combinator selects between the cancellation notification and
+the work. If both are ready, either can win. On cancellation the unfinished
+future is dropped before the caller receives `Err(TaskError.Cancelled)`.
+This releases owned frame values and removes pending waiters. It cannot
+undo external side effects or interrupt a running poll. Calling
+`worker.cancel()` instead still cancels the outer task and makes its
+`join()` panic. See the [cleanup regression](../../tests/concurrency/cancellable.tep).
+
 ### Completion and shutdown in 0.5
 
 A completed or cancelled task publishes `is_finished()` only after its

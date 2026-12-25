@@ -38,7 +38,8 @@ impl Parser<'_> {
                     self.require(")")?;
                     Some(value.kind)
                 }
-                "link" | "export" | "cfg" | "cfg_not" | "interrupt" | "section" => {
+                "cases" | "fixture" | "property" | "link" | "export" | "cfg" | "cfg_not"
+                | "interrupt" | "section" => {
                     self.require("(")?;
                     let value = self.take(Kind::Text, "a string")?.value().to_string();
                     self.require(")")?;
@@ -50,7 +51,8 @@ impl Parser<'_> {
                     self.require(")")?;
                     Some(n.raw.clone())
                 }
-                "packed" | "non_exhaustive" | "variadic" => None,
+                "should_panic" | "should_fail" | "snapshot" | "packed" | "non_exhaustive"
+                | "variadic" => None,
                 _ => return Err(Diagnostic::new("E0103", name.span, "unknown attribute")),
             };
             self.nl()?;
@@ -371,6 +373,9 @@ impl Parser<'_> {
         };
         for attr in &attrs {
             let ok = match attr.name.kind.as_str() {
+                "cases" | "fixture" | "property" | "snapshot" | "should_fail" | "should_panic" => {
+                    matches!(kind, ItemKind::Test(_))
+                }
                 "derive" => matches!(&kind, ItemKind::Struct(_) | ItemKind::Enum(_)),
                 "cfg" | "cfg_not" => context == Context::Module,
                 "const" => {
@@ -415,13 +420,16 @@ impl Parser<'_> {
             && !(context == Context::Module
                 && (matches!(
                     kind,
-                    ItemKind::Alias(_) | ItemKind::Struct(_) | ItemKind::Enum(_)
+                    ItemKind::Alias(_)
+                        | ItemKind::Struct(_)
+                        | ItemKind::Enum(_)
+                        | ItemKind::Impl { .. }
                 ) || matches!(&kind, ItemKind::Function(f) if f.abi.is_none())))
         {
             return Err(Diagnostic::new(
                 "E0103",
                 start,
-                "const parameters require a module function, record, enum or type alias",
+                "const parameters require a module function, record, enum, type alias or impl",
             ));
         }
         Ok(Item {

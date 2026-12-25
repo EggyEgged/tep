@@ -198,7 +198,12 @@ impl Toolchain {
         let t = self.target;
         // COFF resolves externals before section GC. Unused bundled helpers
         // can mention unavailable OS services. Preserve unoptimized live code.
-        if matches!(t.os, "windows" | "macos" | "wasi" | "unknown")
+        // On ELF, pruning unused helpers before generating DWARF avoids
+        // invalid address ranges for symbols discarded by --gc-sections.
+        let debug_link = t.os == "linux"
+            && matches!(kind, Artifact::Executable | Artifact::Shared)
+            && ir.contains("!llvm.dbg.cu");
+        if (debug_link || matches!(t.os, "windows" | "macos" | "wasi" | "unknown"))
             && matches!(profile, "dev" | "test")
         {
             let pruned = dir.path().join("live.bc");

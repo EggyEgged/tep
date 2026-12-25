@@ -162,8 +162,9 @@ impl Emitter<'_> {
                 } else {
                     ""
                 };
+                let debug = self.debug_bridge(name, symbol);
                 self.line(format!(
-                    "define {visibility}{ret} @{symbol}({cargs}){} {{",
+                    "define {visibility}{ret} @{symbol}({cargs}){}{debug} {{",
                     self.section(name)
                 ));
                 self.line(format!("  %result = call {native} @tep.{name}({args})"));
@@ -173,7 +174,8 @@ impl Emitter<'_> {
                     self.line(format!("  ret {native} %result"))
                 }
             }
-            self.line("}")
+            self.line("}");
+            self.debug_instructions();
         }
         Ok(())
     }

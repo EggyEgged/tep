@@ -1,0 +1,18 @@
+# One array size determines both storage and the implementation of last().
+struct Samples[const N: usize]:
+    data: [i32; N]
+
+impl[const N: usize] Samples[N]:
+    fn last(&self) -> &i32:
+        assert(N > 0)
+        return &self.data[N - 1]
+
+fn main():
+    let roof: Samples[3] = Samples(data=[18, 19, 23])
+    let porch: Samples[2] = Samples(data=[17, 20])
+    let warmer: fn(&i32, &i32) -> &i32 = |a, b|:
+        if *a >= *b:
+            return a
+        return b
+    let chosen = warmer(roof.last(), porch.last())
+    print(f"Warmest recent reading was {*chosen} C")

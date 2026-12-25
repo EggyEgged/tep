@@ -1,0 +1,13 @@
+import weather
+
+## Return the line sent to the station display.
+pub fn reading(n: i32) -> String:
+    return weather.display(n)
+
+fn main():
+    let temperature = 20
+    print(reading(temperature))
+
+@cases("-40,0,20")
+test "readings":
+    assert(reading(sample).len() > 0)

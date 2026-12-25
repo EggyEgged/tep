@@ -1,0 +1,20 @@
+import std.http
+import std.task
+
+fn route(req: http.Request) -> http.Response:
+    if req.method.as_str() != "GET":
+        return http.Response.json(405, "{\"error\":\"GET only\"}")
+    if req.path.as_str() == "/status":
+        return http.Response.json(200, "{\"ok\":true}")
+    return http.Response.json(404, "{\"error\":\"not found\"}")
+
+async fn main():
+    let limits = http.Limits.default().with_timeout(5000)
+    let server = (await http.AsyncServer.with_limits("127.0.0.1", 8080, limits, 16)).expect("bind")
+    let shutdown = task.CancellationToken.new()
+    print("http://127.0.0.1:8080/status")
+    (await server.serve(shutdown, route)).expect("serve")
+
+test "JSON response":
+    let response = http.Response.json(200, "{\"ok\":true}")
+    assert(response.status == 200)

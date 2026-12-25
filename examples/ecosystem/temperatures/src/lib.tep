@@ -1,0 +1,9 @@
+## Convert whole degrees Celsius to Fahrenheit, rounding toward zero before the offset.
+## ```tep
+## assert(temperatures.fahrenheit(100) == 212)
+## ```
+pub fn fahrenheit(celsius: i32) -> i32:
+    return celsius * 9 / 5 + 32
+
+test "freezing":
+    assert(fahrenheit(0) == 32)

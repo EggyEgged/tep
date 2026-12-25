@@ -51,7 +51,7 @@ These layout assertions hold for the targets in the [platform matrix](../project
 
 ## Constant parameters
 
-A record, enum, alias or module function may declare `const N: usize`.
+A record, enum, alias, impl or module function may declare `const N: usize`.
 Types can mix type and length arguments. In a type position supply an integer
 literal or named `usize` constant. In calls the lengths are inferred through
 fixed-array arguments, nominal type arguments and expected results. Conflicting
@@ -68,20 +68,27 @@ const fn fill[const N: usize](byte: u8) -> [u8; N]:
 const HEADER: [u8; 4] = fill(7)
 const_assert(HEADER[3] == 7, "header initialization failed")
 
-fn capacity[T, const N: usize](buffer: &Buffer[T, N]) -> usize:
-    return N
+impl[T, const N: usize] Buffer[T, N]:
+    fn capacity(&self) -> usize:
+        return N
 
 fn main():
     let packet: Buffer[u8, 4] = Buffer(data=HEADER)
-    print(capacity(&packet))
+    print(packet.capacity())
 ```
+
+An impl's constant parameters must occur in its receiver type. The compiler
+infers them through nominal arguments and fixed arrays. In
+`impl[const N: usize] Shape for Grid[N, N]` the two lengths must match.
+A second impl for `Grid[1, 2]` is disjoint. An impl for `Grid[2, 2]`
+overlaps and produces E0502. Generic destructors must cover every length.
 
 Try [fixed buffers](../../examples/metaprogramming/buffer.tep). A repeated
 initializer evaluates the element once. More than one element requires
 `Copy`. Runtime repetition is limited to 65,536 elements and constant
 initialization also consumes the evaluation budget. Concrete array lengths
 and constant arguments range from 0 through 16,777,216. Arbitrary length
-arithmetic in brackets, constant parameters on impls or traits, and type
+arithmetic in brackets, constant parameters on trait declarations, and type
 parameters on `const fn` remain unsupported. Annotate nested array literals
 or intermediate values when local inference lacks enough information.
 

@@ -94,8 +94,74 @@ member and index context in the message. `json.invalid(message)` creates
 a schema error and `json.context(key, error)` adds context. The existing
 JSON document bounds apply. This implementation builds owned subtrees,
 so repeated nesting can copy data and the limits do not bound peak heap
-usage. Streaming codecs, arbitrary maps and format-independent visitors
-remain future work.
+usage. Use the streaming writer below to avoid building an entire output tree.
+Arbitrary map codecs remain open.
+
+## Streaming output with std.codec
+
+Use `json.stream` to write a document as UTF-8 chunks. The event encoder
+retains the container stack and the current scalar. A custom sink can
+forward each chunk to a file or socket and stop on an error. The bundled
+`String` sink collects the output, which is convenient for testing.
+
+```tep
+import std.codec
+import std.json
+
+fn main():
+    var out = String.new()
+    let values: Vec[i32] = [3, 5, 8]
+    assert(json.stream(&values, &mut out))
+    print(out)
+```
+
+This prints `[3,5,8]`. For a producer that generates values one at a time,
+create a `json.Writer`, supply events, and check `finish()` after the last
+event. This example emits a complete JSON object.
+
+```tep
+import std.codec
+import std.json
+
+fn main():
+    var out = String.new()
+    var writer = json.Writer.new(&mut out)
+    assert(writer.write_event(codec.Event.BeginObject))
+    assert(writer.write_event(codec.Event.Key(String.from("ok"))))
+    assert(writer.write_event(codec.Event.Boolean(true)))
+    assert(writer.write_event(codec.Event.EndObject))
+    assert(writer.finish())
+    print(out)
+```
+
+- Implement `codec.Sink.write_chunk(&mut self, text: &str) -> bool` to
+  accept all of a chunk. Return false on failure. Store any detailed
+  I/O error in the sink.
+- Implement `codec.Encode.emit_events(&self, encoder: &mut dyn codec.Encoder)
+  -> bool` on a producer. Return false as soon as an event fails. Bundled
+  producers cover bool, String, 8 through 64-bit signed and unsigned
+  integers, f64 and Vec of encodable items.
+- An encoder implements `write_event(&mut self, event: codec.Event) -> bool`.
+  Events include Null, Boolean, Signed, Unsigned, Number, Text, BeginArray,
+  EndArray, BeginObject, Key and EndObject. An object alternates keys and
+  values. Text and key events own their strings. A custom encoder can
+  consume the same events in another format.
+- The JSON writer rejects nonfinite numbers, malformed event sequences,
+  extra roots and values deeper than 64. A failure is permanent for that
+  writer. `finish()` consumes it and checks for one complete document.
+  Streaming can leave partial bytes at the destination. On failure discard
+  them, or use a temporary file and rename on success. Size limits belong
+  in the sink. Large individual strings still allocate escaped text.
+- For existing `@derive(Serialize)` records, use
+  `json.stream_array(&items, &mut sink)`. This returns `Result[(), json.Error]`
+  and serializes one item at a time using the original per-item bounds.
+  The overall array can exceed the parser's document limits. This path
+  keeps the original `Serialize` interface separate from `codec.Encode`.
+
+The [streaming fixture](../../tests/runtime/stream_codec.tep) implements
+a record producer, a second encoder that counts events and a byte-limited
+sink. Streaming parsing and automatic derives for the event protocol
+remain open.
 
 ## std.csv
 

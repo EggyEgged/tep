@@ -79,6 +79,36 @@ supply fresh writable regions at least as large as requested or null on
 failure, and never unwind. Do not recursively call the default allocator from
 its own allocation callback. The registry calls user code outside its lock.
 
+## Collections backed by caller-selected storage
+
+`Arena.from_storage(block)`, `Pool.from_storage(block, width)` and
+`ByteDeque.from_storage(block)` take ownership of a `ByteVec`. This lets
+the caller use a block from `ptr.allocate_in` through the existing unsafe
+`ByteVec.adopt` boundary. The collection keeps its block's original
+release callback. The transfer discards any previous contents. An arena
+starts empty, a pool zeroes each acquired slot and a deque zeroes its
+whole block once. A pool requires space for 64 slots of positive width.
+On failure it returns None and drops the supplied block.
+
+```tep
+import std.memory
+
+fn main():
+    let block = memory.ByteVec.new(4, 1).expect("storage")
+    var queue = memory.ByteDeque.from_storage(block)
+    assert(queue.push_back(9))
+    assert(queue.push_front(2))
+    print(queue.pop_front().expect("first"))
+    print(queue.pop_back().expect("last"))
+```
+
+The [ring buffer test](../../tests/runtime/allocator_queue.tep) exercises
+wraparound and capacity errors. Both pushes take constant time and return
+false without changing a full deque. Both pops return None when empty.
+`get(index)` indexes from the front. Capacity is fixed, and the queue
+neither resizes nor allocates another block. These APIs cover bytes.
+General allocator parameters on Vec, String and maps remain open.
+
 ## Transfer bytes
 
 The following operations are unsafe. Validate complete source and destination

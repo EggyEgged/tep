@@ -1,0 +1,75 @@
+import std.json
+import std.codec
+
+@derive(Serialize)
+struct Legacy:
+    n: i32
+
+struct Sample:
+    name: String
+    data: Vec[i32]
+
+impl codec.Encode for Sample:
+    fn emit_events(&self, encoder: &mut dyn codec.Encoder) -> bool:
+        if not encoder.write_event(codec.Event.BeginObject):
+            return false
+        if not encoder.write_event(codec.Event.Key(String.from("name"))):
+            return false
+        if not codec.Encode.emit_events(&self.name, encoder):
+            return false
+        if not encoder.write_event(codec.Event.Key(String.from("data"))):
+            return false
+        if not codec.Encode.emit_events(&self.data, encoder):
+            return false
+        return encoder.write_event(codec.Event.EndObject)
+
+struct Budget:
+    left: usize
+    chunks: usize
+
+impl codec.Sink for Budget:
+    fn write_chunk(&mut self, text: &str) -> bool:
+        if text.len() > self.left:
+            return false
+        self.left -= text.len()
+        self.chunks += 1
+        return true
+
+struct Count:
+    events: usize
+
+impl codec.Encoder for Count:
+    fn write_event(&mut self, event: codec.Event) -> bool:
+        self.events += 1
+        return true
+
+fn main():
+    let sample = Sample(name=String.from("Θ\n\""), data=[-1, 2, 3])
+    var out = String.new()
+    assert(json.stream(&sample, &mut out))
+    print(out)
+    var count = Count(events=0)
+    assert(sample.emit_events(&mut count))
+    assert(count.events == 10)
+    var full = Budget(left=out.len(), chunks=0)
+    assert(json.stream(&sample, &mut full))
+    assert(full.left == 0 and full.chunks > 10)
+    var short = Budget(left=1, chunks=0)
+    assert(not json.stream(&sample, &mut short))
+    assert(short.chunks == 1)
+    var bad = String.new()
+    var writer = json.Writer.new(&mut bad)
+    assert(writer.write_event(codec.Event.BeginObject))
+    assert(writer.write_event(codec.Event.Key(String.from("pending"))))
+    assert(not writer.write_event(codec.Event.EndObject))
+    assert(not writer.write_event(codec.Event.Null))
+    assert(not writer.finish())
+    var empty = String.new()
+    var incomplete = json.Writer.new(&mut empty)
+    assert(incomplete.write_event(codec.Event.BeginArray))
+    assert(not incomplete.finish())
+
+    var legacy = String.new()
+    let items = [Legacy(n=12), Legacy(n=14)]
+    assert(json.stream_array(&items, &mut legacy).is_ok())
+    print(legacy)

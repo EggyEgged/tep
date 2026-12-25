@@ -23,20 +23,33 @@ p,code{white-space:pre-wrap;overflow-wrap:anywhere}small{float:right;margin-top:
 pre.source{line-height:1.45;font-size:.88rem}
 .ln{display:inline-block;width:4ch;text-align:right;margin-right:1.2ch;opacity:.55;user-select:none}
 .line:target{background:color-mix(in srgb,var(--accent) 18%,transparent);display:inline-block;min-width:100%}
+article p a{display:inline}article pre code{white-space:pre}button{font:inherit;color:inherit;background:var(--tint);border:1px solid var(--line);cursor:pointer;padding:.45rem .8rem;border-radius:.35rem}
+:root[data-theme=light]{color-scheme:light;--ink:#1e2f33;--paper:#f9faf7;--tint:#edf3ee;--accent:#006a59;--line:#d6e3dd}
+:root[data-theme=dark]{color-scheme:dark;--ink:#eef1f1;--paper:#132020;--tint:#1a3031;--accent:#8ee0cb;--line:#37504d}
 </style>
-<header><strong>tep / API reference</strong><h1>{{title}}</h1><p><input type="search" id="query" aria-label="Search declarations" placeholder="Search names, signatures and docs"> <output id="matches"></output></p></header>
+<header><button id="theme" style="float:right">Toggle theme</button><strong>tep / API reference</strong><h1>{{title}}</h1><p><input type="search" id="query" aria-label="Search declarations" placeholder="Search names, signatures and docs"> <output id="matches"></output></p></header>
 <main><nav aria-label="Public declarations">{{index}}</nav><section>{{entries}}</section></main>
 <script>
+document.getElementById("theme").onclick=()=>{
+  const page=document.documentElement
+  page.dataset.theme=getComputedStyle(page).colorScheme==="dark"?"light":"dark"
+}
+for(const block of document.querySelectorAll('code[class^="language-tep"]')){
+  const copy=document.createElement("button")
+  copy.textContent="Copy example"
+  copy.onclick=async()=>{await navigator.clipboard.writeText(block.textContent); copy.textContent="Copied"}
+  block.parentElement.after(copy)
+}
 const query = document.getElementById("query")
 query.addEventListener("input", () => {
   const words = query.value.toLowerCase().trim().split(/\s+/)
   let count = 0
   for (const link of document.querySelectorAll("nav a")) {
     const item = document.getElementById(link.hash.slice(1))
-    const body = item.textContent.toLowerCase()
+    const body = (item ? item.textContent : link.textContent).toLowerCase()
     const match = words.every(word => body.includes(word))
     link.classList.toggle("filtered", !match)
-    item.classList.toggle("filtered", !match)
+    if (item) item.classList.toggle("filtered", !match)
     if (match) count++
   }
   document.getElementById("matches").value = query.value ? String(count) + " found" : ""

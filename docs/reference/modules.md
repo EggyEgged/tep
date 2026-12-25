@@ -69,6 +69,9 @@ A path resolves through modules until a final item or module is selected. A publ
 
 Only declared direct dependencies are available by name. Multiple versions may be linked. A type's identity includes the resolved package identity, target, module and declaration. Equal spellings across different versions are distinct types.
 
+In the 0.8 development compiler, [public macros](macros.md#sharing-a-template)
+require a direct named import. Re-exporting a macro is unsupported.
+
 ## Privacy
 
 A private item or field is accessible only within its defining module, including its inline tests. A sibling or child module must use a public item. All fields involved in record construction must be accessible. Public enum variants share their enum's visibility. An exported signature cannot expose a type that callers have no way to name through the public API. A private alias expanded to a public type is permitted.

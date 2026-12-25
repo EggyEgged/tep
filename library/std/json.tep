@@ -859,3 +859,123 @@ impl Serialize for usize:
 impl Deserialize for usize:
     fn deserialize(doc: &Value) -> Result[usize, Error]:
         return doc.as_u64().and_then(|n| usize.try_from(n).ok()).ok_or_else(|| invalid("expected usize"))
+
+## An event encoder. A sink error or malformed event poisons this document.
+## The stack stores empty/nonempty arrays (0, 1), empty/nonempty objects
+## (2, 3), and objects with a key waiting for its value (4).
+pub struct Writer['a]:
+    dst: &'a mut dyn codec.Sink
+    stack: Vec[u8]
+    started: bool
+    failed: bool
+
+impl['a] Writer['a]:
+    pub fn new(dst: &'a mut dyn codec.Sink) -> Writer['a]:
+        return Writer(dst=dst, stack=[], started=false, failed=false)
+
+    ## Confirm exactly one complete document reached the sink.
+    pub fn finish(self) -> bool:
+        return self.started and not self.failed and self.stack.is_empty()
+
+    fn value_prefix(&mut self) -> bool:
+        if self.stack.len() > 64:
+            return false
+        if self.stack.is_empty():
+            if self.started:
+                return false
+            self.started = true
+            return true
+        let top = self.stack.len() - 1
+        let state = self.stack[top]
+        if state == 4:
+            self.stack[top] = 3
+            return true
+        if state > 1:
+            return false
+        self.stack[top] = 1
+        return state == 0 or self.dst.write_chunk(",")
+
+    fn write_key(&mut self, key: &str) -> bool:
+        if self.stack.is_empty() or self.stack.len() > 64:
+            return false
+        let top = self.stack.len() - 1
+        let state = self.stack[top]
+        if state != 2 and state != 3:
+            return false
+        self.stack[top] = 4
+        if state == 3 and not self.dst.write_chunk(","):
+            return false
+        let escaped = escape_string(key)
+        return self.dst.write_chunk(&escaped) and self.dst.write_chunk(":")
+
+    fn accept(&mut self, event: codec.Event) -> bool:
+        match event:
+            case codec.Event.EndArray:
+                let state = self.stack.pop().unwrap_or(255)
+                return state <= 1 and self.dst.write_chunk("]")
+            case codec.Event.EndObject:
+                let state = self.stack.pop().unwrap_or(255)
+                return (state == 2 or state == 3) and self.dst.write_chunk("}")
+            case codec.Event.Key(key):
+                return self.write_key(&key)
+            case codec.Event.BeginArray:
+                if not self.value_prefix():
+                    return false
+                self.stack.push(0)
+                return self.dst.write_chunk("[")
+            case codec.Event.BeginObject:
+                if not self.value_prefix():
+                    return false
+                self.stack.push(2)
+                return self.dst.write_chunk("{")
+            case codec.Event.Null:
+                return self.value_prefix() and self.dst.write_chunk("null")
+            case codec.Event.Boolean(b):
+                if b:
+                    return self.value_prefix() and self.dst.write_chunk("true")
+                return self.value_prefix() and self.dst.write_chunk("false")
+            case codec.Event.Signed(n):
+                let text = f"{n}"
+                return self.value_prefix() and self.dst.write_chunk(&text)
+            case codec.Event.Unsigned(n):
+                let text = f"{n}"
+                return self.value_prefix() and self.dst.write_chunk(&text)
+            case codec.Event.Number(n):
+                if n != n or n == 1.0 / 0.0 or n == -1.0 / 0.0:
+                    return false
+                let text = f"{n}"
+                return self.value_prefix() and self.dst.write_chunk(&text)
+            case codec.Event.Text(s):
+                let text = escape_string(&s)
+                return self.value_prefix() and self.dst.write_chunk(&text)
+
+impl['a] codec.Encoder for Writer['a]:
+    fn write_event(&mut self, event: codec.Event) -> bool:
+        if self.failed or not self.accept(event):
+            self.failed = true
+            return false
+        return true
+
+## Stream one producer to a UTF-8 sink. Discard partial output on failure.
+pub fn stream[T: codec.Encode](value: &T, dst: &mut dyn codec.Sink) -> bool:
+    var writer = Writer.new(dst)
+    if not codec.Encode.emit_events(value, &mut writer):
+        return false
+    return writer.finish()
+
+## Stream an array using existing Serialize implementations one item at a time.
+## Each item retains the usual document limits, the array can exceed 4 MiB.
+pub fn stream_array[T: Serialize](items: &[T], dst: &mut dyn codec.Sink) -> Result[(), Error]:
+    if not dst.write_chunk("["):
+        return Err(invalid("sink refused array start"))
+    for i in 0..items.len():
+        let value = Serialize.serialize(&items[i])?
+        if value.max_depth >= 64:
+            return Err(limit_err())
+        if i > 0 and not dst.write_chunk(","):
+            return Err(invalid("sink refused item separator"))
+        if not dst.write_chunk(&value.source):
+            return Err(invalid("sink refused array item"))
+    if not dst.write_chunk("]"):
+        return Err(invalid("sink refused array end"))
+    return Ok(())

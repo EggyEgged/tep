@@ -1,0 +1,8 @@
+.vscodeignore
+.gitignore
+tests/**
+*.vsix
+icon.svg
+**/*.d.ts
+**/*.map
+.vscode-test/**

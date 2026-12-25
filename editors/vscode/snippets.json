@@ -1,0 +1,6 @@
+{
+  "Entry point": { "prefix": "main", "body": ["fn main():", "    ${1:print(\"Hello!\")}"] },
+  "Function": { "prefix": "fn", "body": ["fn ${1:name}(${2:n}: ${3:i32}) -> ${3}:", "    return ${2}"] },
+  "Test": { "prefix": "test", "body": ["test \"${1:description}\":", "    assert(${2:condition})"] },
+  "Match an option": { "prefix": "matchopt", "body": ["match ${1:value}:", "    case Some(${2:x}):", "        ${3:print(x)}", "    case None:", "        ${4:pass}"] }
+}

@@ -1,0 +1,37 @@
+import std.sync
+import std.task
+
+async fn never_poll() -> i32:
+    panic("pre-cancelled work ran")
+
+async fn pending(ready: task.AsyncSender[bool], data: sync.Arc[String]) -> i32:
+    ready.try_send(true).expect("notify parent")
+    let never = task.CancellationToken.new()
+    await never.cancelled()
+    print(*data)
+    return 0
+
+async fn ready_value() -> String:
+    return String.from("done")
+
+async fn main():
+    let token = task.CancellationToken.new()
+    let early = token.child()
+    early.cancel()
+    assert((await task.cancellable(early, never_poll())).is_err())
+    assert(not token.is_cancelled())
+    let done = await task.cancellable(token.child(), ready_value())
+    assert(done.expect("completed").as_str() == "done")
+
+    let (tx, rx): (task.AsyncSender[bool], task.AsyncReceiver[bool]) = task.bounded(1)
+    let data = sync.Arc.new(String.from("held"))
+    let handle = task.spawn(task.cancellable(token.child(), pending(tx, data.clone())))
+    assert((await rx.recv()).expect("ready"))
+    assert(data.strong_count() == 2)
+    token.cancel()
+    token.cancel()
+    match await handle.join():
+        case Err(task.TaskError.Cancelled):
+            assert(data.strong_count() == 1)
+        case Ok(_):
+            panic("expected cancellation")

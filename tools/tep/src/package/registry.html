@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tep · Local registry</title>
+<style>
+:root{color-scheme:light dark;--accent:light-dark(#006252,#78e8ca);font:17px/1.55 system-ui,sans-serif}
+body{margin:5vw auto;padding:0 5vw;max-width:48rem}
+header{display:flex;align-items:baseline;gap:1rem}
+h1,h2{margin:0;letter-spacing:-.04em}
+h1{font-size:3.2rem;color:var(--accent)}
+small{opacity:.75}
+input{font:inherit;width:100%;margin:1.3rem 0;padding:.7rem 1rem;border:1px solid #8887;border-radius:8px}
+article{border-bottom:1px solid #8886;padding:1.4rem 0}
+details{margin-top:.8rem}
+summary{cursor:pointer}
+summary::marker,b{color:var(--accent)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:1rem;background:#8881;border-radius:.5rem}
+</style>
+<header><h1>tep</h1><span>Local registry</span></header>
+<input type="search" placeholder="Find a package, owner or API" aria-label="Search packages">
+<script>
+document.querySelector("input").oninput = function () {
+    for (const item of document.querySelectorAll("article"))
+        item.hidden = !item.textContent.toLowerCase().includes(this.value.toLowerCase());
+};
+</script>

@@ -72,6 +72,12 @@ impl Arena:
         let storage = ByteVec.new(capacity, alignment)?
         return Some(Arena(storage=storage))
 
+    ## Take over a caller-selected allocation, discarding its previous contents.
+    pub fn from_storage(storage: ByteVec) -> Arena:
+        var arena = Arena(storage=storage)
+        arena.reset()
+        return arena
+
     pub fn reserve(&mut self, count: usize, align: usize) -> Option[usize]:
         if count == 0 or align == 0 or (align & (align - 1)) != 0:
             return None
@@ -111,6 +117,12 @@ impl Pool:
         let data = ByteVec.new(size, 1)?
         return Some(Pool(data=data, free=u64.MAX, width=width))
 
+    ## Consume a caller-selected block with enough room for all 64 slots.
+    pub fn from_storage(data: ByteVec, width: usize) -> Option[Pool]:
+        if width == 0 or width > data.capacity() / 64:
+            return None
+        return Some(Pool(data=data, free=u64.MAX, width=width))
+
     pub fn acquire(&mut self) -> Option[u32]:
         var i: u32 = 0
         while i < 64:
@@ -147,3 +159,60 @@ impl Pool:
         unsafe:
             ptr.write(ptr.add(self.data.data, usize.from(slot) * self.width + index), value)
         return true
+
+## Fixed-capacity double-ended byte queue. The caller owns allocation policy.
+## All positions are initialized once. Logical positions wrap at capacity.
+pub struct ByteDeque:
+    arena: Arena
+    limit: usize
+    head: usize
+    count: usize
+
+impl ByteDeque:
+    pub fn from_storage(data: ByteVec) -> ByteDeque:
+        let size = data.capacity()
+        var storage = Arena.from_storage(data)
+        let first = storage.reserve(size, 1).expect("nonempty byte block")
+        assert(first == 0)
+        return ByteDeque(arena=storage, limit=size, head=0, count=0)
+
+    pub fn len(&self) -> usize:
+        return self.count
+
+    pub fn capacity(&self) -> usize:
+        return self.limit
+
+    pub fn get(&self, index: usize) -> Option[u8]:
+        if index >= self.count:
+            return None
+        return self.arena.get((self.head + index) % self.limit)
+
+    pub fn push_back(&mut self, value: u8) -> bool:
+        if self.count == self.limit:
+            return false
+        let tail = (self.head + self.count) % self.limit
+        assert(self.arena.write(tail, value))
+        self.count += 1
+        return true
+
+    pub fn push_front(&mut self, value: u8) -> bool:
+        if self.count == self.limit:
+            return false
+        if self.head == 0:
+            self.head = self.limit
+        self.head -= 1
+        assert(self.arena.write(self.head, value))
+        self.count += 1
+        return true
+
+    pub fn pop_front(&mut self) -> Option[u8]:
+        let value = self.get(0)?
+        self.count -= 1
+        self.head = (self.head + 1) % self.limit
+        return Some(value)
+
+    pub fn pop_back(&mut self) -> Option[u8]:
+        if self.count == 0:
+            return None
+        self.count -= 1
+        return self.arena.get((self.head + self.count) % self.limit)

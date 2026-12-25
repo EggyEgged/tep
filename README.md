@@ -22,11 +22,41 @@ fn main():
 
 This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
 
-**Status · Experimental compiler 0.7.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+**Status · Experimental compiler 0.8.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+
+[Install tep](docs/tools/install.md) · [Learn by building a weather station](docs/guide/book.md) · [VS Code](docs/tools/editor.md) · [Debugger](docs/tools/debugger.md) · [Packages](docs/tools/packages.md) · [Checkpoint report](PROGRESS.md#08-checkpoint)
+
+## Start a project in 0.8
+
+After installing the compiler, try a local project on Linux.
+
+```sh
+tep doctor
+tep new calculator
+cd calculator
+tep run
+tep test --coverage
+tep doc --serve
+```
+
+Stop the server with Ctrl+C. Use `tep repl` to explore expressions or
+`tep playground --open` with the installed WebAssembly component.
+Choose from [eleven templates](docs/tools/ecosystem.md), open a project
+with the [local VSIX](editors/vscode/tep.vsix), or launch `tep debug`
+with a Python-enabled GDB. Use `tep bench` for repeated native process
+measurements. Language features include [imported macros](docs/reference/macros.md),
+[borrowed callable results](docs/reference/flow.md) and
+[streaming JSON output](docs/systems/structured.md).
+
+Try the [registry exercise](examples/ecosystem/README.md) to publish two
+libraries locally and run both consumers from an isolated installation.
+The [distribution scripts](distribution/README.md) create local archives.
+Linux x86-64 is the tested compiler host. Windows and macOS bundles need
+native validation. There is no public package service or release feed.
 
 ## Build and run
 
-The verified compiler host is x86-64 Linux with stable Rust 1.91 or newer, Clang/LLVM 23 and a C toolchain. From this directory run the following commands.
+The verified compiler host is x86-64 Linux with stable Rust 1.91 or newer, Clang/LLVM 23 including `opt` and a C toolchain. From this directory run the following commands.
 
 ```sh
 cargo build --locked
@@ -202,6 +232,8 @@ and remaining limitations](PROGRESS.md) before using these features.
 ## Complete handbook
 
 ### Learning tep
+
+[Learning tep](docs/guide/book.md) walks through ten chapters with exercises and a final project.
 
 [Quick reference](docs/guide/quick-reference.md) — common forms, signatures, borrowing and error handling at a glance.
 

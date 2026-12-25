@@ -1,0 +1,8 @@
+async fn answer() -> i32:
+    return 42
+
+async fn main():
+    print(await answer())
+
+test "drop before the first poll":
+    drop(answer())

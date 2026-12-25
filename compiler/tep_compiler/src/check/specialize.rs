@@ -85,7 +85,12 @@ impl Work {
                     .params
                     .iter()
                     .zip(args)
-                    .map(|(g, t)| (format!("{name}::{}", g.name.kind), t.clone()))
+                    .map(|(g, t)| {
+                        (
+                            format!("{name}::{}", crate::data::parameter_key(g)),
+                            t.clone(),
+                        )
+                    })
                     .collect();
                 let symbol = self.instance(world, bodies, &name, &subs, span, chain)?;
                 world.traits.drop_instances.insert(ty.clone(), symbol);

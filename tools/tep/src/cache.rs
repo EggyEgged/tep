@@ -235,9 +235,10 @@ impl CacheKey {
             if config.library_files.contains(&id) {
                 continue;
             }
-            if let Ok(digest) = artifact::file_digest(&src.path) {
-                sources.insert(src.path.clone(), digest);
-            }
+            // Hash the exact bytes which produced the artifact. Re-reading a
+            // concurrently edited module here could falsely mark it fresh.
+            let digest = blake3::hash(src.text.as_bytes()).to_hex().to_string();
+            sources.insert(src.path.clone(), digest);
         }
         if sources.is_empty() {
             return Ok(());
@@ -283,6 +284,7 @@ mod tests {
                 locked: false,
                 offline: false,
                 frozen: false,
+                ..Project::default()
             },
             lib: false,
             board: None,

@@ -192,15 +192,34 @@ starts at one. A position counts items reaching that stage.
 
 A [function value](../../examples/functions.tep) is a pointer to a safe,
 tep function. A concrete pointer context can select a specialization of
-a generic function with owned inputs and output. Imported functions, static-only inputs and borrowed
-results are excluded. [Expression closures](../../examples/closures.tep) use
+a generic function with owned inputs and output. Imported functions and
+functions requiring static inputs are excluded. [Expression closures](../../examples/closures.tep) use
 contextual argument types where available. Some bodies need an explicit
 function-pointer context or a named helper to resolve a method's receiver.
 A [mutable capture](../../examples/capture.tep) requires a mutable binding
 for repeated calls. Move captures that are only read permit repeated calls.
-A noncapturing closure with contextual type `fn(&T) -> &U` can return
-a shared borrow tied to its single input when the underlying types contain
-no additional references. More general borrowed closure results are rejected. Multi-level reborrows can also be rejected.
+A noncapturing closure or a non-generic named function can return a
+shared reference through a function pointer. The pointer type uses elided
+lifetimes. All borrowed inputs must be direct shared references, and the
+referents of the inputs and result cannot contain further references.
+
+```tep
+fn main():
+    let pick: fn(bool, &i32, &i32) -> &i32 = |left, a, b|:
+        if left:
+            return a
+        return b
+    let x = 12
+    let y = 34
+    print(*pick(false, &x, &y))
+```
+
+This prints 34. Each indirect call retains the loans of **all** shared
+inputs until the result's last use. A caller cannot mutate either candidate
+while the result is live, even when a constant argument selects one.
+A borrow of an owned parameter or local cannot escape the call. Borrowed
+results from capturing closures and generic callable bounds, exclusive
+results and some multi-level reborrows remain unsupported.
 
 ### Local lazy adapters (0.3 development)
 

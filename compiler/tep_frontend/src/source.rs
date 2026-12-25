@@ -36,6 +36,8 @@ pub struct Source {
     pub path: PathBuf,
     pub text: String,
     lines: Vec<usize>,
+    pub macros: crate::parser::MacroScope,
+    pub origins: Vec<crate::parser::MacroOrigin>,
 }
 
 impl Source {
@@ -49,6 +51,8 @@ impl Source {
             path: path.as_ref().to_owned(),
             text,
             lines,
+            macros: Default::default(),
+            origins: Vec::new(),
         }
     }
 
@@ -186,7 +190,35 @@ impl Diagnostic {
     pub fn severity(&self) -> &'static str {
         if self.warning() { "warning" } else { "error" }
     }
+    /// Keep provenance outside AST spans, which remain valid byte offsets in
+    /// the caller. Argument errors retain their narrower source locations.
+    pub fn with_origins(&self, sources: &Sources) -> Self {
+        let mut diagnostic = self.clone();
+        if let Some(source) = sources.0.get(self.span.file) {
+            for origin in source
+                .origins
+                .iter()
+                .filter(|o| o.call.start <= self.span.start && self.span.end <= o.call.end)
+                .take(32)
+            {
+                if !diagnostic
+                    .labels
+                    .iter()
+                    .any(|(s, _)| *s == origin.definition)
+                {
+                    diagnostic.labels.push((
+                        origin.definition,
+                        format!("in expansion of '{}!' defined here", origin.name),
+                    ));
+                }
+            }
+        }
+        diagnostic
+    }
     pub fn json(&self, sources: &Sources) -> Value {
+        self.with_origins(sources).json_with_labels(sources)
+    }
+    fn json_with_labels(&self, sources: &Sources) -> Value {
         let range = |s: Span| json!({"file":sources[s.file].path,"start":s.start,"end":s.end});
         let labels: Vec<_> = self
             .labels
@@ -197,6 +229,10 @@ impl Diagnostic {
         "message":self.message,"primary":range(self.span),"labels":labels,"fixes":[],"help":self.help})
     }
     pub fn render(&self, sources: &Sources, color: bool) -> String {
+        self.with_origins(sources)
+            .render_with_labels(sources, color)
+    }
+    fn render_with_labels(&self, sources: &Sources, color: bool) -> String {
         let head = if color {
             if self.warning() {
                 "\x1b[1;33m"

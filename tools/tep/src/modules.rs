@@ -297,7 +297,7 @@ pub struct Unit {
     pub db: Sources,
     pub module: Module,
     pub config: Config,
-    pub tests: Vec<(String, String)>,
+    pub tests: Vec<(String, String, harness::Policy)>,
 }
 struct Loader<'a> {
     graph: Option<&'a Graph>,
@@ -432,6 +432,13 @@ impl Loader<'_> {
                 names.insert(format!("fs.{n}"), key);
             }
         }
+        if module == "std.json" {
+            let codec =
+                self.library("std.codec", include_str!("../../../library/std/codec.tep"))?;
+            for (n, key) in codec {
+                names.insert(format!("codec.{n}"), key);
+            }
+        }
         if module == "std.process" {
             names.insert("host".into(), "__process".into());
         }
@@ -504,6 +511,154 @@ impl Loader<'_> {
         self.bundled.insert(module.into(), exports.clone());
         Ok(exports)
     }
+    fn import_target(
+        &self,
+        root: &Path,
+        path: &[Name],
+        span: tep_frontend::Span,
+    ) -> Result<(PathBuf, PathBuf, Option<String>), Vec<Diagnostic>> {
+        let Some(graph) = self.graph else {
+            return Err(vec![Diagnostic::new(
+                "E0201",
+                span,
+                "unknown library import in file mode",
+            )]);
+        };
+        let first = &path[0].kind;
+        let mut member = None;
+        let (dir, target) = if first == "package" {
+            let mut base = root.join("src");
+            let mut target = None;
+            for (i, part) in path.iter().enumerate().skip(1) {
+                base.push(&part.kind);
+                let candidate = base.with_extension("tep");
+                if candidate.is_file() {
+                    target = Some(candidate)
+                } else if i == path.len() - 1 {
+                    member = Some(part.kind.clone())
+                } else {
+                    return Err(vec![Diagnostic::new(
+                        "E0201",
+                        span,
+                        "missing intermediate module",
+                    )]);
+                }
+            }
+            (
+                root.to_path_buf(),
+                target.ok_or_else(|| {
+                    vec![Diagnostic::new("E0201", span, "cannot find package module")]
+                })?,
+            )
+        } else {
+            let node = &graph.nodes[root];
+            let dir = if first == &node.name {
+                root.to_path_buf()
+            } else {
+                node.deps
+                    .get(first)
+                    .ok_or_else(|| {
+                        vec![Diagnostic::new(
+                            "E0201",
+                            span,
+                            format!("unknown dependency '{first}'"),
+                        )]
+                    })?
+                    .clone()
+            };
+            if path.len() > 1 {
+                member = Some(dotted(&path[1..].to_vec()))
+            }
+            let file = dir.join("src/lib.tep");
+            (dir, file)
+        };
+        let target = target.canonicalize().map_err(|e| {
+            vec![Diagnostic::new(
+                "E0201",
+                span,
+                format!("cannot load module: {e}"),
+            )]
+        })?;
+        if self.active.contains(&target) || self.active.len() >= 64 {
+            return Err(vec![Diagnostic::new(
+                "E0201",
+                span,
+                "cyclic or too deep module import",
+            )]);
+        }
+        Ok((dir, target, member))
+    }
+
+    // Resolve the macro namespace before parsing ordinary declarations.
+    // The normal module loader still owns cycle, visibility and target checks.
+    fn parse_module(&mut self, root: &Path, id: FileId) -> Result<Module, Vec<Diagnostic>> {
+        use tep_frontend::parser::{MacroScope, macro_imports, parse_recording};
+        // A watch or LSP process can revisit one module many times. Reuse
+        // only unexpanded syntax, before any cfg pruning or name resolution.
+        // File IDs are part of the key because spans embed the ID.
+        type Modules = BTreeMap<(FileId, PathBuf), (blake3::Hash, Module)>;
+        static PARSED: OnceLock<Mutex<Modules>> = OnceLock::new();
+        let cache = PARSED.get_or_init(Default::default);
+        let src = &self.unit.db[id];
+        let key = (id, src.path.clone());
+        let digest = blake3::hash(src.text.as_bytes());
+        if let Ok(entries) = cache.lock()
+            && let Some((hash, parsed)) = entries.get(&key)
+            && *hash == digest
+        {
+            return Ok(parsed.clone());
+        }
+        let (tokens, errors) = lex(&self.unit.db[id]);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let mut scope = MacroScope::default();
+        for mut item in macro_imports(&self.unit.db[id], &tokens) {
+            if let Some(g) = self.graph
+                && !g.nodes[root].select(&mut item)
+            {
+                continue;
+            }
+            if !self.unit.config.enabled(&item) {
+                continue;
+            }
+            let ItemKind::Import(path) = &item.kind else {
+                continue;
+            };
+            let (dir, target, member) = self.import_target(root, path, item.name.span)?;
+            let Some(name) = member else { continue };
+            self.visit(&dir, &target, false)?;
+            let source = self
+                .unit
+                .db
+                .0
+                .iter()
+                .find(|s| s.path == target)
+                .expect("visited source");
+            scope
+                .import(source, &name, &item.name)
+                .map_err(|e| vec![e])?;
+        }
+        let src = &mut self.unit.db.0[id];
+        src.macros = scope;
+        let (module, errors) = parse_recording(src, &tokens);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        if src.text.len() <= 128 * 1024
+            && !tokens
+                .iter()
+                .any(|t| matches!(t.raw.as_str(), "macro" | "!"))
+            && let Ok(mut entries) = cache.lock()
+        {
+            if entries.len() >= 128 {
+                entries.clear()
+            }
+            entries.insert(key, (digest, module.clone()));
+        }
+        Ok(module)
+    }
+
     fn visit(&mut self, root: &Path, file: &Path, top: bool) -> Result<Exports, Vec<Diagnostic>> {
         if let Some(done) = self.loaded.get(file) {
             return Ok(done.clone());
@@ -528,15 +683,17 @@ impl Loader<'_> {
         let next = self.packages.len();
         let package = *self.packages.entry(root.to_path_buf()).or_insert(next);
         self.unit.config.packages.insert(id, package);
-        let (module, errors) = tep_frontend::parser::frontend(&db[id]);
-        if !errors.is_empty() {
-            return Err(errors);
-        }
         self.active.insert(file.into());
+        let module = self.parse_module(root, id)?;
         let mut names = Exports::new();
         let mut exports = Exports::new();
         let mut seen = BTreeSet::new();
         for mut item in module.items {
+            if let Some(g) = self.graph
+                && !g.nodes[root].select(&mut item)
+            {
+                continue;
+            }
             if !self.unit.config.enabled(&item) {
                 continue;
             }
@@ -634,6 +791,7 @@ impl Loader<'_> {
                         "std.net" => Some(include_str!("../../../library/std/net.tep")),
                         "std.tls" => Some(include_str!("../../../library/std/tls.tep")),
                         "std.http" => Some(include_str!("../../../library/std/http.tep")),
+                        "std.codec" => Some(include_str!("../../../library/std/codec.tep")),
                         "std.json" => Some(include_str!("../../../library/std/json.tep")),
                         "std.csv" => Some(include_str!("../../../library/std/csv.tep")),
                         "std.time" => Some(include_str!("../../../library/std/time.tep")),
@@ -689,77 +847,26 @@ impl Loader<'_> {
                         }
                         continue;
                     }
-                    let Some(graph) = self.graph else {
-                        return Err(vec![Diagnostic::new(
-                            "E0201",
-                            span,
-                            "unknown library import in file mode",
-                        )]);
-                    };
-                    let first = &path[0].kind;
-                    let mut member = None;
-                    let (dir, target) = if first == "package" {
-                        let mut base = root.join("src");
-                        let mut target = None;
-                        for (i, part) in path.iter().enumerate().skip(1) {
-                            base.push(&part.kind);
-                            let candidate = base.with_extension("tep");
-                            if candidate.is_file() {
-                                target = Some(candidate)
-                            } else if i == path.len() - 1 {
-                                member = Some(part.kind.clone())
-                            } else {
-                                return Err(vec![Diagnostic::new(
-                                    "E0201",
-                                    span,
-                                    "missing intermediate module",
-                                )]);
-                            }
-                        }
-                        (
-                            root.to_path_buf(),
-                            target.ok_or_else(|| {
-                                vec![Diagnostic::new("E0201", span, "cannot find package module")]
-                            })?,
-                        )
-                    } else {
-                        let node = &graph.nodes[root];
-                        let dir = if first == &node.name {
-                            root.to_path_buf()
-                        } else {
-                            node.deps
-                                .get(first)
-                                .ok_or_else(|| {
-                                    vec![Diagnostic::new(
-                                        "E0201",
-                                        span,
-                                        format!("unknown dependency '{first}'"),
-                                    )]
-                                })?
-                                .clone()
-                        };
-                        if path.len() > 1 {
-                            member = Some(dotted(&path[1..].to_vec()))
-                        }
-                        let file = dir.join("src/lib.tep");
-                        (dir, file)
-                    };
-                    let target = target.canonicalize().map_err(|e| {
-                        vec![Diagnostic::new(
-                            "E0201",
-                            span,
-                            format!("cannot load module: {e}"),
-                        )]
-                    })?;
-                    if self.active.contains(&target) || self.active.len() >= 64 {
-                        return Err(vec![Diagnostic::new(
-                            "E0201",
-                            span,
-                            "cyclic or too deep module import",
-                        )]);
-                    }
+                    let (dir, target, member) = self.import_target(root, path, span)?;
                     let public = self.visit(&dir, &target, false)?;
                     let imported = if let Some(member) = member {
+                        if !public.contains_key(&member)
+                            && self
+                                .unit
+                                .db
+                                .0
+                                .iter()
+                                .any(|src| src.path == target && src.macros.exported(&member))
+                        {
+                            if item.public {
+                                return Err(vec![Diagnostic::new(
+                                    "E0111",
+                                    span,
+                                    "macro re-exports are not supported",
+                                )]);
+                            }
+                            continue;
+                        }
                         let key = public.get(&member).ok_or_else(|| {
                             vec![Diagnostic::new(
                                 "E0210",
@@ -809,27 +916,38 @@ impl Loader<'_> {
                             .join(".");
                         format!("{module}::{n}")
                     };
-                    let key = format!("__test{}", self.unit.tests.len());
-                    if self
-                        .unit
-                        .tests
-                        .iter()
-                        .any(|(existing, _)| existing == &label)
-                    {
-                        return Err(vec![Diagnostic::new("E0202", span, "duplicate test label")]);
+                    let policy = harness::Policy::parse(&item)?;
+                    for (label, body) in harness::expand(&item, &label, body)? {
+                        let key = format!("__test{}", self.unit.tests.len());
+                        if self
+                            .unit
+                            .tests
+                            .iter()
+                            .any(|(existing, _, _)| existing == &label)
+                        {
+                            return Err(vec![Diagnostic::new(
+                                "E0202",
+                                span,
+                                "duplicate test label",
+                            )]);
+                        }
+                        self.unit.tests.push((label, key.clone(), policy));
+                        let mut test = item.clone();
+                        test.name.kind = key;
+                        test.attrs.clear();
+                        test.kind = ItemKind::Function(Function {
+                            defaults: vec![],
+                            rest: false,
+                            args: vec![],
+                            output: Type::unit(span),
+                            body: Some(body),
+                            unsafe_: false,
+                            async_: false,
+                            abi: None,
+                        });
+                        self.unit.module.items.push(test);
                     }
-                    self.unit.tests.push((label, key.clone()));
-                    item.name.kind = key;
-                    item.kind = ItemKind::Function(Function {
-                        defaults: vec![],
-                        rest: false,
-                        args: vec![],
-                        output: Type::unit(span),
-                        body: Some(body.clone()),
-                        unsafe_: false,
-                        async_: false,
-                        abi: None,
-                    });
+                    continue;
                 }
                 ItemKind::Test(_) | ItemKind::Impl { .. } => {}
                 _ => {

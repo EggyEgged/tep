@@ -334,8 +334,9 @@ impl Emitter<'_> {
         let word = self.word();
         self.next = 0;
         let output = self.program.world.functions[&body.name].output.clone();
+        let debug = self.debug_function(body, &poll_sym[1..]);
         self.line(format!(
-            "define internal {byte_result} {poll_sym}(ptr %frame, ptr %cx, ptr %out) {{"
+            "define internal {byte_result} {poll_sym}(ptr %frame, ptr %cx, ptr %out){debug} {{"
         ));
         self.line("entry:");
         let state_ptr = self.reg(format!(
@@ -356,6 +357,7 @@ impl Emitter<'_> {
                 "  %l{i} = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 2, i32 {i}"
             ));
         }
+        self.debug_locals(body);
         let scratch_pos = self.code.len();
         let state = self.reg(format!("load i32, ptr {state_ptr}"));
         self.line(format!("  switch i32 {state}, label %poll_default ["));
@@ -385,6 +387,7 @@ impl Emitter<'_> {
             }
             self.line(format!("bb{block_id}:"));
             for (stmt_idx, inst) in block.stmts.iter().enumerate() {
+                self.debug_location(inst);
                 if let Some(ap) = await_map.get(&(block_id, stmt_idx)) {
                     let cf = children_field.expect("await point requires child slot array");
                     let fut_val = self.reg(format!("load {{ ptr, ptr }}, ptr %l{}", ap.fut_local));
@@ -513,6 +516,7 @@ impl Emitter<'_> {
             }
         }
         self.line("}");
+        self.debug_instructions();
         self.code.insert_str(scratch_pos, &self.scratch);
         self.scratch.clear();
         Ok(())

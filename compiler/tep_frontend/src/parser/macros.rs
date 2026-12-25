@@ -1,7 +1,110 @@
-//! File-local syntax templates. The parser validates captured fragments before
+//! Module-scoped syntax templates. The parser validates captured fragments before
 //! substitution. Fresh names cannot be spelled by source tokens.
 use super::*;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+#[derive(Debug)]
+pub struct MacroOrigin {
+    pub call: Span,
+    pub definition: Span,
+    pub name: String,
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct MacroScope {
+    rules: BTreeMap<String, Arc<Vec<Rule>>>,
+    public: BTreeSet<String>,
+}
+
+impl MacroScope {
+    pub fn exported(&self, name: &str) -> bool {
+        self.public.contains(name)
+    }
+
+    /// Make only the explicitly imported name callable. Unspellable keys
+    /// preserve the definition context of nested helper invocations.
+    pub fn import(&mut self, src: &Source, name: &str, alias: &Name) -> DResult<()> {
+        if !src.macros.exported(name) {
+            return Err(Diagnostic::new(
+                "E0210",
+                alias.span,
+                format!("macro '{name}' is not exported"),
+            ));
+        }
+        if self.rules.contains_key(&alias.kind) {
+            return Err(error(alias.span, "duplicate macro import"));
+        }
+        self.rules
+            .insert(alias.kind.clone(), src.macros.rules[name].clone());
+        for (key, rules) in &src.macros.rules {
+            let internal = if key.starts_with('#') {
+                key.clone()
+            } else {
+                format!("#{}.{}", src.id, key)
+            };
+            self.rules.entry(internal).or_insert_with(|| rules.clone());
+            if self.rules.len() > 16384 {
+                return Err(error(alias.span, "too many imported macro rules"));
+            }
+        }
+        Ok(())
+    }
+    pub fn imported(&self, file: usize, name: &str) -> bool {
+        self.rules
+            .get(name)
+            .is_some_and(|rs| rs[0].site.file != file)
+    }
+}
+
+/// Parse the leading imports without expanding the module. Only imports
+/// actually used in the macro namespace need early dependency resolution.
+pub fn macro_imports(src: &Source, tokens: &[Token]) -> Vec<Item> {
+    let calls: BTreeSet<_> = tokens
+        .windows(2)
+        .filter(|p| p[0].kind == Kind::Name && p[1].raw == "!")
+        .map(|p| p[0].raw.as_str())
+        .collect();
+    if calls.is_empty() {
+        return vec![];
+    }
+    let local: BTreeSet<_> = tokens
+        .windows(2)
+        .filter(|p| p[0].raw == "macro")
+        .map(|p| p[1].raw.as_str())
+        .collect();
+    let mut p = Parser {
+        src,
+        tokens: tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Doc | Kind::Comment))
+            .collect(),
+        pos: 0,
+        depth: 0,
+        errors: vec![],
+    };
+    let mut imports = vec![];
+    while p.at("import") || p.at("@") || (p.at("pub") && p.look(1).raw == "import") {
+        let Ok(i) = p.item(Context::Module) else {
+            break;
+        };
+        let ItemKind::Import(path) = &i.kind else {
+            break;
+        };
+        if path.len() > 1
+            && !matches!(path[0].kind.as_str(), "core" | "alloc" | "std")
+            && calls.contains(i.name.kind.as_str())
+            && !local.contains(i.name.kind.as_str())
+        {
+            imports.push(i);
+        }
+    }
+    imports
+}
+
+#[derive(Debug, Clone)]
 
 struct Rule {
     selector: Option<Literal>,
@@ -105,7 +208,8 @@ impl Parser<'_> {
 
 struct Expander<'a> {
     src: &'a Source,
-    rules: BTreeMap<String, Vec<Rule>>,
+    scope: MacroScope,
+    origins: Vec<MacroOrigin>,
     serial: usize,
     remaining: usize,
 }
@@ -173,7 +277,7 @@ impl Expander<'_> {
                 end += 1;
             }
             let span = t.span.join(input[end].span);
-            let Some(rules) = self.rules.remove(&t.raw) else {
+            let Some(rules) = self.scope.rules.get(&t.raw).cloned() else {
                 return Err(error(span, format!("unknown macro '{}'", t.raw)));
             };
             let literal = if let Some(arg) = args.first()
@@ -203,7 +307,11 @@ impl Expander<'_> {
                 .map_err(|e| e.label(rule.site, "macro defined here"))?;
             let expression = rule.expression;
             let site = rule.site;
-            self.rules.insert(t.raw.clone(), rules);
+            self.origins.push(MacroOrigin {
+                call: span,
+                definition: site,
+                name: t.raw.rsplit('.').next().unwrap().into(),
+            });
             if !expression
                 && (input.get(end + 1).is_none_or(|x| x.kind != Kind::Nl)
                     || (i > 0
@@ -288,6 +396,12 @@ impl Expander<'_> {
                 } else {
                     let mut token = t.clone();
                     token.span = span;
+                    if rule.site.file != self.src.id
+                        && t.kind == Kind::Name
+                        && rule.body.get(j + 1).is_some_and(|x| x.raw == "!")
+                    {
+                        token.raw = format!("#{}.{}", rule.site.file, t.raw);
+                    }
                     if t.kind == Kind::Name
                         && t.raw != "_"
                         && !(j > 0 && rule.body[j - 1].raw == ".")
@@ -312,7 +426,10 @@ impl Expander<'_> {
     }
 }
 
-pub(super) fn expand(src: &Source, tokens: &[Token]) -> DResult<Vec<Token>> {
+pub(super) fn expand(
+    src: &Source,
+    tokens: &[Token],
+) -> DResult<(Vec<Token>, MacroScope, Vec<MacroOrigin>)> {
     let mut p = Parser {
         src,
         tokens: tokens
@@ -325,22 +442,51 @@ pub(super) fn expand(src: &Source, tokens: &[Token]) -> DResult<Vec<Token>> {
     };
     let mut e = Expander {
         src,
-        rules: BTreeMap::new(),
+        scope: MacroScope {
+            rules: src
+                .macros
+                .rules
+                .iter()
+                .filter(|(_, rs)| rs[0].site.file != src.id)
+                .map(|(key, rs)| (key.clone(), rs.clone()))
+                .collect(),
+            public: BTreeSet::new(),
+        },
+        origins: vec![],
         serial: 0,
         remaining: 8 * 1024 * 1024,
     };
     let mut input = vec![];
     let mut level = 0;
     while !p.is(Kind::Eof) {
+        let public = p.at("pub");
+        let offset = usize::from(public);
         if level == 0
-            && p.at("macro")
-            && p.look(1).kind == Kind::Name
+            && p.look(offset).raw == "macro"
+            && p.look(offset + 1).kind == Kind::Name
             && input
                 .last()
                 .is_none_or(|t: &Token| matches!(t.kind, Kind::Nl | Kind::Dedent))
         {
+            if public {
+                p.bump();
+            }
             let (name, rule) = p.rule()?;
-            let rules = e.rules.entry(name.kind).or_default();
+            if e.scope.imported(src.id, &name.kind) {
+                return Err(error(name.span, "macro conflicts with an import"));
+            }
+            if e.scope.rules.contains_key(&name.kind)
+                && public != e.scope.public.contains(&name.kind)
+            {
+                return Err(error(
+                    name.span,
+                    "use the same visibility on each macro pattern",
+                ));
+            }
+            if public {
+                e.scope.public.insert(name.kind.clone());
+            }
+            let rules = Arc::make_mut(e.scope.rules.entry(name.kind).or_default());
             if rules.len() >= 128 {
                 return Err(error(name.span, "too many macro patterns"));
             }
@@ -365,7 +511,8 @@ pub(super) fn expand(src: &Source, tokens: &[Token]) -> DResult<Vec<Token>> {
         return Err(err);
     }
     input.push(p.token().clone());
-    e.expand(&input, 0)
+    let expanded = e.expand(&input, 0)?;
+    Ok((expanded, e.scope, e.origins))
 }
 
 /// Render logical lines with explicit token boundaries, preserving literal spellings.
@@ -387,7 +534,7 @@ pub fn expanded_source(src: &Source, tokens: &[Token]) -> DResult<String> {
     let prefix = format!("_tep_macro{}_", (0..).find(|n| !used.contains(n)).unwrap());
     let mut depth = 0usize;
     let mut start = true;
-    for t in expand(src, tokens)? {
+    for t in expand(src, tokens)?.0 {
         match t.kind {
             Kind::Indent => depth += 1,
             Kind::Dedent => depth = depth.saturating_sub(1),

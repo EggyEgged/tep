@@ -1,0 +1,6 @@
+## Return the square of a small integer.
+pub fn square(n: i32) -> i32:
+    return n * n
+
+test "squares":
+    assert(square(-3) == 9)

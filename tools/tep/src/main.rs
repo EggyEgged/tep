@@ -1,11 +1,17 @@
 mod artifact;
 mod cache;
+mod debugger;
 mod doc;
 mod harness;
 mod lsp;
 mod modules;
 mod package;
+mod preview;
+mod repl;
 mod target;
+mod templates;
+mod toolchain;
+mod workflow;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use package::Graph;
@@ -28,6 +34,53 @@ struct Cli {
 }
 #[derive(Clone, Subcommand)]
 enum Action {
+    /// Serve the local WebAssembly playground (all execution in the browser).
+    Playground {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        open: bool,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
+    /// Rebuild on changes to source files or manifests.
+    Watch(Common),
+    /// Benchmark a native executable, including process startup.
+    Bench {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long, default_value_t = 2)]
+        warmup: u16,
+        #[arg(long,default_value_t=10,value_parser=clap::value_parser!(u16).range(1..))]
+        samples: u16,
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
+    /// Evaluate checked inputs in a persistent interpreter session.
+    Repl,
+    /// Manage trusted local compiler installations.
+    Toolchain {
+        #[command(subcommand)]
+        operation: toolchain::Operation,
+    },
+    /// Add or remove documentation, playground or editor components.
+    Component {
+        #[command(subcommand)]
+        operation: toolchain::Component,
+    },
+    /// Probe the native compiler and runtime.
+    Doctor,
+    /// Debug a host executable using GDB.
+    Debug {
+        #[command(flatten)]
+        common: Common,
+        #[arg(last = true)]
+        args: Vec<OsString>,
+        #[arg(long)]
+        dap: bool,
+        #[arg(long, conflicts_with = "dap")]
+        build_only: Option<PathBuf>,
+    },
     /// Inspect built-in targets and register locally installed toolchains.
     Target {
         #[command(subcommand)]
@@ -38,41 +91,31 @@ enum Action {
         name: PathBuf,
         #[arg(long)]
         lib: bool,
+        #[arg(long, value_enum, conflicts_with = "lib")]
+        template: Option<templates::Template>,
     },
     /// Initialize the current directory without replacing user files.
     Init {
         #[arg(long)]
         lib: bool,
+        #[arg(long, value_enum, conflicts_with = "lib")]
+        template: Option<templates::Template>,
     },
-    /// Serve the single-file language server over standard input and output.
+    /// Serve the workspace language server over standard input and output.
     Lsp,
     /// Generate local HTML for the checked public API.
     Doc {
+        #[command(flatten)]
+        preview: preview::Preview,
         #[command(flatten)]
         common: Common,
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
-    /// Add a local library and resolve the resulting dependency graph.
-    Add {
-        name: String,
-        #[arg(long)]
-        path: PathBuf,
-        #[arg(long)]
-        requirement: Option<String>,
-        #[arg(short = 'p', long)]
-        package: Option<String>,
-        #[arg(long)]
-        manifest_path: Option<PathBuf>,
-    },
-    /// Remove a direct dependency and refresh the lockfile.
-    Remove {
-        name: String,
-        #[arg(short = 'p', long)]
-        package: Option<String>,
-        #[arg(long)]
-        manifest_path: Option<PathBuf>,
-    },
+    #[command(flatten)]
+    Packages(package::Commands),
+    /// Copy resolved sources into the project for offline builds.
+    Vendor(Project),
     /// Validate and display locally resolved dependencies.
     Tree(Project),
     /// Resolve local inputs and write the lockfile.
@@ -92,6 +135,11 @@ enum Action {
         /// Compile and run ```tep examples from documentation comments.
         #[arg(long)]
         doc: bool,
+        #[command(flatten)]
+        settings: harness::Options,
+        /// Repeat on source or manifest changes.
+        #[arg(long)]
+        watch: bool,
     },
     /// Check code and report non-fatal diagnostics.
     Lint {
@@ -151,8 +199,30 @@ enum Action {
     /// Print source after file-local macro expansion.
     Expand(Common),
 }
-#[derive(Clone, Args)]
+#[derive(Clone, Default, Args)]
 struct Project {
+    #[arg(long, value_delimiter = ',')]
+    features: Vec<String>,
+    /// Use a stable virtual source root in DWARF and panic locations.
+    #[arg(long)]
+    reproducible: bool,
+    #[arg(long)]
+    no_default_features: bool,
+    #[arg(skip)]
+    dev: bool,
+    #[arg(skip)]
+    update: bool,
+    #[arg(skip)]
+    workspace_profile: Option<String>,
+    /// Visit every member of a workspace (the default at a virtual root).
+    #[arg(long, conflicts_with = "package")]
+    workspace: bool,
+    /// Maximum parallel workspace builds or tests.
+    #[arg(long, short='j',default_value_t=1,value_parser=clap::value_parser!(u16).range(1..=64))]
+    jobs: u16,
+    /// Report elapsed time per build target.
+    #[arg(long)]
+    timings: bool,
     /// Target triple or board TOML. Repeat for a multi-target build.
     #[arg(long)]
     target: Vec<PathBuf>,
@@ -191,7 +261,7 @@ impl Project {
                 name.to_str().context("expected a target triple")?,
             )?);
         }
-        Graph::resolve(self.manifest_path.as_deref(), self.locked || self.frozen, t)
+        Graph::for_project(self, t)
     }
 }
 #[derive(Clone, Args)]
@@ -272,8 +342,9 @@ impl Common {
     }
 }
 fn main() {
-    let cli = Cli::parse();
-    let code = match execute(cli.command) {
+    let code = match toolchain::forward()
+        .and_then(|status| status.map_or_else(|| execute(Cli::parse().command), Ok))
+    {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -285,7 +356,11 @@ fn main() {
 impl Action {
     fn project_mut(&mut self) -> Option<&mut Project> {
         match self {
-            Self::Test { common, .. }
+            Self::Bench { common, .. }
+            | Self::Debug {
+                common, dap: false, ..
+            }
+            | Self::Test { common, .. }
             | Self::Build { common, .. }
             | Self::Run { common, .. }
             | Self::Lint { common, .. }
@@ -296,20 +371,32 @@ impl Action {
             {
                 Some(&mut common.project)
             }
-            Self::Clean(p) | Self::Tree(p) | Self::Fetch(p) | Self::Update(p) => Some(p),
+            Self::Vendor(p) | Self::Clean(p) | Self::Tree(p) | Self::Fetch(p) | Self::Update(p) => {
+                Some(p)
+            }
             _ => None,
         }
     }
 }
 
 fn execute(mut action: Action) -> Result<i32> {
+    if matches!(action, Action::Watch(_) | Action::Test { watch: true, .. }) {
+        return workflow::watch(action);
+    }
+    if let Action::Test { common, .. } = &mut action {
+        common.project.dev = true
+    }
+    if let Action::Update(project) = &mut action {
+        project.update = true
+    }
     if let Some(project) = action.project_mut()
         && let Some(members) = package::workspace(project)?
     {
         if members.len() > 1
             && matches!(
                 action,
-                Action::Run { .. }
+                Action::Debug { .. }
+                    | Action::Run { .. }
                     | Action::Interpret(_)
                     | Action::Build {
                         output: Some(_),
@@ -331,7 +418,40 @@ fn execute(mut action: Action) -> Result<i32> {
             } else {
                 None
             };
+        let ws_preview = if ws_doc_index.is_some()
+            && let Action::Doc { preview, .. } = &mut action
+        {
+            anyhow::ensure!(!preview.versioned, "select a package for versioned docs");
+            Some(std::mem::take(preview))
+        } else {
+            None
+        };
         let mut status = 0;
+        let jobs = usize::from(action.project_mut().unwrap().jobs.max(1));
+        if matches!(action, Action::Build { out_dir: None, .. }) && jobs > 1 && members.len() > 1 {
+            for group in members.chunks(jobs) {
+                std::thread::scope(|scope| -> Result<()> {
+                    let mut handles = Vec::new();
+                    for member in group {
+                        let mut task = action.clone();
+                        *task.project_mut().unwrap() = member.clone();
+                        handles.push(
+                            std::thread::Builder::new()
+                                .stack_size(16 * 1024 * 1024)
+                                .spawn_scoped(scope, move || execute_one(task))?,
+                        );
+                    }
+                    for job in handles {
+                        status = status.max(
+                            job.join()
+                                .map_err(|_| anyhow::anyhow!("package build panicked"))??,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(status);
+        }
         for member in members {
             *action.project_mut().unwrap() = member;
             status = status.max(execute_one(action.clone())?);
@@ -347,7 +467,10 @@ fn execute(mut action: Action) -> Result<i32> {
                 .first()
                 .map(|p| target::lookup(p.to_str().context("expected a target triple")?))
                 .transpose()?;
-            doc::render_workspace_index(&ws_root, &member_list, selected)?;
+            let index = doc::render_workspace_index(&ws_root, &member_list, selected)?;
+            ws_preview
+                .unwrap()
+                .show(&index, Some(&ws_root.join("build")), false)?;
         }
         return Ok(status);
     }
@@ -421,37 +544,44 @@ fn execute_one(mut action: Action) -> Result<i32> {
     );
     let interpret = matches!(action, Action::Interpret(_));
     let (common, emit, out_dir, output, run, check_only) = match action {
+        Action::Toolchain { operation } => return toolchain::manage(operation),
+        Action::Component { operation } => return toolchain::components(operation),
+        Action::Doctor => return toolchain::doctor(),
+        Action::Debug {
+            common,
+            args,
+            dap,
+            build_only,
+        } => return debugger::run(common, args, dap, build_only),
+        Action::Watch(_) => unreachable!(),
+        Action::Bench {
+            common,
+            warmup,
+            samples,
+            args,
+        } => return workflow::bench(common, warmup, samples, &args),
+        Action::Repl => return repl::run(),
         Action::Lsp => return lsp::serve(),
         Action::Target { operation } => return target::manage(operation),
-        Action::New { name, lib } => return package::init(&name, lib, true),
-        Action::Init { lib } => return package::init(&std::env::current_dir()?, lib, false),
-        Action::Add {
+        Action::New {
             name,
-            path,
-            requirement,
-            package,
-            manifest_path,
-        } => {
-            let target_manifest =
-                package::resolve_edit_manifest(manifest_path.as_deref(), package.as_deref())?;
-            package::edit(
-                target_manifest.as_deref(),
-                &name,
-                Some((&path, requirement.as_deref())),
-            )?;
+            lib,
+            template,
+        } => return templates::create(&name, lib, true, template),
+        Action::Init { lib, template } => {
+            return templates::create(&std::env::current_dir()?, lib, false, template);
+        }
+        Action::Packages(cmd) => return cmd.run(),
+        Action::Vendor(project) => {
+            package::vendor(&project.graph()?)?;
             return Ok(0);
         }
-        Action::Remove {
-            name,
-            package,
-            manifest_path,
-        } => {
-            let target_manifest =
-                package::resolve_edit_manifest(manifest_path.as_deref(), package.as_deref())?;
-            package::edit(target_manifest.as_deref(), &name, None)?;
-            return Ok(0);
-        }
-        Action::Doc { common, out_dir } => return doc::generate(&common, out_dir),
+        Action::Playground { dir, open, port } => return preview::playground(dir, open, port),
+        Action::Doc {
+            common,
+            out_dir,
+            preview,
+        } => return doc::generate(&common, out_dir, &preview),
         Action::Tree(project) => {
             let g = project.graph()?;
             g.tree(&g.root, 0);
@@ -471,7 +601,9 @@ fn execute_one(mut action: Action) -> Result<i32> {
             filter,
             no_run,
             doc,
-        } => return harness::test(&common, filter.as_deref(), no_run, doc),
+            settings,
+            ..
+        } => return harness::test(&common, filter.as_deref(), no_run, doc, &settings),
         Action::Lint { common, .. } => (common, None, None, None, None, true),
         Action::Fmt {
             file: Some(file),
@@ -484,7 +616,7 @@ fn execute_one(mut action: Action) -> Result<i32> {
                 eprintln!("error: manifest and package options require project mode");
                 return Ok(2);
             }
-            return format_file(&file, check, width);
+            return format_file(&file, check, width, None);
         }
         Action::Fmt {
             file: None,
@@ -499,7 +631,7 @@ fn execute_one(mut action: Action) -> Result<i32> {
                 let g = Graph::inspect(&root)?;
                 for sub in ["src", "tests"] {
                     for f in harness::files(&g.root.join(sub))? {
-                        status = status.max(format_file(&f, check, width)?)
+                        status = status.max(format_file(&f, check, width, Some(&g))?)
                     }
                 }
             }
@@ -586,7 +718,25 @@ fn execute_one(mut action: Action) -> Result<i32> {
             missing_docs,
             is_lint,
         };
+        let start = std::time::Instant::now();
+        if common.verbose {
+            eprintln!(
+                "Checking {} [{} {}]",
+                file.display(),
+                common.spec().triple,
+                common.profile()
+            )
+        }
         let code = plan.process(&file)?;
+        if common.project.timings {
+            eprintln!(
+                "{} [{}, {}] {:.2} ms",
+                file.display(),
+                common.spec().triple,
+                common.profile(),
+                start.elapsed().as_secs_f64() * 1000.0
+            )
+        }
         if code != 0 {
             return Ok(code);
         }
@@ -755,6 +905,13 @@ impl BuildPlan<'_> {
                 }
                 return Ok(0);
             }
+            if graph.is_some() && !tep_frontend::parser::macro_imports(&db[id], &tokens).is_empty()
+            {
+                let Some(unit) = modules::load(file, graph, false, common)? else {
+                    return Ok(1);
+                };
+                db = unit.db;
+            }
             let (module, errors) = parse(&db[id], &tokens);
             for e in &errors {
                 common.diagnostic(&db, e)
@@ -780,7 +937,7 @@ impl BuildPlan<'_> {
         let Some(unit) = modules::load(file, graph, false, common)? else {
             return Ok(1);
         };
-        let db = unit.db;
+        let mut db = unit.db;
         let mut config = unit.config;
         if common.lib {
             config.executable = false
@@ -858,16 +1015,44 @@ impl BuildPlan<'_> {
         }
         let libs = program.world.libraries();
         let hosted = program.world.config.layer != tep_compiler::Layer::Core;
+        let mut original = Vec::new();
+        if common.project.reproducible {
+            for src in &mut db.0 {
+                original.push(src.path.clone());
+                if src.path.is_absolute() {
+                    let path = graph
+                        .and_then(|g| {
+                            g.nodes.iter().find_map(|(base, node)| {
+                                src.path.strip_prefix(base.join("src")).ok().map(|rel| {
+                                    PathBuf::from(format!(
+                                        "/tep/{}-{}/src",
+                                        node.name, node.version
+                                    ))
+                                    .join(rel)
+                                })
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            Path::new("/tep").join(src.path.file_name().unwrap_or_default())
+                        });
+                    src.path = path;
+                }
+            }
+        }
         let ir = if emit == Some(Emit::Header) {
             program.world.header()
         } else {
-            tep_llvm::llvm_ir_for(
+            tep_llvm::llvm_ir_with_debug(
                 &program,
                 &db,
                 common.target_cpu.as_deref(),
                 board.as_ref().and_then(|t| t.panic_handler.as_deref()),
+                emit != Some(Emit::Ir) && t.triple == HOST,
             )?
         };
+        for (src, path) in db.0.iter_mut().zip(original) {
+            src.path = path
+        }
         if emit == Some(Emit::Header) && output.is_none() && out_dir.is_none() {
             print!("{ir}");
             return Ok(0);
@@ -986,7 +1171,7 @@ impl BuildPlan<'_> {
         Ok(0)
     }
 }
-fn format_file(file: &Path, check: bool, width: u16) -> Result<i32> {
+fn format_file(file: &Path, check: bool, width: u16, graph: Option<&Graph>) -> Result<i32> {
     let mut db = Sources::default();
     let id = match db.add_bytes(file, fs::read(file)?) {
         Ok(id) => id,
@@ -995,6 +1180,19 @@ fn format_file(file: &Path, check: bool, width: u16) -> Result<i32> {
             return Ok(1);
         }
     };
+    if let Some(graph) = graph
+        && db[id].text.contains('!')
+        && !tep_frontend::parser::macro_imports(&db[id], &lex(&db[id]).0).is_empty()
+    {
+        let (unit, errors) = modules::snapshot(file, Some(graph), false, &Default::default())?;
+        for d in &errors {
+            eprint!("{}", d.render(&unit.db, false));
+        }
+        if !errors.is_empty() {
+            return Ok(1);
+        }
+        db = unit.db;
+    }
     let out = match tep_frontend::format::format_with_width(&db[id], usize::from(width)) {
         Ok(text) => text,
         Err(errors) => {

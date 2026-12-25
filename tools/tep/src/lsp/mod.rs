@@ -1,7 +1,9 @@
 //! Stdio JSON-RPC. Every edit publishes diagnostics for its own immutable,
 //! in-memory version. Package and workspace checks read local paths without
 //! writing lockfiles or building.
+mod actions;
 mod document;
+mod features;
 mod index;
 use super::*;
 use document::Document;
@@ -54,6 +56,8 @@ pub fn serve() -> Result<i32> {
     let mut output = io::stdout().lock();
     let mut documents = BTreeMap::<String, Document>::new();
     let mut units = Vec::<CheckedUnit>::new();
+    let mut folders = BTreeSet::new();
+    let mut versioned_edits = false;
     let mut started = false;
     let mut stopped = false;
     while let Some(message) = read_message(&mut input)? {
@@ -67,11 +71,21 @@ pub fn serve() -> Result<i32> {
             return Ok(i32::from(!stopped));
         }
         let Some(id) = message.get("id") else {
-            if !started || stopped || uri.is_empty() {
+            if !started || stopped {
                 continue;
             }
+            let mut invalidate_all = false;
             let mut publication = json!({"uri":uri,"diagnostics":[]});
             match method {
+                "workspace/didChangeWatchedFiles" => invalidate_all = true,
+                "workspace/didChangeWorkspaceFolders" => {
+                    for dir in folder_paths(&params["event"]["removed"]) {
+                        folders.remove(&dir);
+                    }
+                    folders.extend(folder_paths(&params["event"]["added"]));
+                    invalidate_all = true;
+                }
+                _ if uri.is_empty() => continue,
                 "textDocument/didClose" => {
                     documents.remove(uri);
                 }
@@ -79,35 +93,31 @@ pub fn serve() -> Result<i32> {
                     let Some(version) = header["version"].as_i64() else {
                         continue;
                     };
-                    let text = if method == "textDocument/didOpen" {
-                        &header["text"]
+                    let contents = if method == "textDocument/didOpen" {
+                        header["text"].as_str().map(String::from)
                     } else {
-                        if documents.get(uri).is_none_or(|old| version <= old.version) {
-                            continue;
-                        }
-                        let Some(change) =
-                            params["contentChanges"].as_array().and_then(|a| a.last())
-                        else {
-                            continue;
-                        };
-                        if change.get("range").is_some() {
-                            continue;
-                        }
-                        &change["text"]
+                        documents
+                            .get(uri)
+                            .filter(|old| version > old.version)
+                            .and_then(|old| old.apply_changes(&params["contentChanges"]))
                     };
-                    let Some(contents) = text.as_str() else {
+                    let Some(contents) = contents else {
                         continue;
                     };
-                    let doc = Document::new(uri, contents, version);
+                    let doc = Document::new(uri, &contents, version);
                     publication["version"] = json!(version);
                     publication["diagnostics"] = doc.diagnostics();
                     documents.insert(uri.into(), doc);
                 }
                 _ => continue,
             }
-            let (rebuilt, mut updates) = refresh_workspace(&documents);
+            let previous = if invalidate_all { Vec::new() } else { units };
+            let (rebuilt, mut updates) =
+                refresh_workspace(&documents, &folders, previous, local_path(uri));
             units = rebuilt;
-            updates.entry(uri.into()).or_insert(publication);
+            if !uri.is_empty() {
+                updates.entry(uri.into()).or_insert(publication);
+            }
             for params in updates.into_values() {
                 send(
                     &mut output,
@@ -119,9 +129,24 @@ pub fn serve() -> Result<i32> {
         let result = match method {
             "initialize" if !started => {
                 started = true;
+                versioned_edits =
+                    params["capabilities"]["workspace"]["workspaceEdit"]["documentChanges"] == true;
+                folders.extend(folder_paths(&params["workspaceFolders"]));
+                if let Some(root) = params["rootUri"].as_str().and_then(local_path) {
+                    folders.insert(root);
+                }
+                units = refresh_workspace(&documents, &folders, Vec::new(), None).0;
                 Ok(json!({"capabilities":{
                     "positionEncoding":"utf-16",
-                    "textDocumentSync":1,
+                    "textDocumentSync":2,
+                    "workspace":{"workspaceFolders":{"supported":true,"changeNotifications":true}},
+                    "semanticTokensProvider":{"legend":{"tokenTypes":features::TYPES,"tokenModifiers":["declaration"]},"full":true},
+                    "signatureHelpProvider":{"triggerCharacters":["(",","]},
+                    "inlayHintProvider":true,
+                    "foldingRangeProvider":true,
+                    "selectionRangeProvider":true,
+                    "implementationProvider":true,
+                    "codeActionProvider":{"codeActionKinds":["quickfix","source.organizeImports","source.removeUnusedImports","refactor.extract","refactor.inline"]},
                     "documentSymbolProvider":true,
                     "hoverProvider":true,
                     "definitionProvider":true,
@@ -142,7 +167,15 @@ pub fn serve() -> Result<i32> {
                 let query = params["query"].as_str().unwrap_or("");
                 Ok(Value::Array(index::workspace_symbols(&units, query)))
             }
-            "textDocument/documentSymbol"
+            "tep/expandMacro"
+            | "textDocument/semanticTokens/full"
+            | "textDocument/inlayHint"
+            | "textDocument/signatureHelp"
+            | "textDocument/implementation"
+            | "textDocument/selectionRange"
+            | "textDocument/codeAction"
+            | "textDocument/foldingRange"
+            | "textDocument/documentSymbol"
             | "textDocument/hover"
             | "textDocument/definition"
             | "textDocument/references"
@@ -173,6 +206,20 @@ pub fn serve() -> Result<i32> {
             }
             _ => Err((-32601, "method not supported")),
         };
+        let result = result.map(|mut value| {
+            if versioned_edits {
+                if method == "textDocument/rename" {
+                    attach_versions(&mut value, &documents);
+                } else if method == "textDocument/codeAction"
+                    && let Some(actions) = value.as_array_mut()
+                {
+                    for action in actions {
+                        attach_versions(&mut action["edit"], &documents);
+                    }
+                }
+            }
+            value
+        });
         let response = match result {
             Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
             Err((code, msg)) => {
@@ -182,6 +229,23 @@ pub fn serve() -> Result<i32> {
         send(&mut output, response)?;
     }
     Ok(i32::from(!stopped))
+}
+
+fn attach_versions(edit: &mut Value, documents: &BTreeMap<String, Document>) {
+    let Some(map) = edit.as_object_mut() else {
+        return;
+    };
+    let Some(Value::Object(changes)) = map.remove("changes") else {
+        return;
+    };
+    let entries = changes
+        .into_iter()
+        .map(|(uri, edits)| {
+            let version = documents.get(&uri).map(|d| d.version);
+            json!({"textDocument":{"uri":uri,"version":version},"edits":edits})
+        })
+        .collect();
+    map.insert("documentChanges".into(), Value::Array(entries));
 }
 
 // Only local, existing file URIs participate in package overlays. Decode
@@ -207,12 +271,28 @@ fn local_path(uri: &str) -> Option<PathBuf> {
         .ok()
 }
 
+fn folder_paths(value: &Value) -> impl Iterator<Item = PathBuf> + '_ {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| local_path(entry["uri"].as_str()?))
+}
+
 fn refresh_workspace(
     documents: &BTreeMap<String, Document>,
+    folders: &BTreeSet<PathBuf>,
+    previous: Vec<CheckedUnit>,
+    changed: Option<PathBuf>,
 ) -> (Vec<CheckedUnit>, BTreeMap<String, Value>) {
     let mut overlays = BTreeMap::new();
     let mut open = BTreeMap::new();
     let mut roots = BTreeSet::new();
+    for folder in folders {
+        if folder.join("tep.toml").is_file() {
+            roots.extend(package::discover_lsp_roots(folder));
+        }
+    }
     for (uri, doc) in documents {
         let Some(path) = local_path(uri) else {
             continue;
@@ -223,7 +303,22 @@ fn refresh_workspace(
         overlays.insert(path.clone(), doc.src.text.clone());
         open.insert(path, (uri, doc));
     }
-    let mut units = Vec::new();
+    // A snapshot records the complete set of files visited by the compiler.
+    // Keep independent package/target results across edits. Rebuild on external
+    // changes, new targets, or updates to any source in this target's closure.
+    let mut cache: BTreeMap<_, _> = previous
+        .into_iter()
+        .filter_map(|cu| {
+            if changed
+                .as_ref()
+                .is_some_and(|p| cu.file_for_path(p).is_some())
+            {
+                return None;
+            }
+            Some((cu.db.0.first()?.path.clone(), cu))
+        })
+        .collect();
+    let mut units: Vec<CheckedUnit> = Vec::new();
     let mut updates = BTreeMap::new();
     for root in roots {
         let Ok(graph) = package::Graph::inspect(&root) else {
@@ -233,25 +328,25 @@ fn refresh_workspace(
             continue;
         };
         let pkg_name = graph.node().name.clone();
-        // Also check any open integration test files under `<root>/tests`.
-        let tests_dir = root.join("tests");
-        for path in open.keys() {
-            if path.starts_with(&tests_dir) && !targets.contains(path) {
-                targets.push(path.clone());
-            }
-        }
-        for entry in targets {
-            let is_test = entry.starts_with(&tests_dir);
-            let Ok((unit, errors)) = modules::snapshot(&entry, Some(&graph), is_test, &overlays)
-            else {
+        targets.extend(harness::files(&root.join("tests")).unwrap_or_default());
+        let entry_count = targets.len();
+        targets.extend(harness::files(&root.join("src")).unwrap_or_default());
+        let mut visited = BTreeSet::new();
+        for (i, entry) in targets.into_iter().enumerate() {
+            if i >= entry_count && visited.contains(&entry) {
                 continue;
+            }
+            let mut cu = if let Some(cu) = cache.remove(&entry) {
+                cu
+            } else {
+                let Ok((unit, errors)) = modules::snapshot(&entry, Some(&graph), true, &overlays)
+                else {
+                    continue;
+                };
+                CheckedUnit::from_snapshot(Some(root.clone()), Some(pkg_name.clone()), unit, errors)
             };
-            let cu = CheckedUnit::from_snapshot(
-                Some(root.clone()),
-                Some(pkg_name.clone()),
-                unit,
-                errors,
-            );
+            cu.dependencies = graph.node().deps.keys().cloned().collect();
+            visited.extend(cu.db.0.iter().map(|s| s.path.clone()));
             for (file, source) in cu.db.0.iter().enumerate() {
                 let Some(&(uri, doc)) = open.get(&source.path) else {
                     continue;

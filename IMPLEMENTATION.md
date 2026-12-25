@@ -1,6 +1,6 @@
 # Implementing tep
 
-The Rust 2024 workspace starts with four components. The frontend owns immutable source
+The Rust 2024 workspace has four native components and a WebAssembly playground client. The frontend owns immutable source
 snapshots, layout, syntax and diagnostics. The compiler owns typed representations and
 control-flow analysis. The LLVM backend emits textual IR and uses Clang for native objects
 and linking. The tep driver owns files and build policy. Keep compiler semantics independent
@@ -9,6 +9,86 @@ of Clang and preserve original UTF-8 byte positions, including the BOM and CRLF.
 Use stable Rust with Cargo, rustfmt and Clippy. The initial host is x86-64 Linux with
 Clang/LLVM 23 and a system C toolchain. Use `cargo test --workspace --locked` as the
 workspace test command. Keep new code formatted and add a regression test for each fix.
+
+## 0.8.0-dev.1 developer ecosystem
+
+The [checkpoint report](PROGRESS.md#08-checkpoint) records validation and
+limits. The compiler remains Rust with checked MIR, the LLVM backend,
+native C runtime and distinct core, allocation and hosted libraries.
+The workspace retains its Rust unsafe-code prohibition. The browser client
+depends on the frontend and compiler without linking the native backend.
+
+### Package boundary and installed tools
+
+The driver splits source choice and version constraints in
+`tools/tep/src/package/resolve.rs` from archive validation, index updates
+and CLI operations in sibling modules. The selected graph supplies both
+module paths and lock identities. Build, test and editor operations see
+the same source layout. Editor graph inspection must remain read-only.
+A BLAKE3 digest ties cached or vendored source to an expected identity.
+Only trusted filesystem writers may administer the registry. The local
+viewer has no publication endpoint. See [formats and trust model](docs/tools/packages.md).
+
+`toolchain.rs` uses a prefix-local launcher, versioned compiler copies,
+two selection files for rollback and an optional ancestor project pin.
+The launcher checks the selected file against its artifact receipt before
+forwarding. Installation and update checks invoke trusted binaries to
+read versions. Components share the existing artifact writer. Receipts
+detect changes to managed files, with the prefix as the trust boundary.
+The cross-build wrappers and bundle writer live under `scripts/`.
+
+### Editing and compilation
+
+The language server applies UTF-16 changes to an in-memory overlay,
+indexes checked targets and reuses those outside the affected dependency
+closure. Refactorings have deliberately small domains. Rechecking edits
+guards their type and ownership constraints. The parser tracks macro
+definition locations across imported helper templates, retaining call-site
+diagnostics when expansion precedes resolution. Formatting reuses the
+imported template environment and reparses the result after comparing tokens.
+
+A bounded in-process parse cache keys ordinary module snapshots by ID,
+path and source content. Macro-dependent parsing stays separate. Artifact
+fingerprints record the loaded source contents to avoid associating
+compiled code with a later disk edit. Workspace build workers own separate
+project configurations. Shared explicit output directories keep sequential
+build order. A target still lowers and links as a unit on a cache miss.
+For reproducible paths the driver maps source names into a virtual root
+before emission. Linker settings and other external inputs remain relevant.
+
+### Execution and diagnostics
+
+`compiler/tep_llvm/src/emit/debug.rs` emits LLVM debug scopes, locations
+and source data types. Host dev builds use LLVM opt during the debug
+pipeline. Raw IR remains suitable for verification and sanitizer runs.
+GDB owns expression evaluation, stepping and the DAP transport.
+`printers.py` reads native layouts. Revalidate it whenever the private ABI
+changes. See [debugger implementation limits](docs/tools/debugger.md).
+
+`repl.rs` rechecks and replays a synthetic program before accepting each
+submission. `tools/playground` compiles the same frontend and interpreter
+to Wasm. The disposable Web Worker receives a fixed set of WASI imports.
+`preview.rs` serves allowlisted local assets on loopback. There is no
+native subprocess accepting browser-submitted code.
+
+The harness expands fixture and sample bindings before normal checking.
+Expected panics, exit statuses and snapshots are classified after native
+process execution. Coverage instruments emitted function entries. The
+benchmark driver measures full process duration, including startup.
+Documentation generation renders escaped Markdown and links public APIs
+from reachable packages. Doctests use the ordinary compiler harness.
+The [ecosystem guide](docs/tools/ecosystem.md) describes operational limits.
+
+### Language and runtime
+
+Const-parameter matching now handles array lengths in supported inherent
+implementations and Drop. Repeated occurrences must agree. The compiler
+tracks candidate input loans on shared results of supported callables.
+See [traits](docs/reference/traits.md) and [flow](docs/reference/flow.md)
+for restrictions. The library adds event-based serialization, a fallible
+JSON writer, storage-backed byte collections and cancellation that drops
+the losing future. The corresponding regression cases are in
+`expanded_callables`, `streams` and `tests/concurrency/cancellable.tep`.
 
 ## 0.7.0-dev.1 metaprogramming and ergonomics
 
@@ -278,7 +358,7 @@ compact size. Explicit integer representations stay scalar.
 Use a native x86-64 Linux environment with Cargo and Rust 1.91 or newer, Clang,
 LLVM tools (`opt` and `llvm-ar`), binutils, GCC and libc development headers.
 The tested versions are in [PROGRESS.md](PROGRESS.md). The initial Cargo fetch
-may need the network. The tep package resolver uses local paths only.
+may need the network. The current tep resolver supports paths, named filesystem registries and Git sources.
 
 ```sh
 cargo build --release --locked
