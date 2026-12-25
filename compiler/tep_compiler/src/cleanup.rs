@@ -10,7 +10,11 @@ impl World {
             Ty::Closure(env) => env.fields.iter().any(|t| self.needs_drop(t)),
             Ty::Tuple(ts) => ts.iter().any(|t| self.needs_drop(t)),
             Ty::Array(t, n) => *n != 0 && self.needs_drop(t),
-            Ty::Adt(name, _) if matches!(name.as_str(), "Vec" | "String" | "Box") => true,
+            Ty::Adt(name, _)
+                if matches!(name.as_str(), "Vec" | "String" | "Box" | "VecIntoIter") =>
+            {
+                true
+            }
             Ty::Adt(..) => self.def(t).is_some_and(|(d, params)| {
                 d.destructor.is_some()
                     || d.fields
@@ -88,6 +92,7 @@ impl Plan<'_> {
             Op::Set(dst, value) => {
                 match value {
                     Rvalue::Read(p) | Rvalue::Unpack(p, _) => self.mark(p, false, span, out),
+                    Rvalue::BoxObject(src, _) => self.mark(&Place::new(*src), false, span, out),
                     Rvalue::Builtin(Builtin::Drop, args) => {
                         self.destroy(&Place::new(args[0]), span, out)
                     }

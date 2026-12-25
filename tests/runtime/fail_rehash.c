@@ -1,5 +1,5 @@
-// First insertion allocates a directory, counts and a bucket. Fail exactly
-// one subsequent allocation in the preflight of the larger table.
+// First insertion allocates the flat slot table (cap 8). Fail the single
+// allocation requested by try_reserve(17) (cap 32) at FAIL_AT=2.
 #include <stdlib.h>
 static unsigned calls;
 void *__real_realloc(void *, size_t);

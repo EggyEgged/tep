@@ -1,0 +1,318 @@
+import std.env
+import std.fs
+import std.json
+import package.log
+
+const MAX_BODY_LIMIT: usize = 16777216
+const MAX_TIMEOUT_MS: u64 = 3600000
+const MAX_CONFIG_BYTES: usize = 1048576
+
+## Runtime configuration for the taskapi HTTP server.
+pub struct Config:
+    pub host: String
+    pub port: u64
+    pub db: String
+    pub log_level: String
+    pub max_body: usize
+    pub timeout_ms: u64
+    pub max_requests: u64
+
+impl Config:
+    ## Return default configuration values.
+    pub fn defaults() -> Config:
+        return Config(
+            host=String.from("127.0.0.1"),
+            port=8080,
+            db=String.from("tasks.db"),
+            log_level=String.from("info"),
+            max_body=1048576,
+            timeout_ms=10000,
+            max_requests=0,
+        )
+
+    ## Return the numeric log level corresponding to `self.log_level`.
+    pub fn log_threshold(&self) -> u8:
+        match log.parse_level(self.log_level.as_str()):
+            case Some(level):
+                return level
+            case None:
+                return log.LEVEL_INFO
+
+fn parse_strict_u64(text: &str) -> Option[u64]:
+    let trimmed = text.trim()
+    if trimmed.is_empty():
+        return None
+    var acc: u64 = 0
+    for b in trimmed.bytes():
+        let c = *b
+        if c < 48 or c > 57:
+            return None
+        let digit = u64.from(c - 48)
+        if acc > (u64.MAX - digit) / 10:
+            return None
+        acc = acc * 10 + digit
+    return Some(acc)
+
+fn parse_usize_field(name: &str, text: &str) -> Result[usize, String]:
+    match parse_strict_u64(text):
+        case None:
+            return Err(f"invalid integer for '{name}': {text}")
+        case Some(val):
+            match usize.try_from(val):
+                case Ok(n):
+                    return Ok(n)
+                case Err(_):
+                    return Err(f"value out of range for '{name}': {text}")
+
+fn parse_u64_field(name: &str, text: &str) -> Result[u64, String]:
+    match parse_strict_u64(text):
+        case None:
+            return Err(f"invalid integer for '{name}': {text}")
+        case Some(val):
+            return Ok(val)
+
+fn unquote_simple(value: &str) -> Result[String, String]:
+    let trimmed = value.trim()
+    if trimmed.len() >= 2 and trimmed.starts_with("\"") and trimmed.ends_with("\""):
+        let inner = trimmed.get_range(1..trimmed.len() - 1).expect("quoted range")
+        if inner.contains("\"") or inner.contains("\\"):
+            return Err(String.from("complex escapes are not supported in key=value config; use JSON format"))
+        return Ok(String.from(inner))
+    return Ok(String.from(trimmed))
+
+fn apply_kv(cfg: &mut Config, key: &str, value: &str) -> Result[(), String]:
+    if key == "host":
+        cfg.host = String.from(value)
+        return Ok(())
+    if key == "port":
+        cfg.port = parse_u64_field("port", value)?
+        return Ok(())
+    if key == "db":
+        cfg.db = String.from(value)
+        return Ok(())
+    if key == "log_level":
+        cfg.log_level = value.trim().to_ascii_lowercase()
+        return Ok(())
+    if key == "max_body":
+        cfg.max_body = parse_usize_field("max_body", value)?
+        return Ok(())
+    if key == "timeout_ms":
+        cfg.timeout_ms = parse_u64_field("timeout_ms", value)?
+        return Ok(())
+    if key == "max_requests":
+        cfg.max_requests = parse_u64_field("max_requests", value)?
+        return Ok(())
+    return Err(f"unknown config key '{key}'")
+
+## Apply `key=value` configuration lines (ignoring blank lines and `#` comments).
+pub fn apply_kv_text(cfg: &mut Config, text: &str) -> Result[(), String]:
+    var line_no: usize = 0
+    for raw in text.lines():
+        line_no += 1
+        let line = raw.trim()
+        if line.is_empty() or line.starts_with("#"):
+            continue
+        match line.split_once("="):
+            case None:
+                return Err(f"config line {line_no}: expected key=value")
+            case Some(parts):
+                let key = parts.0.trim()
+                if key.is_empty():
+                    return Err(f"config line {line_no}: empty key")
+                let val = unquote_simple(parts.1)?
+                apply_kv(cfg, key, val.as_str())?
+    return Ok(())
+
+fn apply_json_u64(val: &json.Value, key: &str) -> Result[u64, String]:
+    match val.as_u64():
+        case Some(n):
+            return Ok(n)
+        case None:
+            return Err(f"config field '{key}' must be a non-negative integer")
+
+## Apply JSON object configuration fields onto `cfg`.
+pub fn apply_json_text(cfg: &mut Config, text: &str) -> Result[(), String]:
+    match json.parse(text):
+        case Err(err):
+            return Err(f"invalid JSON config at {err.line}:{err.column}: {err.message}")
+        case Ok(doc):
+            if not doc.is_object():
+                return Err(String.from("JSON config root must be an object"))
+            let keys = doc.keys()
+            for key in keys:
+                let field = doc.get_value(key).expect("present JSON key")
+                if key == "host":
+                    match field.as_str():
+                        case Some(s):
+                            cfg.host = String.from(s)
+                        case None:
+                            return Err(String.from("config field 'host' must be a string"))
+                elif key == "port":
+                    cfg.port = apply_json_u64(&field, "port")?
+                elif key == "db":
+                    match field.as_str():
+                        case Some(s):
+                            cfg.db = String.from(s)
+                        case None:
+                            return Err(String.from("config field 'db' must be a string"))
+                elif key == "log_level":
+                    match field.as_str():
+                        case Some(s):
+                            cfg.log_level = s.trim().to_ascii_lowercase()
+                        case None:
+                            return Err(String.from("config field 'log_level' must be a string"))
+                elif key == "max_body":
+                    let n = apply_json_u64(&field, "max_body")?
+                    match usize.try_from(n):
+                        case Ok(sz):
+                            cfg.max_body = sz
+                        case Err(_):
+                            return Err(String.from("config field 'max_body' exceeds usize range"))
+                elif key == "timeout_ms":
+                    cfg.timeout_ms = apply_json_u64(&field, "timeout_ms")?
+                elif key == "max_requests":
+                    cfg.max_requests = apply_json_u64(&field, "max_requests")?
+                else:
+                    return Err(f"unknown config key '{key}'")
+            return Ok(())
+
+## Parse either a JSON object config (starting with `{`) or `key=value` lines.
+pub fn parse_config_text(cfg: &mut Config, text: &str) -> Result[(), String]:
+    if text.trim().starts_with("{"):
+        return apply_json_text(cfg, text)
+    return apply_kv_text(cfg, text)
+
+## Validate all configuration fields against operational bounds.
+pub fn validate(cfg: &Config) -> Result[(), String]:
+    if cfg.host.is_empty():
+        return Err(String.from("host must not be empty"))
+    for b in cfg.host.bytes():
+        let c = *b
+        if c <= 32 or c == 127:
+            return Err(String.from("host must not contain whitespace or control characters"))
+    if cfg.port > 65535:
+        return Err(String.from("port must be in range 0..=65535"))
+    if cfg.db.is_empty():
+        return Err(String.from("db path must not be empty"))
+    if cfg.db.contains("\0"):
+        return Err(String.from("db path must not contain NUL byte"))
+    if log.parse_level(cfg.log_level.as_str()).is_none():
+        return Err(f"invalid log_level '{cfg.log_level}' (expected debug, info, warn, or error)")
+    if cfg.max_body == 0 or cfg.max_body > MAX_BODY_LIMIT:
+        return Err(String.from("max_body must be in range 1..=16777216"))
+    if cfg.timeout_ms > MAX_TIMEOUT_MS:
+        return Err(String.from("timeout_ms must be in range 0..=3600000"))
+    return Ok(())
+
+fn read_env_opt(name: &str) -> Result[Option[String], String]:
+    match env.get(name):
+        case Ok(val):
+            return Ok(Some(val))
+        case Err(err):
+            if err.is_not_found():
+                return Ok(None)
+            return Err(f"failed to read env {name}: {err}")
+
+fn apply_env(cfg: &mut Config) -> Result[(), String]:
+    match read_env_opt("TASKAPI_HOST")?:
+        case Some(v):
+            cfg.host = v
+        case None:
+            pass
+    match read_env_opt("TASKAPI_PORT")?:
+        case Some(v):
+            cfg.port = parse_u64_field("TASKAPI_PORT", v.as_str())?
+        case None:
+            pass
+    match read_env_opt("TASKAPI_DB")?:
+        case Some(v):
+            cfg.db = v
+        case None:
+            pass
+    match read_env_opt("TASKAPI_LOG_LEVEL")?:
+        case Some(v):
+            cfg.log_level = v.trim().to_ascii_lowercase()
+        case None:
+            pass
+    match read_env_opt("TASKAPI_MAX_BODY")?:
+        case Some(v):
+            cfg.max_body = parse_usize_field("TASKAPI_MAX_BODY", v.as_str())?
+        case None:
+            pass
+    match read_env_opt("TASKAPI_TIMEOUT_MS")?:
+        case Some(v):
+            cfg.timeout_ms = parse_u64_field("TASKAPI_TIMEOUT_MS", v.as_str())?
+        case None:
+            pass
+    return Ok(())
+
+fn next_arg(args: &[String], index: usize, flag: &str) -> Result[String, String]:
+    if index >= args.len():
+        return Err(f"missing value for {flag}")
+    return Ok(String.from(args[index].as_str()))
+
+## Load configuration from defaults, optional file, environment variables, and CLI flags.
+pub fn load(args: &[String]) -> Result[Config, String]:
+    var cfg = Config.defaults()
+    var cli_config: Option[String] = None
+    var cli_host: Option[String] = None
+    var cli_port: Option[String] = None
+    var cli_db: Option[String] = None
+    var cli_max_requests: Option[String] = None
+    var i: usize = 1
+    while i < args.len():
+        let flag = args[i].as_str()
+        if flag == "--config":
+            cli_config = Some(next_arg(args, i + 1, flag)?)
+            i += 2
+        elif flag == "--host":
+            cli_host = Some(next_arg(args, i + 1, flag)?)
+            i += 2
+        elif flag == "--port":
+            cli_port = Some(next_arg(args, i + 1, flag)?)
+            i += 2
+        elif flag == "--db":
+            cli_db = Some(next_arg(args, i + 1, flag)?)
+            i += 2
+        elif flag == "--max-requests":
+            cli_max_requests = Some(next_arg(args, i + 1, flag)?)
+            i += 2
+        else:
+            return Err(f"unknown argument '{flag}' (usage: taskapi [--config PATH] [--host ADDR] [--port PORT] [--db PATH] [--max-requests N])")
+    var config_path = cli_config
+    if config_path.is_none():
+        config_path = read_env_opt("TASKAPI_CONFIG")?
+    match config_path:
+        case Some(path):
+            if path.is_empty():
+                return Err(String.from("config path must not be empty"))
+            match fs.read_text_limited(path.as_str(), MAX_CONFIG_BYTES):
+                case Err(err):
+                    return Err(f"failed to read config '{path}': {err}")
+                case Ok(text):
+                    parse_config_text(&mut cfg, text.as_str())?
+        case None:
+            pass
+    apply_env(&mut cfg)?
+    match cli_host:
+        case Some(h):
+            cfg.host = h
+        case None:
+            pass
+    match cli_port:
+        case Some(p):
+            cfg.port = parse_u64_field("--port", p.as_str())?
+        case None:
+            pass
+    match cli_db:
+        case Some(d):
+            cfg.db = d
+        case None:
+            pass
+    match cli_max_requests:
+        case Some(n):
+            cfg.max_requests = parse_u64_field("--max-requests", n.as_str())?
+        case None:
+            pass
+    validate(&cfg)?
+    return Ok(cfg)

@@ -1,162 +1,146 @@
 # tep implementation status
 
-**2026-12-23 UTC · 0.3.0-dev.1 · edition 1 · x86-64 Linux**
+**2026-12-25 UTC · 0.3.0-dev.2 · edition 1 · x86-64 Linux**
 
-This is a development checkpoint through milestone 0.3-G (application
-validation and measurements). Parts of A–F and the full release review
-remain open. The language, bundled interfaces and private ABI can change.
-There is no stable release or independent memory safety certification.
+This is a development checkpoint — **not** a stable release. The language,
+bundled interfaces, and private ABI can still change, and no independent
+memory safety certification is claimed.
 
-Read [the implementation notes](IMPLEMENTATION.md), [the changelog](CHANGELOG.md)
+Read [the implementation notes](IMPLEMENTATION.md), [the changelog](CHANGELOG.md),
 and [validation guide](docs/project/validation.md). The handbook also includes
-longer-term designs. Use the module guides below for the running subset.
-The previous checkpoint is commit 63ea455. Its conformance logs and historical
-measurements describe the earlier implementation.
+longer-term designs. Commit `a9a693f` is the 0.3.0-dev.1 checkpoint and
+`63ea455` is the original 0.1.0-dev baseline.
 
 ## Last verified build
 
-Rust 1.100.1, Clang/LLVM 23.1.7, GCC 16.2.1 and GNU binutils 2.47 on x86-64
-Linux. Build with `cargo build --release --locked`. The resulting compiler
-is `target/release/tep`. The [build sequence](IMPLEMENTATION.md#reproducing-this-checkpoint)
-and [application guide](examples/apps/README.md) contain commands.
+Rust 1.100.1, Clang/LLVM 23.1.7, GCC 16.2.1, GNU binutils 2.47, OpenSSL 4.1.1
+(lazy `dlopen`), and SQLite 3.55.0 (`taskapi`) on x86-64 Linux. Build with
+`cargo build --release --locked`; the driver reports `tep 0.3.0-dev.2`,
+`edition 1`, `host x86_64-pc-linux-gnu`, `backend clang version 23.1.7`.
 
-| Check | 0.1.0-dev baseline | 0.3.0-dev.1 |
-| --- | ---: | ---: |
-| Cargo workspace tests, debug | 80 | 93 |
-| Cargo workspace tests, release | 80 | 93 |
-| Standalone examples agreeing in VM and both native profiles | 31 | 41 |
-| scripts/sanitize.sh checks | 36 | 52 |
-| Frozen scores package tests | 4 | 4 |
-| Freestanding dev and release | pass | pass |
-| C calls, static and shared linking | pass | pass |
+| Check | 0.1.0-dev | 0.3.0-dev.1 | 0.3.0-dev.2 |
+| --- | ---: | ---: | ---: |
+| Cargo workspace tests, debug | 80 | 93 | 118 |
+| Cargo workspace tests, release | 80 | 93 | 118 |
+| Standalone examples matching across VM + dev + release | 31 | 41 | 46 |
+| `scripts/sanitize.sh` checks | 36 | 52 | 54 |
+| Application packages (`scripts/apps.py`) | — | 8 (11 inline tests) | 9 (15 inline tests) |
+| `taskapi` end-to-end checks (release & ASan) | — | — | 44 HTTP + restart/config/DB/logs |
+| Frozen `scores` package tests | 4 | 4 | 4 |
+| Freestanding dev / release (`text` bytes) | pass | pass | pass (2,448 / 94) |
+| C FFI staticlib (`count.a` + `count.h`) | pass | pass | pass |
 
-The baseline was rerun before changes. Formatting, locked Clippy with
-warnings denied, debug and release builds passed. The new application
-workspace has eight members and 11 inline tests. They build and test with
-frozen locks. The separate application script ran all eight in native release
-and as instrumented binaries. It checks CLI results, persistent files,
-malformed data, loopback HTTP routes and the terminal simulation.
-Package tests include TCP EOF and UDP loopback. The scores program still
-prints `2 of 3 passed`. Both freestanding traces passed without CRT, libc,
-unresolved symbols or a dynamic loader.
+Formatting (`cargo fmt --all --check`), locked Clippy with warnings denied,
+debug and release builds, `scripts/freestanding.sh`, `scripts/differential.py`,
+`examples/scores` (`test`/`run`/`doc`), `examples/apps` (`check`/`test`/`build --release`),
+`scripts/apps.py --release`, `scripts/apps.py --sanitize`, and
+`tests/ffi/count.tep --emit staticlib` all exited 0.
 
-The 52 sanitizer checks cover 41 examples, five regular runtime fixtures,
-one forced vector failure, four forced rehash failures and an isolated hosted
-fixture. The suite verifies IR, instruments native code with AddressSanitizer,
-enables leak checks and uses UBSan on C code. Application sanitizer runs
-are separate from that count. Passing these tests covers only executed paths.
+The 118 cargo tests span `tep` (checkpoint 4, driver 7, editor 4, ffi 3,
+networking 4, packages 9), `tep_compiler` (unit 5, fixtures 2, oracle 20,
+ownership 18, patterns 12, scalar 3), `tep_frontend` (unit 6, syntax 10), and
+`tep_llvm` (unit 1, native 10). The 54 sanitizer checks cover all 46 standalone
+examples, five runtime fixtures (`drop`, `guard`, `watch`, `failure`,
+`process`), one forced vector growth failure, one flat-table rehash allocation
+failure (`FAIL_AT=2`, replacing the four chained-table slots `4..7`), and the
+isolated hosted fixture. HTTPS/TLS verification with ASan/LSan zero leaks runs
+inside `tools/tep/tests/networking.rs` (`https_tls_verification_and_asan_zero_leaks`).
 
-## Scope by subsystem
+## Scope by subsystem (Agents 1–7)
 
-| Milestone | Working implementation and entry points |
+| Area | 0.3.0-dev.2 status and entry points |
 | --- | --- |
-| A · Ownership | Field-prefix liveness, nested lifetime-only records and enum payloads, shared nested dereferences, interpreter permission traversal and move generations. See [ownership](docs/reference/ownership.md), compiler/tep_compiler/src/borrowck, resolve/regions.rs and interpreter/loans.rs |
-| B · Collections | HashMap and HashSet with chained buckets, AVL TreeMap and TreeSet with reusable slots, ring Deque, BinaryHeap and vector operations. See [collections](docs/systems/collections.md) and library/alloc |
-| B · Abstractions | Private owned vector cursor, stored local lazy chains, paired shared sources, additional reductions and callbacks, reordered uniform impl heads, bound checks, package ownership rules. See [flow](docs/reference/flow.md), [traits](docs/reference/traits.md), check/iterate.rs, traits.rs and resolve.rs |
-| C · Values | [UTF-8 views, ASCII transforms and parsing](docs/systems/text.md), [math, seeded SplitMix64, clocks and durations](docs/systems/numerics.md). See library/core, library/std and runtime/io.inc |
-| D · Hosted | [Files, directories, paths, buffered readers and writers, seek, stdin, stdout, arguments, environment and child commands](docs/systems/hosted.md). Result-returning main propagates IoError. See check/host.rs, tep_llvm/src/emit/runtime.rs and runtime/{io,process}.inc |
-| E · Data and networking | [Bounded JSON, construction and CSV](docs/systems/structured.md), [TCP, UDP and minimal HTTP](docs/systems/networking.md). See library/std/{json,csv,net,http}.tep and runtime/net.inc |
-| F · Tools | [Virtual workspaces](docs/tools/packages.md#workspaces), graph-sensitive native receipts, package checks on unsaved editor buffers, configurable formatting width, optional documentation lint and searchable HTML. See tools/tep/src/{main,modules,package,doc}.rs and lsp |
-| G · Programs | [calc, tasks, wordfreq, search, jsonfmt, csvstats, life and server](examples/apps/README.md). Reproduce with scripts/apps.py and scripts/differential.py |
-
-### Architecture and correctness
-
-The existing Rust frontend, typed MIR, checked interpreter and LLVM AOT path
-remain in place. A consuming cursor retains the allocation base and marks
-the next element consumed before the user's callback runs. Cleanup destroys
-only the remaining suffix. Stored chains own the evaluated source and
-callbacks in an inferred local aggregate. They reuse fused loop lowering.
-Library source modules are embedded by the driver and registered as separate
-diagnostic snapshots. The C host borrows spans and transfers owned output
-only on success. Native std calls return errno through explicit Result
-construction. A workspace has independent member locks and a shared output
-directory. The LSP checks open files as overlays without changing locks.
-
-Regression coverage includes intentionally damaged MIR, live sibling loans,
-incorrect generic bounds, a trait shadowing a type parameter, consumer
-early exit, failed rehash preflight, and 2,000 mixed operations checked against
-Rust collections. Driver and package checks are in tools/tep/tests. Native
-and ownership tests are in compiler/tep_llvm/tests and compiler/tep_compiler/tests.
+| Ownership & Oracle (Agent 1) | Forward-only dynamic permission oracle decoupled from static liveness (`interpreter/loans.rs`), nested named regions & `impl` lifetimes (`resolve/regions.rs`), `borrowck` join/loop checks, 20 corrupted-MIR oracle tests (`tests/oracle.rs`), 18 ownership tests. |
+| Traits, Objects & Iterators (Agent 2) | `ImplDef` coherence checks (`traits.rs`), owned `Box[dyn Trait]` with unified vtable slot-0 drop (`tep_llvm/src/emit/mod.rs`), nominal `VecIntoIter[T]`, escaping iterator adapters (`skip`, `take`, `skip_while`, `rev`, `chain`, `zip`, `enumerate`, `flatten`, `flat_map`, `copied`, `step_by`, `min_by`, `max_by`, `partition`). See `examples/{box_dyn,iterators_escaping}.tep`. |
+| Collections & Algorithms (Agent 3) | Flat open-addressing `HashMap`/`HashSet` with backward-shift deletion and `Entry` API (`alloc/collections.tep`), `TreeMap`/`TreeSet` `contains_key`/`get_mut`/`get_or_insert`/`for_each_mut`/`keys`/`values`/`into_entries`, `Deque` `with_capacity`/`try_reserve`/`front_mut`/`back_mut`/`retain`/`into_iter`, `Vec` SymMerge stable sort, introsort unstable sort, `binary_search`, `partition_point`, `dedup`, `drain`, `extend_from_slice`. See `examples/{map_entry,vec_algos}.tep`. |
+| Hosted, Time & Structured (Agent 4) | `pipe2(O_CLOEXEC\|O_NONBLOCK)` + `poll(2)` bounded process capture and `Child` handles (`runtime/process.inc`), `std.fs` `OpenOptions`/`Metadata`/`create_dir_all`/`remove_dir_all`/`copy`/symlinks/limited reads, `std.io` `Read`/`Write`/`Seek`/`Cursor`/`BufReader`/`BufWriter` limits, `std.path` normalization/prefix ops, `std.random` OS entropy, `std.math` helpers, pure-tep Gregorian/ISO 8601 `std.time` (`examples/datetime.tep`), expanded `std.json` constructors/typed accessors. |
+| Networking & TLS (Agent 5) | Hardened sockets (`set_nodelay`, `local_addr`, `peer_addr`, `receive_from`, separate read/write timeouts), strict streaming HTTP/1.1 with smuggling checks, `Limits`, `Router`, `Client`, redirects, and lazy OpenSSL 4.1.1 `dlopen`/`dlsym` TLS 1.2+ (`runtime/tls.inc`, `library/std/tls.tep`) enforcing `SSL_VERIFY_PEER` + hostname/IP checks. |
+| Tooling, LSP, Docs & Apps (Agent 6) | Receipted pre-frontend BLAKE3 incremental cache (`tools/tep/src/cache.rs`), cross-package LSP index (`lsp/index.rs`) with `workspace/symbol`, `references`, `definition`, `hover`, `dot` completion, submodule docs with source links, workspace doc index, `tep test --doc`, nested raw-pointer FFI (`compiler/tep_compiler/src/ffi.rs`), and `taskapi` (`examples/apps/taskapi/`). |
+| Verification, Benchmarks & Docs (Agent 7) | Version `0.3.0-dev.2`, `taskapi` wired into `scripts/apps.py` (release + ASan/UBSan with `-lsqlite3`), full validation matrix green, `owned` and `library` reruns, matched C/Rust/tep suite ([v03_compare](benchmarks/v03_compare/README.md)), and updated docs. |
 
 ## Measurements
 
-On this machine a full build, consume, sum and destroy of 32,768 noncopyable
-records measured **66.714 ms before and 0.346 ms after** the cursor change.
-The median for stopping after the first item was 0.358 and 0.323 ms
-respectively, including construction. Both paths made one wrapped allocator
-call. See the [20-sample traversal experiment](benchmarks/owned/README.md)
-for smaller sizes, MAD, assembly observations and measurement limitations.
+### 0.3.0-dev.1 -> 0.3.0-dev.2 deltas (historical baselines preserved)
 
-The [library experiment](benchmarks/library/README.md) records ten workloads
-and three CLI timings. Median insert-plus-lookup for 4,096 hash map entries
-was 0.526 ms with 8,213 allocator calls. Reusing a reader buffer reduced
-8,192-line allocation calls from 49,173 to 8,218 and median elapsed time
-from 5.200 to 2.705 ms across separate runs. A new release object took
-379.2 ms and a repeated artifact build took 72.3 ms. These are local
-measurements. There is substantial timing dispersion and no parity claim.
-Keep the earlier [count](benchmarks/count/README.md) and
-[abstraction](benchmarks/abstractions/README.md) measurements intact.
+Re-running [owned](benchmarks/owned/README.md) (20 rounds, 1 allocation in all rows):
+32,768-element full consume measured **346.08 ± 51.11 -> 252.79 ± 82.42 µs**;
+16,384-element full consume measured **194.38 ± 19.97 -> 116.15 ± 31.04 µs**.
 
-## Known limitations and blockers
+Re-running [library](benchmarks/library/README.md) (20 rounds):
 
-- The interpreter shares MIR and backward liveness with the checker. It
-  materializes some views and cannot execute OS calls, foreign calls or raw
-  pointers. It does not validate every malformed graph. Indexed projections,
-  destructors and indirect access can extend loans conservatively. Nested
-  exclusive loans, reference-bearing writes through indirection and recursive
-  owners remain restricted. Panic aborts without unwinding.
-- General specialization, arbitrary overlap proofs, generic trait declarations,
-  owned trait objects, generic Drop, borrowed closure results and escaping
-  adapter types are pending. Stored chains currently need inferred immutable
-  locals and owned sources. Paired sequences have restricted element modes.
-  Several requested lazy adapters and general borrowed iterator storage remain open.
-- Collection iteration often allocates a vector of references. HashMap lacks
-  entry and mutable iteration. Per-bucket allocations are expensive. Vec
-  sorting is quadratic on reverse input. Some internal identifiers still
-  appear in trait errors. Text case conversion and whitespace use ASCII rules.
-- The host ABI targets Linux/glibc. Dates and time zones, OS randomness,
-  general stream traits, recursive filesystem operations, child environment
-  overrides and asynchronous process handles remain open. Whole-file reads
-  and command captures can exhaust memory or disk. SIGPIPE behavior is
-  inherited. Atomic task replacement has no locking or durability guarantee.
-- JSON construction reparses encoded text. CSV is whole-table. HTTP only
-  handles a minimal request line and fixed responses. There is no general
-  body parser, HTTP client, TLS or UDP source address result. Keep the demo
-  server on loopback. Some CLI usage errors still return success.
-- Workspace locks are per member. Native caching still repeats the frontend.
-  No package registry or feature resolver exists. Editor diagnostics cover
-  open reachable files, with limited cross-file labels and navigation.
-  Formatting width is a preference. The documentation generator lacks
-  source links, cross-package references and marked example execution.
+| Workload | 0.3.0-dev.1 µs (allocs) | 0.3.0-dev.2 µs (allocs) | Notable change |
+| --- | ---: | ---: | --- |
+| `hash_map` (4,096 keys) | 526.08 ± 182.64 (8,213) | 633.22 ± 107.10 (11) | 746x fewer allocations |
+| `hash_set` (4,096 keys) | 583.55 ± 110.05 (8,213) | 558.77 ± 40.13 (11) | 746x fewer allocations |
+| `tree_map` (4,096 keys) | 867.93 ± 195.10 (31) | 927.72 ± 282.71 (15) | 2.1x fewer allocations |
+| `sort` (512 reverse) | 339.65 ± 17.86 (10) | 16.75 ± 2.21 (10) | 20.3x faster (SymMerge) |
+| `buffered` (8,192 lines) | 2,705.21 ± 106.32 (8,218) | 3,573.83 ± 1,016.84 (8,218) | high dispersion |
+| `fresh_output` (single-file obj) | 379.22 ± 2.28 ms | 729.71 ± 5.12 ms | larger stdlib |
+| `cached_output` (file-mode obj) | 72.31 ± 1.81 ms | 173.75 ± 1.46 ms | frontend runs in file mode |
+
+### Matched tep vs C vs Rust ([v03_compare](benchmarks/v03_compare/README.md))
+
+| Workload | tep µs (allocs) | C µs (allocs) | Rust µs (allocs) |
+| --- | ---: | ---: | ---: |
+| `hashmap` (4,096 ins/get/rem) | 738.43 ± 154.77 (11) | 567.51 ± 87.06 (11) | 495.15 ± 69.54 (12) |
+| `vec_sort_search_dedup` (4,096) | 1,328.13 ± 229.79 (13) | 756.97 ± 201.00 (10) | 267.00 ± 42.67 (12) |
+| `owned_consume` (32,768) | 374.55 ± 91.37 (1) | 115.67 ± 24.60 (1) | 147.32 ± 23.14 (1) |
+| `lazy_chain` (32,768, take 4,096) | 16.94 ± 1.54 (0) | 11.13 ± 3.53 (0) | 73.56 ± 8.74 (0) |
+| `http_parse` (10,000 owned) | 27,366.22 ± 211.67 (230,000) | 2,620.38 ± 735.34 (150,000) | 4,685.10 ± 1,420.59 (150,000) |
+| `http_loopback` (200 reqs) | 12.17 ± 1.04 ms | 8.89 ± 1.06 ms | 8.58 ± 1.07 ms |
+| Compile `jsonfmt --release` | cold 307.04 ± 5.89 ms | — | warm hit 15.97 ± 1.69 ms (19.2x) |
+
+Every difference >10% is analyzed honestly in [v03_compare/README.md](benchmarks/v03_compare/README.md).
+The biggest measured gaps are `http_parse` (10.44x C / 5.84x Rust, 23 vs 15 allocs/req
+due to eager `split()` vectors and `runtime/alloc.inc` growing `0 -> 1 -> 2 -> 4`),
+`vec_sort_search_dedup` (4.97x Rust due to SymMerge rotations vs buffered Timsort/driftsort),
+and `owned_consume` (3.24x C due to checked arithmetic, per-push capacity checks, and cursor tracking).
+Earlier [count](benchmarks/count/README.md) and [abstractions](benchmarks/abstractions/README.md)
+benchmarks remain untouched.
+
+## Remaining limitations
+
+- **Compiler & language (Agents 1–2):** `match` remains statement-only (no
+  `let x = match ...`). `f"..."` interpolation accepts identifiers and direct
+  field accesses, not arbitrary expressions or method calls. Arbitrary
+  specialization, generic trait declarations, generic `Drop`, borrowed closure
+  results, and recursive owners remain restricted. Panic aborts without
+  unwinding. The forward-only oracle still shares AST/type data and MIR
+  lowering with the compiler (not an independent formal proof).
+- **Collections & allocation (Agent 3):** Empty `Vec` growth starts at capacity
+  1 (`0 -> 1 -> 2 -> 4`), causing extra reallocations on small vectors.
+  `HashMap` uses `Slot[K, V]` enum layout (higher constant overhead than
+  SIMD control-byte tables) and lacks SIMD probing; `Vec.sort()` uses in-place
+  SymMerge instead of buffered Timsort/driftsort. Several collection iterators
+  (`keys`, `values`, `TreeMap.iter`, `Deque.iter`, `HashSet.iter`) still
+  return materialized `Vec`s. Hash functions are non-cryptographic (avoid
+  untrusted adversarial keys).
+- **Hosted, networking & FFI (Agents 4–5):** Targets x86-64 Linux/glibc only;
+  TLS relies on runtime `dlopen` of OpenSSL 4.1.1-compatible `libssl.so` /
+  `libcrypto.so`. `http.read_request` still reads headers byte-by-byte via
+  `net.read_headers`, `http.write_response` uses a fixed 10 s write timeout,
+  `http.parse_request` allocates eagerly via `split()`, and there is no HTTP/2,
+  keep-alive pool, or async I/O. No standard `CString`/`CStr` helpers or C
+  function-pointer FFI types exist (`taskapi` passes `ptr.null()` as `*const u8`
+  for `SQLITE_STATIC`). `std.env.get` returns `Result[String, IoError]` rather
+  than `Option[String]`. `std.json` construction still reparses encoded text.
+- **Tooling & apps (Agent 6):** Inline `test` blocks only register in a
+  package's root file (not submodules). Pre-frontend fingerprint caching
+  applies to project builds (not single-file mode). Workspace locks remain
+  per member, with no package registry or feature resolver. `taskapi` is
+  single-threaded blocking HTTP with `Connection: close`.
 
 ## Next implementation tasks
 
-1. Extend compiler/tep_compiler/tests/oracle.rs with independent corrupted
-   MIR fixtures for overlapping ancestor loans, partial initialization and
-   repeated cursor steps. Separate dynamic permission expiry from the shared
-   liveness pass before relaxing any exclusive reborrow rules.
-2. In check/iterate.rs separate adapter identity from tuple representation,
-   track borrowed source regions across stored stages and test skip_while,
-   reverse and nested flattening with early drops. Establish object layout
-   and destruction rules before adding Box[dyn Trait].
-3. In library/alloc/collections.tep compare an arena or inline first bucket
-   against the measured allocator counts. Add entry and lending iteration
-   only with explicit invalidation tests. Add scalable comparison sorting,
-   binary search, deduplication and draining to library/alloc/vec.tep.
-4. Add bounded input and process capture, explicit close/flush error tests
-   and stream traits in library/std and runtime. Improve CLI error statuses.
-   Extend HTTP parsing with strict framing and limits before adding a client.
-5. Extend the read-only graph in tools/tep/src/lsp to retain cross-file
-   source locations and resolve references. Add workspace-wide formatting
-   and marked documentation tests. Preserve the CLI lock and receipt tests.
-6. Repeat both validation sequences on another host, add equivalent C and
-   Rust controls for the new benchmarks and undertake a separate safety
-   review before considering a stable release.
-
-## Session history
-
-The language started from a design handbook. The previous compiler milestone
-implemented the scalar path, ownership, allocation, generic specialization,
-borrowed dispatch, local packages, C interoperability and freestanding links.
-See [CHANGELOG.md](CHANGELOG.md) for that history. This checkpoint builds
-on those components and retains the earlier suites.
+1. Raise initial non-zero `Vec` capacity in `runtime/alloc.inc` (e.g. `4` or
+   `8`), and replace eager `split()` allocations and repeated scans in
+   `std.http.parse_request` with single-pass slice parsing; switch
+   `net.read_headers` / `http.read_request` to buffered reads.
+2. Benchmark a buffered Timsort/driftsort for `Vec.sort()` and a compact
+   metadata array for `HashMap` to close the remaining gap against C and Rust.
+3. Add expression-level `match`, submodule `test` discovery, C function-pointer
+   FFI types, and standard `CString`/`CStr` wrappers (removing the workarounds
+   noted in `examples/apps/taskapi/README.md`).
+4. Extend `http.write_response` to accept `Limits`, add optional keep-alive,
+   and replicate the validation suite on a second host/architecture before
+   considering a stable release candidate.

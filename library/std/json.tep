@@ -10,6 +10,7 @@ struct Node:
 pub struct Value:
     source: String
     nodes: Vec[Node]
+    max_depth: usize
 
 pub struct Error:
     pub line: usize
@@ -20,6 +21,7 @@ struct Reader:
     source: String
     nodes: Vec[Node]
     at: usize
+    max_depth: usize
 
 impl Reader:
     fn peek(&self) -> u8:
@@ -168,6 +170,8 @@ impl Reader:
         let index = self.nodes.len()
         if depth > 64 or index >= 100000:
             return Err(String.from("JSON nesting or node limit exceeded"))
+        if depth > self.max_depth:
+            self.max_depth = depth
         let b = self.peek()
         self.nodes.push(Node(begin=self.at, end=0, after=0, token=b, decoded=String.new()))
         if b == 34:
@@ -198,13 +202,14 @@ impl Reader:
             return Err(String.from("unexpected trailing input"))
         return Ok(())
 
+## Parse a UTF-8 JSON document with strict RFC 8259 syntax and safety limits.
 pub fn parse(text: &str) -> Result[Value, Error]:
     if text.len() > 4194304:
         return Err(Error(line=1, column=1, message=String.from("input exceeds 4 MiB")))
-    var reader = Reader(source=String.from(text), nodes=[], at=0)
+    var reader = Reader(source=String.from(text), nodes=[], at=0, max_depth=0)
     match reader.document():
         case Ok(_):
-            return Ok(Value(source=reader.source, nodes=reader.nodes))
+            return Ok(Value(source=reader.source, nodes=reader.nodes, max_depth=reader.max_depth))
         case Err(reason):
             var line: usize = 1
             var column: usize = 1
@@ -216,6 +221,21 @@ pub fn parse(text: &str) -> Result[Value, Error]:
                 elif bytes[i] < 128 or bytes[i] >= 192:
                     column += 1
             return Err(Error(line=line, column=column, message=reason))
+
+fn compute_max_depth(nodes: &[Node], start: usize, end: usize) -> usize:
+    var max_d: usize = 0
+    var stack: Vec[usize] = []
+    var i = start
+    while i < end:
+        while not stack.is_empty() and i >= stack[stack.len() - 1]:
+            let _ = stack.pop()
+        let d = stack.len()
+        if d > max_d:
+            max_d = d
+        if nodes[i].token == 123 or nodes[i].token == 91:
+            stack.push(nodes[i].after)
+        i += 1
+    return max_d
 
 impl Value:
     fn raw(&self, i: usize) -> &str:
@@ -233,6 +253,26 @@ impl Value:
             i = self.nodes[i + 1].after
         return found
 
+    fn extract_subtree(&self, idx: usize) -> Value:
+        let root = &self.nodes[idx]
+        let base_byte = root.begin
+        let end_node = root.after
+        let raw_slice = self.source.get_range(root.begin..root.end).expect("node boundary")
+        let count = end_node - idx
+        var sub_nodes: Vec[Node] = Vec.with_capacity(count)
+        for j in idx..end_node:
+            let n = &self.nodes[j]
+            sub_nodes.push(Node(
+                begin=n.begin - base_byte,
+                end=n.end - base_byte,
+                after=n.after - idx,
+                token=n.token,
+                decoded=n.decoded.clone(),
+            ))
+        let md = compute_max_depth(&sub_nodes, 0, sub_nodes.len())
+        return Value(source=String.from(raw_slice), nodes=sub_nodes, max_depth=md)
+
+    ## Return the raw JSON slice for object member key, if present.
     pub fn get(&self, key: &str) -> Option[&str]:
         match self.lookup(key):
             case Some(i):
@@ -240,6 +280,7 @@ impl Value:
             case None:
                 return None
 
+    ## Return the decoded string value for object member key, if it is a string.
     pub fn get_str(&self, key: &str) -> Option[&str]:
         match self.lookup(key):
             case Some(i):
@@ -249,6 +290,11 @@ impl Value:
             case None:
                 return None
 
+    ## Extract object member key as an independent Value without re-parsing.
+    pub fn get_value(&self, key: &str) -> Option[Value]:
+        return self.lookup(key).map(|i| self.extract_subtree(i))
+
+    ## Return the raw JSON slice for array element index, if present.
     pub fn at(&self, index: usize) -> Option[&str]:
         if self.nodes[0].token != 91:
             return None
@@ -260,6 +306,49 @@ impl Value:
             i = self.nodes[i].after
             n += 1
         return None
+
+    ## Extract array element index as an independent Value without re-parsing.
+    pub fn at_value(&self, index: usize) -> Option[Value]:
+        if self.nodes[0].token != 91:
+            return None
+        var n: usize = 0
+        var i: usize = 1
+        while i < self.nodes.len():
+            if n == index:
+                return Some(self.extract_subtree(i))
+            i = self.nodes[i].after
+            n += 1
+        return None
+
+    ## Return the number of elements in an array or members in an object (0 for scalars).
+    pub fn len(&self) -> usize:
+        let tok = self.nodes[0].token
+        if tok == 91:
+            var count: usize = 0
+            var i: usize = 1
+            while i < self.nodes.len():
+                i = self.nodes[i].after
+                count += 1
+            return count
+        if tok == 123:
+            var count: usize = 0
+            var i: usize = 1
+            while i < self.nodes.len():
+                i = self.nodes[i + 1].after
+                count += 1
+            return count
+        return 0
+
+    ## Return the decoded member names of an object in source order.
+    pub fn keys(&self) -> Vec[&str]:
+        var out: Vec[&str] = []
+        if self.nodes[0].token != 123:
+            return out
+        var i: usize = 1
+        while i < self.nodes.len():
+            out.push(self.nodes[i].decoded.as_str())
+            i = self.nodes[i + 1].after
+        return out
 
     fn emit(&self, i: usize, depth: usize, pretty: bool, out: &mut String):
         let node = &self.nodes[i]
@@ -296,27 +385,71 @@ impl Value:
         else:
             out.push(']')
 
+    ## Format the value as compact or indented JSON text.
     pub fn format(&self, pretty: bool) -> String:
         var out = String.new()
         self.emit(0, 0, pretty, &mut out)
         return out
 
+    ## Return whether this value is null.
     pub fn is_null(&self) -> bool:
         return self.nodes[0].token == 110
 
+    ## Return whether this value is a boolean.
+    pub fn is_bool(&self) -> bool:
+        let tok = self.nodes[0].token
+        return tok == 116 or tok == 102
+
+    ## Return whether this value is a number.
+    pub fn is_number(&self) -> bool:
+        let tok = self.nodes[0].token
+        return tok == 45 or (tok >= 48 and tok <= 57)
+
+    ## Return whether this value is a string.
+    pub fn is_string(&self) -> bool:
+        return self.nodes[0].token == 34
+
+    ## Return whether this value is an array.
+    pub fn is_array(&self) -> bool:
+        return self.nodes[0].token == 91
+
+    ## Return whether this value is an object.
+    pub fn is_object(&self) -> bool:
+        return self.nodes[0].token == 123
+
+    ## Return the decoded string slice if this value is a string.
     pub fn as_str(&self) -> Option[&str]:
         if self.nodes[0].token == 34:
             return Some(self.nodes[0].decoded.as_str())
         return None
 
+    ## Return the boolean value if this value is true or false.
     pub fn as_bool(&self) -> Option[bool]:
         return self.raw(0).parse_bool()
 
+    ## Parse this value as a finite f64 if it is a JSON number.
     pub fn as_f64(&self) -> Option[f64]:
+        if not self.is_number():
+            return None
         return self.raw(0).parse_f64()
+
+    ## Parse this value as an exact i64 if it is an integer JSON number in range.
+    pub fn as_i64(&self) -> Option[i64]:
+        if not self.is_number():
+            return None
+        return self.raw(0).parse_i64().ok()
+
+    ## Parse this value as an exact u64 if it is a non-negative integer JSON number in range.
+    pub fn as_u64(&self) -> Option[u64]:
+        if not self.is_number():
+            return None
+        return self.raw(0).parse_u64().ok()
 
 fn too_long() -> Error:
     return Error(line=1, column=1, message=String.from("encoded value exceeds 4 MiB"))
+
+fn limit_err() -> Error:
+    return Error(line=1, column=1, message=String.from("JSON nesting or node limit exceeded"))
 
 # Copy runs verbatim. Every escape boundary is an ASCII byte, so slicing
 # cannot cut through a multibyte UTF-8 scalar.
@@ -343,33 +476,173 @@ fn quoted(text: &str, out: &mut String) -> Result[(), Error]:
                 return Err(too_long())
     out.push_str(text.get_range(start..text.len()).expect("string suffix"))
     out.push('"')
+    if out.len() > 4194304:
+        return Err(too_long())
     return Ok(())
 
+## Escape a UTF-8 string into a JSON-quoted literal string.
+pub fn escape_string(text: &str) -> String:
+    let hex = "0123456789abcdef".bytes()
+    let bytes = text.bytes()
+    var out = String.new()
+    out.reserve(text.len() + 2)
+    out.push('"')
+    var start: usize = 0
+    for i in 0..bytes.len():
+        let b = bytes[i]
+        if b < 32 or b == 34 or b == 92:
+            out.push_str(text.get_range(start..i).expect("ASCII escape"))
+            if b == 34 or b == 92:
+                out.push('\\')
+                out.push(char.from_u32(u32.from(b)).expect("ASCII"))
+            elif b == 10:
+                out.push_str("\\n")
+            elif b == 13:
+                out.push_str("\\r")
+            elif b == 9:
+                out.push_str("\\t")
+            else:
+                out.push_str("\\u00")
+                out.push(char.from_u32(u32.from(hex[usize.from(b / 16)])).expect("hex digit"))
+                out.push(char.from_u32(u32.from(hex[usize.from(b % 16)])).expect("hex digit"))
+            start = i + 1
+    out.push_str(text.get_range(start..text.len()).expect("string suffix"))
+    out.push('"')
+    return out
+
+fn scalar_value(source: String, token: u8, decoded: String) -> Value:
+    let n = source.len()
+    return Value(
+        source=source,
+        nodes=[Node(begin=0, end=n, after=1, token=token, decoded=decoded)],
+        max_depth=0,
+    )
+
+## Construct a JSON null Value.
+pub fn null() -> Value:
+    return scalar_value(String.from("null"), 110, String.new())
+
+## Construct a JSON boolean Value.
+pub fn boolean(value: bool) -> Value:
+    if value:
+        return scalar_value(String.from("true"), 116, String.new())
+    return scalar_value(String.from("false"), 102, String.new())
+
+## Construct a JSON integer Value preserving exact i64 precision.
+pub fn int(value: i64) -> Value:
+    let s = f"{value}"
+    let tok = s.bytes()[0]
+    return scalar_value(s, tok, String.new())
+
+## Construct a JSON floating-point Value, rejecting NaN and Infinity.
+pub fn number(value: f64) -> Result[Value, Error]:
+    if value != value or value == 1.0 / 0.0 or value == -1.0 / 0.0:
+        return Err(Error(line=1, column=1, message=String.from("number outside finite f64 range")))
+    let s = f"{value}"
+    let tok = s.bytes()[0]
+    return Ok(scalar_value(s, tok, String.new()))
+
+## Construct a JSON string Value directly without re-parsing.
 pub fn string(text: &str) -> Result[Value, Error]:
     var out = String.new()
     quoted(text, &mut out)?
-    return parse(&out)
+    return Ok(scalar_value(out, 34, String.from(text)))
 
+fn append_subtree(item: &Value, out_source: &mut String, out_nodes: &mut Vec[Node]) -> Result[(), Error]:
+    if out_nodes.len() + item.nodes.len() > 100000:
+        return Err(limit_err())
+    if item.source.len() > 4194304 or out_source.len() > 4194304 - item.source.len():
+        return Err(too_long())
+    let base_byte = out_source.len()
+    let base_node = out_nodes.len()
+    out_source.push_str(&item.source)
+    for j in 0..item.nodes.len():
+        let n = &item.nodes[j]
+        out_nodes.push(Node(
+            begin=n.begin + base_byte,
+            end=n.end + base_byte,
+            after=n.after + base_node,
+            token=n.token,
+            decoded=n.decoded.clone(),
+        ))
+    return Ok(())
+
+## Construct a JSON array directly in O(n) time while enforcing size, depth, and node limits.
 pub fn array(items: &[Value]) -> Result[Value, Error]:
-    var out = String.from("[")
+    var total_bytes: usize = 2
+    var total_nodes: usize = 1
+    var max_child_depth: usize = 0
     for i in 0..items.len():
-        if i != 0:
-            out.push(',')
-        out.push_str(items[i].raw(0))
-        if out.len() > 4194304:
+        if i > 0:
+            total_bytes += 1
+        let item = &items[i]
+        if item.max_depth + 1 > 64:
+            return Err(limit_err())
+        if item.max_depth > max_child_depth:
+            max_child_depth = item.max_depth
+        if item.nodes.len() > 100000 or total_nodes > 100000 - item.nodes.len():
+            return Err(limit_err())
+        if item.source.len() > 4194304 or total_bytes > 4194304 - item.source.len():
             return Err(too_long())
-    out.push(']')
-    return parse(&out)
+        total_nodes += item.nodes.len()
+        total_bytes += item.source.len()
+    var out_source = String.new()
+    out_source.reserve(total_bytes)
+    var out_nodes: Vec[Node] = Vec.with_capacity(total_nodes)
+    out_nodes.push(Node(begin=0, end=0, after=0, token=91, decoded=String.new()))
+    out_source.push('[')
+    for i in 0..items.len():
+        if i > 0:
+            out_source.push(',')
+        append_subtree(&items[i], &mut out_source, &mut out_nodes)?
+    out_source.push(']')
+    out_nodes[0].end = out_source.len()
+    let after = out_nodes.len()
+    out_nodes[0].after = after
+    var md: usize = 0
+    if not items.is_empty():
+        md = max_child_depth + 1
+    return Ok(Value(source=out_source, nodes=out_nodes, max_depth=md))
 
+## Construct a JSON object directly in O(n) time while enforcing size, depth, and node limits.
 pub fn object(entries: &[(String, Value)]) -> Result[Value, Error]:
-    var out = String.from("{")
+    var out_source = String.from("{")
+    var out_nodes: Vec[Node] = [Node(begin=0, end=0, after=0, token=123, decoded=String.new())]
+    var max_child_depth: usize = 0
     for i in 0..entries.len():
-        if i != 0:
-            out.push(',')
-        quoted(&entries[i].0, &mut out)?
-        out.push(':')
-        out.push_str(entries[i].1.raw(0))
-        if out.len() > 4194304:
+        let val = &entries[i].1
+        if val.max_depth + 1 > 64:
+            return Err(limit_err())
+        if val.max_depth > max_child_depth:
+            max_child_depth = val.max_depth
+        if out_nodes.len() + 1 > 100000:
+            return Err(limit_err())
+        if i > 0:
+            out_source.push(',')
+        if out_source.len() >= 4194304:
             return Err(too_long())
-    out.push('}')
-    return parse(&out)
+        let key_begin = out_source.len()
+        quoted(&entries[i].0, &mut out_source)?
+        let key_end = out_source.len()
+        if out_source.len() >= 4194304:
+            return Err(too_long())
+        let key_after = out_nodes.len() + 1
+        out_nodes.push(Node(
+            begin=key_begin,
+            end=key_end,
+            after=key_after,
+            token=34,
+            decoded=entries[i].0.clone(),
+        ))
+        out_source.push(':')
+        append_subtree(val, &mut out_source, &mut out_nodes)?
+    if out_source.len() >= 4194304:
+        return Err(too_long())
+    out_source.push('}')
+    out_nodes[0].end = out_source.len()
+    let after = out_nodes.len()
+    out_nodes[0].after = after
+    var md: usize = 0
+    if not entries.is_empty():
+        md = max_child_depth + 1
+    return Ok(Value(source=out_source, nodes=out_nodes, max_depth=md))

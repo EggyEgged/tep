@@ -1,4 +1,4 @@
-## Blocking TCP and UDP. Each socket has one owner and a private descriptor.
+## Blocking TCP and UDP sockets. Each socket has one owner and closes at most once.
 pub struct TcpListener:
     fd: u64
 
@@ -9,12 +9,18 @@ pub struct UdpSocket:
     fd: u64
 
 fn release(fd: u64):
+    if fd == u64.MAX:
+        return
     # A failed close must not be retried on a potentially reused descriptor.
     match host.close(fd):
         case Err(error):
             eprint(error)
         case Ok(_):
             pass
+
+## Monotonic clock timestamp in milliseconds, used for socket and HTTP deadlines.
+pub fn monotonic_ms() -> Result[u64, IoError]:
+    return host.now_ms()
 
 impl Drop for TcpListener:
     fn drop(&mut self):
@@ -29,49 +35,155 @@ impl Drop for UdpSocket:
         release(self.fd)
 
 impl TcpListener:
+    ## Bind a TCP listener with SO_REUSEADDR and a listen backlog of 128.
     pub fn bind(address: &str, port: u64) -> Result[TcpListener, IoError]:
         return Ok(TcpListener(fd=host.listen(address, port)?))
 
+    ## Return the bound local port.
     pub fn local_port(&self) -> Result[u64, IoError]:
         return host.port(self.fd)
 
+    ## Return the bound local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return host.local_addr(self.fd)
+
+    ## Accept an incoming TCP connection.
     pub fn accept(&self) -> Result[TcpStream, IoError]:
         return Ok(TcpStream(fd=host.accept(self.fd)?))
 
+    ## Set accept timeout in milliseconds. A value of 0 disables the timeout.
     pub fn set_timeout(&self, millis: u64) -> Result[(), IoError]:
         return host.timeout(self.fd, millis)
 
+    ## Close the listener explicitly, surfacing any close error.
+    pub fn close(self) -> Result[(), IoError]:
+        var listener = self
+        let fd = listener.fd
+        listener.fd = u64.MAX
+        if fd == u64.MAX:
+            return Ok(())
+        return host.close(fd)
+
 impl TcpStream:
+    ## Open a blocking TCP connection to `address:port`.
     pub fn connect(address: &str, port: u64) -> Result[TcpStream, IoError]:
         return Ok(TcpStream(fd=host.connect(address, port)?))
 
+    ## Open a TCP connection using a nonblocking connect bounded by `millis`.
+    ## A value of 0 disables the connect timeout.
+    pub fn connect_timeout(address: &str, port: u64, millis: u64) -> Result[TcpStream, IoError]:
+        return Ok(TcpStream(fd=host.connect_timeout(address, port, millis)?))
+
+    ## Set both read and write timeouts in milliseconds (0 disables timeouts).
     pub fn set_timeout(&self, millis: u64) -> Result[(), IoError]:
         return host.timeout(self.fd, millis)
 
-    pub fn write_all(&mut self, data: &[u8]) -> Result[(), IoError]:
-        return host.send(self.fd, data)
+    ## Set the socket read timeout in milliseconds (0 disables timeout).
+    pub fn set_read_timeout(&self, millis: u64) -> Result[(), IoError]:
+        return host.read_timeout(self.fd, millis)
 
-    pub fn read(&mut self, limit: usize) -> Result[Vec[u8], IoError]:
-        return host.receive(self.fd, limit)
+    ## Set the socket write timeout in milliseconds (0 disables timeout).
+    pub fn set_write_timeout(&self, millis: u64) -> Result[(), IoError]:
+        return host.write_timeout(self.fd, millis)
 
-    pub fn read_headers(&mut self, limit: usize) -> Result[String, IoError]:
-        return host.headers(self.fd, limit)
+    ## Enable or disable TCP_NODELAY (Nagle's algorithm).
+    pub fn set_nodelay(&self, enabled: bool) -> Result[(), IoError]:
+        var flag: u64 = 0
+        if enabled:
+            flag = 1
+        return host.nodelay(self.fd, flag)
 
-    pub fn shutdown(&mut self) -> Result[(), IoError]:
-        return host.shutdown(self.fd)
-
-impl UdpSocket:
-    pub fn bind(address: &str, port: u64) -> Result[UdpSocket, IoError]:
-        return Ok(UdpSocket(fd=host.udp(address, port)?))
-
+    ## Return the bound local port.
     pub fn local_port(&self) -> Result[u64, IoError]:
         return host.port(self.fd)
 
+    ## Return the local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return host.local_addr(self.fd)
+
+    ## Return the remote peer socket address as `ip:port` or `[ipv6]:port`.
+    pub fn peer_addr(&self) -> Result[String, IoError]:
+        return host.peer_addr(self.fd)
+
+    ## Write all bytes in `data` to the stream without raising SIGPIPE.
+    pub fn write_all(&mut self, data: &[u8]) -> Result[(), IoError]:
+        return host.send(self.fd, data)
+
+    ## Read up to `limit` bytes from the stream; an empty Vec signals EOF.
+    pub fn read(&mut self, limit: usize) -> Result[Vec[u8], IoError]:
+        return host.receive(self.fd, limit)
+
+    ## Read HTTP headers up to `\r\n\r\n` without consuming trailing body bytes.
+    pub fn read_headers(&mut self, limit: usize) -> Result[String, IoError]:
+        return host.headers(self.fd, limit)
+
+    ## Read HTTP headers up to `\r\n\r\n` with a total monotonic deadline in milliseconds.
+    pub fn read_headers_timeout(&mut self, limit: usize, millis: u64) -> Result[String, IoError]:
+        return host.headers_timeout(self.fd, limit, millis)
+
+    ## Shut down both directions of the TCP stream.
+    pub fn shutdown(&mut self) -> Result[(), IoError]:
+        return host.shutdown(self.fd)
+
+    ## Shut down the read half of the TCP stream.
+    pub fn shutdown_read(&mut self) -> Result[(), IoError]:
+        return host.shutdown_how(self.fd, 0)
+
+    ## Shut down the write half of the TCP stream.
+    pub fn shutdown_write(&mut self) -> Result[(), IoError]:
+        return host.shutdown_how(self.fd, 1)
+
+    ## Close the stream explicitly, surfacing any close error.
+    pub fn close(self) -> Result[(), IoError]:
+        var stream = self
+        let fd = stream.fd
+        stream.fd = u64.MAX
+        if fd == u64.MAX:
+            return Ok(())
+        return host.close(fd)
+
+impl UdpSocket:
+    ## Bind a UDP socket to `address:port`.
+    pub fn bind(address: &str, port: u64) -> Result[UdpSocket, IoError]:
+        return Ok(UdpSocket(fd=host.udp(address, port)?))
+
+    ## Return the bound local port.
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return host.port(self.fd)
+
+    ## Return the bound local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return host.local_addr(self.fd)
+
+    ## Set receive and send timeouts in milliseconds (0 disables timeouts).
     pub fn set_timeout(&self, millis: u64) -> Result[(), IoError]:
         return host.timeout(self.fd, millis)
 
+    ## Set the receive timeout in milliseconds (0 disables timeout).
+    pub fn set_read_timeout(&self, millis: u64) -> Result[(), IoError]:
+        return host.read_timeout(self.fd, millis)
+
+    ## Set the send timeout in milliseconds (0 disables timeout).
+    pub fn set_write_timeout(&self, millis: u64) -> Result[(), IoError]:
+        return host.write_timeout(self.fd, millis)
+
+    ## Send a UDP datagram to `address:port`.
     pub fn send_to(&self, data: &[u8], address: &str, port: u64) -> Result[(), IoError]:
         return host.send_to(self.fd, data, address, port)
 
+    ## Receive a single UDP datagram up to `limit` bytes (errors if truncated).
     pub fn receive(&self, limit: usize) -> Result[Vec[u8], IoError]:
         return host.datagram(self.fd, limit)
+
+    ## Receive a single UDP datagram along with the sender `(bytes, addr, port)`.
+    pub fn receive_from(&mut self, limit: usize) -> Result[(Vec[u8], String, u64), IoError]:
+        return host.datagram_from(self.fd, limit)
+
+    ## Close the UDP socket explicitly, surfacing any close error.
+    pub fn close(self) -> Result[(), IoError]:
+        var socket = self
+        let fd = socket.fd
+        socket.fd = u64.MAX
+        if fd == u64.MAX:
+            return Ok(())
+        return host.close(fd)

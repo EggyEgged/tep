@@ -4,7 +4,7 @@ Build the driver from the repository root with `cargo build --release --locked`
 and run `export PATH="$PWD/target/release:$PATH"` in the same shell.
 The examples target hosted x86-64 Linux. Each directory contains its own
 manifest, lockfile, main function and inline tests. The parent [virtual
-workspace](tep.toml) can drive all eight packages.
+workspace](tep.toml) can drive all nine packages.
 
 ```sh
 cd examples/apps
@@ -44,3 +44,12 @@ Clang and LLVM opt. It leaves the user's task list untouched.
 - [Conway’s Game of Life](life/README.md) — Display a moving glider over 24 generations on a 12 × 12 toroidal grid.
 
 - [Loopback HTTP server](server/README.md) — Serve one HTTP/1.1 request on an ephemeral 127.0.0.1 port.
+
+- [Task API (SQLite REST service)](taskapi/README.md) — Full CRUD REST API backed by `libsqlite3` via `@link("sqlite3")`, structured JSON logs, layered config, and 44 end-to-end HTTP/SQLite/restart checks.
+
+  ```sh
+  tep run -p taskapi --frozen -- --db tasks.db --port 8080
+  python3 taskapi/integration_test.py
+  ```
+
+  When linking sanitized `taskapi` binaries manually or via `scripts/apps.py --sanitize`, include `-lsqlite3`.

@@ -1,0 +1,52 @@
+trait Shape:
+    fn area(&self) -> f64
+    fn tag_len(&self, prefix: &str) -> usize
+
+struct Rect:
+    id: i32
+    w: f64
+    h: f64
+
+impl Drop for Rect:
+    fn drop(&mut self):
+        print(self.id)
+
+impl Shape for Rect:
+    fn area(&self) -> f64:
+        return self.w * self.h
+    fn tag_len(&self, prefix: &str) -> usize:
+        return prefix.len() + 1
+
+struct Square:
+    id: i32
+    side: f64
+
+impl Drop for Square:
+    fn drop(&mut self):
+        print(self.id)
+
+impl Shape for Square:
+    fn area(&self) -> f64:
+        return self.side * self.side
+    fn tag_len(&self, prefix: &str) -> usize:
+        return prefix.len() + 2
+
+fn show(s: &dyn Shape):
+    print(s.area())
+    print(s.tag_len("ok"))
+
+fn main():
+    let first: Box[dyn Shape] = Box.new(Rect(id=101, w=3.0, h=4.0))
+    let second: Box[dyn Shape] = Box.new(Square(id=102, side=5.0))
+    show(&first)
+    var items: Vec[Box[dyn Shape]] = []
+    items.push(first)
+    items.push(second)
+    for item in items.iter():
+        print(item.area())
+    let extra: Box[dyn Shape] = Box.new(Rect(id=103, w=2.0, h=2.5))
+    items.push(extra)
+    let popped = items.pop().expect("third")
+    print(popped.area())
+    drop(popped)
+    drop(items)

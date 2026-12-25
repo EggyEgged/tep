@@ -77,6 +77,39 @@ impl Emitter<'_> {
     fn drop_contents(&mut self, t: &Ty) {
         let world = &self.program.world;
         let ty = self.ty(t);
+        if let Ty::Adt(name, args) = t
+            && name == "Box"
+            && matches!(args.first(), Some(Ty::Dyn(_)))
+        {
+            let pair = self.reg(format!("load {ty}, ptr %self"));
+            let data = self.reg(format!("extractvalue {ty} {pair}, 0"));
+            let vtable = self.reg(format!("extractvalue {ty} {pair}, 1"));
+            let drop_fn = self.reg(format!("load ptr, ptr {vtable}"));
+            self.line(format!("  call void {drop_fn}(ptr {data})"));
+            self.declare("void @tep_rt_free(ptr)");
+            self.line(format!("  call void @tep_rt_free(ptr {data})"));
+            return;
+        }
+        if let Ty::Adt(name, args) = t
+            && name == "VecIntoIter"
+        {
+            let cursor = self.reg(format!("load {ty}, ptr %self"));
+            let data = self.reg(format!("extractvalue {ty} {cursor}, 0"));
+            let start = self.reg(format!("extractvalue {ty} {cursor}, 1"));
+            let end = self.reg(format!("extractvalue {ty} {cursor}, 2"));
+            let elem = &args[0];
+            if world.needs_drop(elem) {
+                let rest = self.reg(format!("sub i64 {end}, {start}"));
+                let suffix = self.reg(format!(
+                    "getelementptr {}, ptr {data}, i64 {start}",
+                    self.ty(elem)
+                ));
+                self.drop_sequence(elem, &suffix, &rest);
+            }
+            self.declare("void @tep_rt_free(ptr)");
+            self.line(format!("  call void @tep_rt_free(ptr {data})"));
+            return;
+        }
         if t.is_buffer() || t.is_adt("Box") {
             let data = self.reg("load ptr, ptr %self");
             if let Some(elem) = t.sequence_item() {

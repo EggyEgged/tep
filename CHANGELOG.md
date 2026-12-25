@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### 0.3.0-dev.2 · compiler hardening and feature completion
+
+- Hardened the interpreter into an independent forward-only dynamic permission
+  oracle (`interpreter/loans.rs`), decoupled from static liveness.
+- Added `ImplDef` coherence checking, nested named regions and `impl` lifetimes,
+  owned `Box[dyn Trait]` with unified vtable slot-0 drop, and multi-level C
+  raw-pointer FFI validation (supporting `*mut *mut T` up to depth 16).
+- Added nominal `VecIntoIter[T]`, escaping iterator adapters, `HashMap` flat
+  open addressing with backward-shift deletion and `Entry` API (746x fewer
+  allocations: 8,213 -> 11 for 4,096 keys), and `Vec` iterative merge sort
+  (SymMerge), introsort, `binary_search`, `partition_point`, `dedup`, and `drain`.
+- Added pure-tep Gregorian/ISO 8601 `Date`/`Time`/`DateTime`/`Timestamp`/`UtcOffset`
+  in `std.time`, `pipe2`/`poll` bounded process capture and `Child` handles in
+  `std.process`, expanded `std.fs`/`std.io`/`std.path`/`std.math`/`std.random`/
+  `std.json`, strict streaming HTTP/1.1 with router and client, and lazy OpenSSL
+  4.1.1 `dlopen`/`dlsym` TLS 1.2+ in `std.tls`.
+- Added a receipted pre-frontend BLAKE3 incremental cache (`tools/tep/src/cache.rs`),
+  cross-package LSP index/references/rename/workspace symbols, submodule docs
+  with source links, workspace doc index, and `tep test --doc`.
+- Added the 9th application package ([taskapi](examples/apps/taskapi/README.md),
+  SQLite REST API via `@link("sqlite3")`), wired it into `scripts/apps.py` for
+  both `--release` and `--sanitize`, added five standalone examples
+  (`box_dyn`, `datetime`, `iterators_escaping`, `map_entry`, `vec_algos`), and
+  added matched C/Rust/tep benchmarks in [v03_compare](benchmarks/v03_compare/README.md).
+  Release gates remain open.
+
 ### 0.3.0-dev.1 · native application development
 
 - Track projected liveness, nested named regions and projected interpreter

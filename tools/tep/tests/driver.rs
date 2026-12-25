@@ -163,3 +163,102 @@ fn configurable_width_and_public_documentation_lint() {
     fs::write(&file, format!("## Add three integers.\n{text}")).unwrap();
     assert!(lint().status.success());
 }
+
+#[test]
+fn lint_extended_missing_docs_and_local_lints() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib.tep");
+    fs::write(
+        &lib,
+        "## Struct doc.\npub struct Boxed:\n    pub value: i32\n\n## Enum doc.\npub enum Mode:\n    On\n\n## Trait doc.\npub trait Show:\n    fn show(&self) -> i32\n\npub unsafe fn danger():\n    pass\n",
+    )
+    .unwrap();
+    let missing = tep()
+        .args(["lint", "--lib", "--missing-docs", "--deny-warnings"])
+        .arg(&lib)
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("value"), "{stderr}");
+    assert!(stderr.contains("On"), "{stderr}");
+    assert!(stderr.contains("show"), "{stderr}");
+    assert!(stderr.contains("danger"), "{stderr}");
+
+    let app = dir.path().join("app.tep");
+    fs::write(
+        &app,
+        "import std.time\nfn main():\n    let unused = 1\n    var stay = 2\n    print(stay)\n",
+    )
+    .unwrap();
+    let lint_out = tep()
+        .args(["lint", "--deny-warnings"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert_eq!(lint_out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&lint_out.stderr);
+    assert!(stderr.contains("W0903"), "{stderr}");
+    assert!(stderr.contains("W0904"), "{stderr}");
+    assert!(stderr.contains("W0905"), "{stderr}");
+
+    fs::write(
+        &app,
+        "fn main():\n    let _unused = 1\n    let stay = 2\n    print(stay)\n",
+    )
+    .unwrap();
+    assert!(
+        tep()
+            .args(["lint", "--deny-warnings"])
+            .arg(&app)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn test_harness_links_native_libraries() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let c = root.join("answer.c");
+    fs::write(&c, "int answer_num(void) { return 42; }").unwrap();
+    assert!(
+        Command::new("gcc")
+            .arg("-c")
+            .arg(&c)
+            .arg("-o")
+            .arg(root.join("answer.o"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("ar")
+            .args(["rcs"])
+            .arg(root.join("libanswer.a"))
+            .arg(root.join("answer.o"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let src = root.join("linked.tep");
+    fs::write(
+        &src,
+        "@link(\"answer\")\nextern \"C\" fn answer_num() -> i32\ntest \"linked\":\n    unsafe:\n        assert(answer_num() == 42)\n",
+    )
+    .unwrap();
+    let out = tep()
+        .env("LIBRARY_PATH", root)
+        .arg("test")
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"1 passed, 0 failed\n");
+}

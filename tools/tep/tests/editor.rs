@@ -174,3 +174,177 @@ fn loose_buffer_uses_bundled_library_types() {
     assert_eq!(replies[1]["params"]["diagnostics"], json!([]));
     assert_eq!(replies[2]["params"]["diagnostics"][0]["code"], "E0301");
 }
+
+#[test]
+fn cross_package_navigation_hover_references_workspace_symbols_and_dot_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("my workspace");
+    let shared = root.join("shared");
+    let app = root.join("app");
+    std::fs::create_dir_all(shared.join("src")).unwrap();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(
+        root.join("tep.toml"),
+        "[workspace]\nmembers = ['shared', 'app']\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shared.join("tep.toml"),
+        "[package]\nname = 'shared'\nversion = '1.0.0'\nedition = '1'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("tep.toml"),
+        "[package]\nname = 'app'\nversion = '1.0.0'\nedition = '1'\n[dependencies]\ncommon = { path = '../shared', version = '1' }\n",
+    )
+    .unwrap();
+    let lib_src = "## A labeled counter.\npub struct Counter:\n    ## Current count value.\n    pub count: i32\n\n## Displayable label contract.\npub trait Label:\n    fn label(&self) -> i32\n\nimpl Counter:\n    ## Build a new counter.\n    pub fn new(start: i32) -> Counter:\n        return Counter(count=start)\n\n    ## Return incremented count.\n    pub fn next(&self) -> i32:\n        return self.count + 1\n\nimpl Label for Counter:\n    fn label(&self) -> i32:\n        return self.count\n\n## Greet a caller.\npub fn greet(x: i32) -> i32:\n    return x + 1\n";
+    let main_src = "import common\nfn main() -> i32:\n    let c = common.Counter.new(4)\n    let _a = c.count\n    let _b = c.next()\n    return common.greet(1)\n";
+    let lib_path = shared.join("src/lib.tep");
+    let main_path = app.join("src/main.tep");
+    std::fs::write(&lib_path, lib_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+    let lib_canon = lib_path.canonicalize().unwrap();
+    let main_canon = main_path.canonicalize().unwrap();
+    let lib_uri = format!("file://{}", lib_canon.display()).replace(' ', "%20");
+    let main_uri = format!("file://{}", main_canon.display()).replace(' ', "%20");
+
+    let replies = rpc(&[
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main_uri,"version":1,"text":main_src}}}),
+        // 2: goto-def on `common.greet`
+        json!({"id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":main_uri},"position":{"line":5,"character":20}}}),
+        // 3: goto-def on `import common`
+        json!({"id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":main_uri},"position":{"line":0,"character":10}}}),
+        // 4: goto-def on `c.count`
+        json!({"id":4,"method":"textDocument/definition","params":{"textDocument":{"uri":main_uri},"position":{"line":3,"character":17}}}),
+        // 5: goto-def on local `c`
+        json!({"id":5,"method":"textDocument/definition","params":{"textDocument":{"uri":main_uri},"position":{"line":3,"character":13}}}),
+        // 6: hover on `common.greet`
+        json!({"id":6,"method":"textDocument/hover","params":{"textDocument":{"uri":main_uri},"position":{"line":5,"character":20}}}),
+        // 7: hover on local `c`
+        json!({"id":7,"method":"textDocument/hover","params":{"textDocument":{"uri":main_uri},"position":{"line":3,"character":13}}}),
+        // 8: hover on field `c.count`
+        json!({"id":8,"method":"textDocument/hover","params":{"textDocument":{"uri":main_uri},"position":{"line":3,"character":17}}}),
+        // 9: hover on method `c.next`
+        json!({"id":9,"method":"textDocument/hover","params":{"textDocument":{"uri":main_uri},"position":{"line":4,"character":17}}}),
+        // 10: references on `common.greet` including decl
+        json!({"id":10,"method":"textDocument/references","params":{"textDocument":{"uri":main_uri},"position":{"line":5,"character":20},"context":{"includeDeclaration":true}}}),
+        // 11: references on `common.greet` excluding decl
+        json!({"id":11,"method":"textDocument/references","params":{"textDocument":{"uri":main_uri},"position":{"line":5,"character":20},"context":{"includeDeclaration":false}}}),
+        // 12: workspace/symbol for "Counter"
+        json!({"id":12,"method":"workspace/symbol","params":{"query":"Counter"}}),
+        // 13: dot completion on `common.`
+        json!({"id":13,"method":"textDocument/completion","params":{"textDocument":{"uri":main_uri},"position":{"line":5,"character":18}}}),
+        // 14: dot completion on `c.`
+        json!({"id":14,"method":"textDocument/completion","params":{"textDocument":{"uri":main_uri},"position":{"line":3,"character":15}}}),
+        // Open shared lib for hierarchical documentSymbol check.
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":lib_uri,"version":1,"text":lib_src}}}),
+        // 15: hierarchical documentSymbol on `shared/src/lib.tep`
+        json!({"id":15,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":lib_uri}}}),
+        json!({"id":16,"method":"shutdown"}),
+        json!({"method":"exit"}),
+    ]);
+
+    let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
+
+    // Cross-package goto-def uses percent-encoded file:// URI.
+    let greet_def = &by_id(2)["result"];
+    assert_eq!(greet_def["uri"], lib_uri, "{greet_def}");
+    assert_eq!(greet_def["range"]["start"]["line"], 23, "{greet_def}");
+
+    let import_def = &by_id(3)["result"];
+    assert_eq!(import_def["uri"], lib_uri, "{import_def}");
+
+    let field_def = &by_id(4)["result"];
+    assert_eq!(field_def["uri"], lib_uri, "{field_def}");
+    assert_eq!(field_def["range"]["start"]["line"], 3, "{field_def}");
+
+    let local_def = &by_id(5)["result"];
+    assert_eq!(local_def["uri"], main_uri, "{local_def}");
+    assert_eq!(local_def["range"]["start"]["line"], 2, "{local_def}");
+
+    assert!(
+        by_id(6)["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Greet a caller")
+    );
+    assert!(
+        by_id(7)["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Counter")
+    );
+    let field_hover = by_id(8)["result"]["contents"]["value"].as_str().unwrap();
+    assert!(
+        field_hover.contains("i32") && field_hover.contains("Current count value"),
+        "{field_hover}"
+    );
+    assert!(
+        by_id(9)["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Return incremented count")
+    );
+
+    let refs_all = by_id(10)["result"].as_array().unwrap();
+    assert_eq!(refs_all.len(), 2, "{refs_all:?}");
+    assert!(refs_all.iter().any(|r| r["uri"] == lib_uri));
+    assert!(refs_all.iter().any(|r| r["uri"] == main_uri));
+
+    let refs_no_decl = by_id(11)["result"].as_array().unwrap();
+    assert_eq!(refs_no_decl.len(), 1, "{refs_no_decl:?}");
+    assert_eq!(refs_no_decl[0]["uri"], main_uri);
+
+    let ws_syms = by_id(12)["result"].as_array().unwrap();
+    assert!(
+        ws_syms
+            .iter()
+            .any(|s| s["name"] == "Counter" && s["location"]["uri"] == lib_uri),
+        "{ws_syms:?}"
+    );
+
+    let mod_comp = by_id(13)["result"].as_array().unwrap();
+    for expected in ["Counter", "Label", "greet"] {
+        assert!(
+            mod_comp.iter().any(|c| c["label"] == expected),
+            "missing {expected} in {mod_comp:?}"
+        );
+    }
+
+    let val_comp = by_id(14)["result"].as_array().unwrap();
+    for expected in ["count", "next", "label"] {
+        assert!(
+            val_comp.iter().any(|c| c["label"] == expected),
+            "missing {expected} in {val_comp:?}"
+        );
+    }
+
+    let doc_syms = by_id(15)["result"].as_array().unwrap();
+    let counter = doc_syms.iter().find(|s| s["name"] == "Counter").unwrap();
+    let children = counter["children"].as_array().unwrap();
+    assert!(children.iter().any(|c| c["name"] == "count"));
+    assert!(children.iter().any(|c| c["name"] == "new"));
+    assert!(children.iter().any(|c| c["name"] == "next"));
+    let trait_impl = doc_syms
+        .iter()
+        .find(|s| {
+            s["name"]
+                .as_str()
+                .unwrap()
+                .contains("impl Label for Counter")
+        })
+        .unwrap();
+    assert!(
+        trait_impl["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "label")
+    );
+
+    assert!(!root.join("tep.lock").exists());
+    assert!(!shared.join("tep.lock").exists());
+    assert!(!app.join("tep.lock").exists());
+}

@@ -22,7 +22,7 @@ fn main():
 
 This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
 
-**Status · Experimental compiler 0.3.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+**Status · Experimental compiler 0.3.0-dev.2, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
 
 ## Build and run
 
@@ -51,11 +51,17 @@ the [byte benchmark](benchmarks/count/README.md), and the core-only link example
 ## Try the 0.3 development build
 
 Build the driver and set PATH as above. Try a standalone program or run
-one of the [eight application packages](examples/apps/README.md).
+one of the [nine application packages](examples/apps/README.md) (including
+the SQLite-backed [taskapi](examples/apps/taskapi/README.md) REST service).
 
 ```sh
 tep run examples/collections.tep
 tep run examples/ordered.tep
+tep run examples/box_dyn.tep
+tep run examples/map_entry.tep
+tep run examples/vec_algos.tep
+tep run examples/iterators_escaping.tep
+tep run examples/datetime.tep
 tep interpret examples/stored.tep
 (cd examples/apps && tep test --frozen)
 printf '3.5*(2+4)\nquit\n' | tep run --manifest-path examples/apps/tep.toml -p calc --frozen
@@ -66,9 +72,10 @@ Explore [collections](docs/systems/collections.md), [text](docs/systems/text.md)
 [math, random values and clocks](docs/systems/numerics.md),
 [files, streams and child processes](docs/systems/hosted.md),
 [JSON and CSV](docs/systems/structured.md) and
-[loopback networking](docs/systems/networking.md). The hosted OS interfaces
-require native execution. See [owned traversal](benchmarks/owned/README.md)
-and [library workloads](benchmarks/library/README.md) for local measurements.
+[networking, HTTP and TLS](docs/systems/networking.md). The hosted OS interfaces
+require native execution. See [owned traversal](benchmarks/owned/README.md),
+[library workloads](benchmarks/library/README.md) and matched
+[C/Rust/tep comparisons](benchmarks/v03_compare/README.md) for local measurements.
 
 ## Explore the language
 
@@ -80,9 +87,9 @@ program. Explore these standalone examples next.
 | --- | --- |
 | Keep two borrows independent | [Slice splitting](examples/split.tep), [mixed lifetimes](examples/regions.tep), [generic fields](examples/borrowed_generics.tep) |
 | Specialize a method or use an associated type | [Pair](examples/impl.tep), [Source](examples/associated.tep) |
-| Choose a callable | [Pointers](examples/functions.tep), [inferred closures](examples/closures.tep), [mutable and move captures](examples/capture.tep), [borrowed trait objects](examples/dispatch.tep) |
-| Traverse a collection | [Custom iterators](examples/iterator.tep), [adapter chains](examples/chains.tep), [zip and chain](examples/paired.tep) |
-| Work with owned values | [Option and Result](examples/functional.tep), [fallible growth](examples/growth.tep), [UTF-8 splitting](examples/text.tep) |
+| Choose a callable | [Pointers](examples/functions.tep), [inferred closures](examples/closures.tep), [mutable and move captures](examples/capture.tep), [borrowed trait objects](examples/dispatch.tep), [owned `Box[dyn Trait]`](examples/box_dyn.tep) |
+| Traverse a collection | [Custom iterators](examples/iterator.tep), [adapter chains](examples/chains.tep), [zip and chain](examples/paired.tep), [escaping iterators](examples/iterators_escaping.tep) |
+| Work with owned values | [Option and Result](examples/functional.tep), [fallible growth](examples/growth.tep), [UTF-8 splitting](examples/text.tep), [map entries](examples/map_entry.tep), [vector algorithms](examples/vec_algos.tep), [ISO 8601 dates and times](examples/datetime.tep) |
 
 The [abstraction benchmarks](benchmarks/abstractions/README.md) include
 allocation counts and assembly observations. Check the [supported subset

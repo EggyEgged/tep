@@ -1,3 +1,472 @@
+impl Eq for i32:
+    fn equals(&self, other: &i32) -> bool:
+        return *self == *other
+
+impl Hash for i32:
+    fn hash(&self) -> usize:
+        return usize.from((*self).truncate_u32())
+
+impl Ord for i32:
+    fn less(&self, other: &i32) -> bool:
+        return *self < *other
+
+impl Eq for usize:
+    fn equals(&self, other: &usize) -> bool:
+        return *self == *other
+
+impl Hash for usize:
+    fn hash(&self) -> usize:
+        return *self
+
+impl Ord for usize:
+    fn less(&self, other: &usize) -> bool:
+        return *self < *other
+
+impl Eq for String:
+    fn equals(&self, other: &String) -> bool:
+        return self.as_str() == other.as_str()
+
+impl Hash for String:
+    fn hash(&self) -> usize:
+        var h: usize = 14695981039346656037
+        for b in self.bytes():
+            h = (h ^ usize.from(*b)).wrapping_mul(1099511628211)
+        return h
+
+impl Ord for String:
+    fn less(&self, other: &String) -> bool:
+        let a = self.bytes()
+        let b = other.bytes()
+        for i in 0..a.len():
+            if i == b.len():
+                return false
+            if a[i] != b[i]:
+                return a[i] < b[i]
+        return a.len() < b.len()
+
+impl[T] IntoIterator for Vec[T]:
+    type Item = T
+    type Iter = VecIntoIter[T]
+    fn into_iter(self) -> VecIntoIter[T]:
+        return VecIntoIter.new(self)
+
+impl[T] Iterator for VecIntoIter[T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        return self.next()
+
+impl[T] DoubleEndedIterator for VecIntoIter[T]:
+    type Item = T
+    fn next_back(&mut self) -> Option[T]:
+        return self.next_back()
+
+impl[T] RangeIter[T]:
+    pub fn new(start: T, end: T) -> RangeIter[T]:
+        return RangeIter(current=start, end=end)
+
+impl Iterator for RangeIter[i32]:
+    type Item = i32
+    fn next(&mut self) -> Option[i32]:
+        if self.current >= self.end:
+            return None
+        let value = self.current
+        self.current += 1
+        return Some(value)
+
+impl DoubleEndedIterator for RangeIter[i32]:
+    type Item = i32
+    fn next_back(&mut self) -> Option[i32]:
+        if self.current >= self.end:
+            return None
+        self.end -= 1
+        return Some(self.end)
+
+impl Iterator for RangeIter[i64]:
+    type Item = i64
+    fn next(&mut self) -> Option[i64]:
+        if self.current >= self.end:
+            return None
+        let value = self.current
+        self.current += 1
+        return Some(value)
+
+impl DoubleEndedIterator for RangeIter[i64]:
+    type Item = i64
+    fn next_back(&mut self) -> Option[i64]:
+        if self.current >= self.end:
+            return None
+        self.end -= 1
+        return Some(self.end)
+
+impl Iterator for RangeIter[usize]:
+    type Item = usize
+    fn next(&mut self) -> Option[usize]:
+        if self.current >= self.end:
+            return None
+        let value = self.current
+        self.current += 1
+        return Some(value)
+
+impl DoubleEndedIterator for RangeIter[usize]:
+    type Item = usize
+    fn next_back(&mut self) -> Option[usize]:
+        if self.current >= self.end:
+            return None
+        self.end -= 1
+        return Some(self.end)
+
+impl Iterator for RangeIter[u32]:
+    type Item = u32
+    fn next(&mut self) -> Option[u32]:
+        if self.current >= self.end:
+            return None
+        let value = self.current
+        self.current += 1
+        return Some(value)
+
+impl DoubleEndedIterator for RangeIter[u32]:
+    type Item = u32
+    fn next_back(&mut self) -> Option[u32]:
+        if self.current >= self.end:
+            return None
+        self.end -= 1
+        return Some(self.end)
+
+impl Iterator for RangeIter[u64]:
+    type Item = u64
+    fn next(&mut self) -> Option[u64]:
+        if self.current >= self.end:
+            return None
+        let value = self.current
+        self.current += 1
+        return Some(value)
+
+impl DoubleEndedIterator for RangeIter[u64]:
+    type Item = u64
+    fn next_back(&mut self) -> Option[u64]:
+        if self.current >= self.end:
+            return None
+        self.end -= 1
+        return Some(self.end)
+
+impl Iterator for RangeIter[isize]:
+    type Item = isize
+    fn next(&mut self) -> Option[isize]:
+        if self.current >= self.end:
+            return None
+        let value = self.current
+        self.current += 1
+        return Some(value)
+
+impl DoubleEndedIterator for RangeIter[isize]:
+    type Item = isize
+    fn next_back(&mut self) -> Option[isize]:
+        if self.current >= self.end:
+            return None
+        self.end -= 1
+        return Some(self.end)
+
+impl['a, T] SliceIter['a, T]:
+    pub fn new(slice: &'a [T]) -> SliceIter['a, T]:
+        return SliceIter(slice=slice, index=0, end=slice.len())
+
+impl['a, T] Iterator for SliceIter['a, T]:
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T]:
+        if self.index >= self.end:
+            return None
+        let i = self.index
+        self.index += 1
+        let s = self.slice
+        return s.get(i)
+
+impl['a, T] DoubleEndedIterator for SliceIter['a, T]:
+    type Item = &'a T
+    fn next_back(&mut self) -> Option[&'a T]:
+        if self.index >= self.end:
+            return None
+        self.end -= 1
+        let i = self.end
+        let s = self.slice
+        return s.get(i)
+
+impl[I: Iterator[Item=T], F: FnMut[T, U], T, U] Iterator for Map[I, F, T, U]:
+    type Item = U
+    fn next(&mut self) -> Option[U]:
+        match self.iter.next():
+            case Some(item):
+                return Some(self.func(item))
+            case None:
+                return None
+
+impl[I: DoubleEndedIterator[Item=T], F: FnMut[T, U], T, U] DoubleEndedIterator for Map[I, F, T, U]:
+    type Item = U
+    fn next_back(&mut self) -> Option[U]:
+        match self.iter.next_back():
+            case Some(item):
+                return Some(self.func(item))
+            case None:
+                return None
+
+impl[I: Iterator[Item=T], P: FnMut[&T, bool], T] Iterator for Filter[I, P, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        while true:
+            match self.iter.next():
+                case Some(item):
+                    if self.pred(&item):
+                        return Some(item)
+                case None:
+                    return None
+        return None
+
+impl[I: DoubleEndedIterator[Item=T], P: FnMut[&T, bool], T] DoubleEndedIterator for Filter[I, P, T]:
+    type Item = T
+    fn next_back(&mut self) -> Option[T]:
+        while true:
+            match self.iter.next_back():
+                case Some(item):
+                    if self.pred(&item):
+                        return Some(item)
+                case None:
+                    return None
+        return None
+
+impl[I: Iterator[Item=T], F: FnMut[T, Option[U]], T, U] Iterator for FilterMap[I, F, T, U]:
+    type Item = U
+    fn next(&mut self) -> Option[U]:
+        while true:
+            match self.iter.next():
+                case Some(item):
+                    match self.func(item):
+                        case Some(out):
+                            return Some(out)
+                        case None:
+                            pass
+                case None:
+                    return None
+        return None
+
+impl[I: Iterator[Item=T], T] Iterator for Take[I, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        if self.remaining == 0:
+            return None
+        self.remaining -= 1
+        return self.iter.next()
+
+impl[I: Iterator[Item=T], T] Iterator for Skip[I, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        while self.remaining > 0:
+            self.remaining -= 1
+            match self.iter.next():
+                case Some(_):
+                    pass
+                case None:
+                    return None
+        return self.iter.next()
+
+impl[I: Iterator[Item=T], P: FnMut[&T, bool], T] Iterator for SkipWhile[I, P, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        if self.done:
+            return self.iter.next()
+        while true:
+            match self.iter.next():
+                case Some(item):
+                    if not self.pred(&item):
+                        self.done = true
+                        return Some(item)
+                case None:
+                    self.done = true
+                    return None
+        return None
+
+impl[I: Iterator[Item=T], P: FnMut[&T, bool], T] Iterator for TakeWhile[I, P, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        if self.done:
+            return None
+        match self.iter.next():
+            case Some(item):
+                if self.pred(&item):
+                    return Some(item)
+                self.done = true
+                return None
+            case None:
+                self.done = true
+                return None
+
+impl[I: Iterator[Item=T], T] Iterator for Enumerate[I, T]:
+    type Item = (usize, T)
+    fn next(&mut self) -> Option[(usize, T)]:
+        match self.iter.next():
+            case Some(item):
+                let i = self.count
+                self.count += 1
+                return Some((i, item))
+            case None:
+                return None
+
+impl[I: Iterator[Item=T], F: FnMut[&T, ()], T] Iterator for Inspect[I, F, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        match self.iter.next():
+            case Some(item):
+                self.func(&item)
+                return Some(item)
+            case None:
+                return None
+
+impl[A: Iterator[Item=T], B: Iterator[Item=T], T] Iterator for Chain[A, B, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        match self.first.take():
+            case Some(a):
+                var first = a
+                match first.next():
+                    case Some(item):
+                        self.first = Some(first)
+                        return Some(item)
+                    case None:
+                        pass
+            case None:
+                pass
+        return self.second.next()
+
+impl[A: Iterator[Item=T], B: Iterator[Item=U], T, U] Iterator for Zip[A, B, T, U]:
+    type Item = (T, U)
+    fn next(&mut self) -> Option[(T, U)]:
+        match self.first.next():
+            case Some(a):
+                match self.second.next():
+                    case Some(b):
+                        return Some((a, b))
+                    case None:
+                        return None
+            case None:
+                return None
+
+impl[I: DoubleEndedIterator[Item=T], T] Iterator for Rev[I, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        return self.iter.next_back()
+
+impl[I: Iterator[Item=Cur], Cur: Iterator[Item=E], E] Iterator for Flatten[I, Cur, E]:
+    type Item = E
+    fn next(&mut self) -> Option[E]:
+        while true:
+            match self.current.take():
+                case Some(inner):
+                    var active = inner
+                    match active.next():
+                        case Some(item):
+                            self.current = Some(active)
+                            return Some(item)
+                        case None:
+                            pass
+                case None:
+                    pass
+            match self.outer.next():
+                case Some(next_inner):
+                    self.current = Some(next_inner)
+                case None:
+                    return None
+        return None
+
+impl[I: Iterator[Item=Src], Src: IntoIterator[Item=E, Iter=Cur], Cur: Iterator[Item=E], E] Iterator for FlattenInto[I, Src, Cur, E]:
+    type Item = E
+    fn next(&mut self) -> Option[E]:
+        while true:
+            match self.current.take():
+                case Some(inner):
+                    var active = inner
+                    match active.next():
+                        case Some(item):
+                            self.current = Some(active)
+                            return Some(item)
+                        case None:
+                            pass
+                case None:
+                    pass
+            match self.outer.next():
+                case Some(src):
+                    self.current = Some(src.into_iter())
+                case None:
+                    return None
+        return None
+
+impl[I: Iterator[Item=T], F: FnMut[T, Cur], T, Cur: Iterator[Item=E], E] Iterator for FlatMap[I, F, T, Cur, E]:
+    type Item = E
+    fn next(&mut self) -> Option[E]:
+        while true:
+            match self.current.take():
+                case Some(inner):
+                    var active = inner
+                    match active.next():
+                        case Some(item):
+                            self.current = Some(active)
+                            return Some(item)
+                        case None:
+                            pass
+                case None:
+                    pass
+            match self.iter.next():
+                case Some(x):
+                    self.current = Some(self.func(x))
+                case None:
+                    return None
+        return None
+
+impl[I: Iterator[Item=T], F: FnMut[T, Src], T, Src: IntoIterator[Item=E, Iter=Cur], Cur: Iterator[Item=E], E] Iterator for FlatMapInto[I, F, T, Src, Cur, E]:
+    type Item = E
+    fn next(&mut self) -> Option[E]:
+        while true:
+            match self.current.take():
+                case Some(inner):
+                    var active = inner
+                    match active.next():
+                        case Some(item):
+                            self.current = Some(active)
+                            return Some(item)
+                        case None:
+                            pass
+                case None:
+                    pass
+            match self.iter.next():
+                case Some(x):
+                    self.current = Some(self.func(x).into_iter())
+                case None:
+                    return None
+        return None
+
+impl[I: Iterator[Item=T], T] Iterator for StepBy[I, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        core.mem.assert(self.step > 0)
+        if self.first:
+            self.first = false
+            return self.iter.next()
+        var rem = self.step - 1
+        while rem > 0:
+            rem -= 1
+            match self.iter.next():
+                case Some(_):
+                    pass
+                case None:
+                    return None
+        return self.iter.next()
+
+impl[I: Iterator[Item=&T], T: Copy] Iterator for Copied[I, T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        match self.iter.next():
+            case Some(r):
+                return Some(*r)
+            case None:
+                return None
+
 impl[T] Vec[T]:
     pub fn truncate(&mut self, length: usize):
         while self.len() > length:
@@ -12,10 +481,17 @@ impl[T] Vec[T]:
             let (left, right) = self.split_at_mut(a)
             core.mem.swap(&mut right[0], &mut left[b])
 
+    fn reverse_range(&mut self, start: usize, end: usize):
+        var lo = start
+        var hi = end
+        while lo + 1 < hi:
+            hi -= 1
+            self.swap_at(lo, hi)
+            lo += 1
+
     pub fn reverse(&mut self):
         let n = self.len()
-        for i in 0..n / 2:
-            self.swap_at(i, n - 1 - i)
+        self.reverse_range(0, n)
 
     pub fn split_off(&mut self, at: usize) -> Vec[T]:
         core.mem.assert(at <= self.len())
@@ -25,6 +501,18 @@ impl[T] Vec[T]:
         tail.reverse()
         return tail
 
+    pub fn drain(&mut self, start: usize, end: usize) -> Vec[T]:
+        let n = self.len()
+        core.mem.assert(start <= end and end <= n)
+        if start == end:
+            return Vec.new()
+        let count = end - start
+        if end < n:
+            self.reverse_range(start, end)
+            self.reverse_range(end, n)
+            self.reverse_range(start, n)
+        return self.split_off(n - count)
+
     pub fn extend(&mut self, items: Vec[T]):
         self.reserve(items.len())
         for item in items:
@@ -33,10 +521,11 @@ impl[T] Vec[T]:
     pub fn append(&mut self, other: &mut Vec[T]):
         self.extend(core.mem.take(other))
 
-    pub fn retain[F: Fn[&T, bool]](&mut self, keep: F):
+    pub fn retain[F: FnMut[&T, bool]](&mut self, keep: F):
+        var f = keep
         var out: usize = 0
         for i in 0..self.len():
-            if keep(&self[i]):
+            if f(&self[i]):
                 if out != i:
                     self.swap_at(out, i)
                 out += 1
@@ -48,10 +537,324 @@ impl[T] Vec[T]:
                 return Some(i)
         return None
 
-    pub fn sort_by[F: Fn[&T, &T, bool]](&mut self, less: F):
-        # Stable insertion sort for small buffers.
-        for i in 1..self.len():
-            var j = i
-            while j > 0 and less(&self[j], &self[j - 1]):
-                self.swap_at(j - 1, j)
+    pub fn binary_search_by[F: FnMut[&T, Ordering]](&self, cmp: F) -> Result[usize, usize]:
+        var f = cmp
+        var lo: usize = 0
+        var hi: usize = self.len()
+        while lo < hi:
+            let mid = lo + (hi - lo) / 2
+            match f(&self[mid]):
+                case Ordering.Less:
+                    lo = mid + 1
+                case Ordering.Greater:
+                    hi = mid
+                case Ordering.Equal:
+                    return Ok(mid)
+        return Err(lo)
+
+    pub fn partition_point[F: FnMut[&T, bool]](&self, pred: F) -> usize:
+        var f = pred
+        var lo: usize = 0
+        var hi: usize = self.len()
+        while lo < hi:
+            let mid = lo + (hi - lo) / 2
+            if f(&self[mid]):
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    pub fn dedup_by[F: FnMut[&T, &T, bool]](&mut self, same: F):
+        let n = self.len()
+        if n <= 1:
+            return
+        var eq = same
+        var write: usize = 1
+        var read: usize = 1
+        while read < n:
+            if not eq(&self[write - 1], &self[read]):
+                if write != read:
+                    self.swap_at(write, read)
+                write += 1
+            read += 1
+        self.truncate(write)
+
+    pub fn sort_by[F: FnMut[&T, &T, bool]](&mut self, less: F):
+        # Iterative bottom-up stable merge sort with in-place SymMerge
+        # (Dudzinski-Dydek block rotation). O(n log n) worst case, 0 allocs.
+        let n = self.len()
+        if n <= 1:
+            return
+        var cmp = less
+        var run_start: usize = 0
+        while run_start < n:
+            var run_end = run_start + 16
+            if run_end > n:
+                run_end = n
+            var i = run_start + 1
+            while i < run_end:
+                var j = i
+                while j > run_start and cmp(&self[j], &self[j - 1]):
+                    self.swap_at(j - 1, j)
+                    j -= 1
+                i += 1
+            run_start = run_end
+        if n <= 16:
+            return
+        var st_first: [usize; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        var st_mid: [usize; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        var st_last: [usize; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        var width: usize = 16
+        while width < n:
+            var left: usize = 0
+            while left + width < n:
+                let split = left + width
+                var right = split + width
+                if right > n:
+                    right = n
+                if cmp(&self[split], &self[split - 1]):
+                    var sp: usize = 0
+                    st_first[0] = left
+                    st_mid[0] = split
+                    st_last[0] = right
+                    sp = 1
+                    while sp > 0:
+                        sp -= 1
+                        let first = st_first[sp]
+                        let mid = st_mid[sp]
+                        let last = st_last[sp]
+                        let left_len = mid - first
+                        let right_len = last - mid
+                        if left_len == 0 or right_len == 0:
+                            continue
+                        if not cmp(&self[mid], &self[mid - 1]):
+                            continue
+                        if left_len == 1 and right_len == 1:
+                            self.swap_at(first, mid)
+                            continue
+                        if left_len == 1:
+                            var l = mid
+                            var r = last
+                            while l < r:
+                                let m = l + (r - l) / 2
+                                if cmp(&self[m], &self[first]):
+                                    l = m + 1
+                                else:
+                                    r = m
+                            if l > mid:
+                                self.reverse_range(mid, l)
+                                self.reverse_range(first, l)
+                            continue
+                        if right_len == 1:
+                            var l = first
+                            var r = mid
+                            while l < r:
+                                let m = l + (r - l) / 2
+                                if not cmp(&self[mid], &self[m]):
+                                    l = m + 1
+                                else:
+                                    r = m
+                            if l < mid:
+                                self.reverse_range(l, mid)
+                                self.reverse_range(l, last)
+                            continue
+                        let mid_off = (left_len + right_len) / 2
+                        var lo: usize = 0
+                        if mid_off > right_len:
+                            lo = mid_off - right_len
+                        var hi = left_len
+                        if mid_off < hi:
+                            hi = mid_off
+                        while lo < hi:
+                            let m = lo + (hi - lo) / 2
+                            if not cmp(&self[mid + (mid_off - m - 1)], &self[first + m]):
+                                lo = m + 1
+                            else:
+                                hi = m
+                        let start = first + lo
+                        let end = mid + (mid_off - lo)
+                        let pivot = first + mid_off
+                        if start < mid and mid < end:
+                            self.reverse_range(start, mid)
+                            self.reverse_range(mid, end)
+                            self.reverse_range(start, end)
+                        let has_l = first < start and start < pivot
+                        let has_r = pivot < end and end < last
+                        if has_l and has_r:
+                            let size_l = pivot - first
+                            let size_r = last - pivot
+                            if size_l >= size_r:
+                                st_first[sp] = first
+                                st_mid[sp] = start
+                                st_last[sp] = pivot
+                                sp += 1
+                                st_first[sp] = pivot
+                                st_mid[sp] = end
+                                st_last[sp] = last
+                                sp += 1
+                            else:
+                                st_first[sp] = pivot
+                                st_mid[sp] = end
+                                st_last[sp] = last
+                                sp += 1
+                                st_first[sp] = first
+                                st_mid[sp] = start
+                                st_last[sp] = pivot
+                                sp += 1
+                        elif has_l:
+                            st_first[sp] = first
+                            st_mid[sp] = start
+                            st_last[sp] = pivot
+                            sp += 1
+                        elif has_r:
+                            st_first[sp] = pivot
+                            st_mid[sp] = end
+                            st_last[sp] = last
+                            sp += 1
+                if right == n:
+                    break
+                left = right
+            if width > n / 2:
+                break
+            width *= 2
+
+    pub fn sort_unstable_by[F: FnMut[&T, &T, bool]](&mut self, less: F):
+        # Iterative Introsort: median-of-3 quicksort with tail-loop,
+        # insertion sort <= 16, and iterative heapsort fallback.
+        let n = self.len()
+        if n <= 1:
+            return
+        var cmp = less
+        var max_depth: usize = 0
+        var tmp = n
+        while tmp > 1:
+            tmp /= 2
+            max_depth += 1
+        max_depth *= 2
+        var st_lo: [usize; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        var st_hi: [usize; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        var st_depth: [usize; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        var sp: usize = 0
+        var lo: usize = 0
+        var hi: usize = n
+        var depth: usize = max_depth
+        while true:
+            let len = hi - lo
+            if len <= 16:
+                var i = lo + 1
+                while i < hi:
+                    var j = i
+                    while j > lo and cmp(&self[j], &self[j - 1]):
+                        self.swap_at(j - 1, j)
+                        j -= 1
+                    i += 1
+                if sp == 0:
+                    break
+                sp -= 1
+                lo = st_lo[sp]
+                hi = st_hi[sp]
+                depth = st_depth[sp]
+                continue
+            if depth == 0:
+                var start = len / 2
+                while start > 0:
+                    start -= 1
+                    var root = start
+                    while root < len / 2:
+                        var child = 2 * root + 1
+                        if child + 1 < len and cmp(&self[lo + child], &self[lo + child + 1]):
+                            child += 1
+                        if not cmp(&self[lo + root], &self[lo + child]):
+                            break
+                        self.swap_at(lo + root, lo + child)
+                        root = child
+                var end = len
+                while end > 1:
+                    end -= 1
+                    self.swap_at(lo, lo + end)
+                    var root: usize = 0
+                    while root < end / 2:
+                        var child = 2 * root + 1
+                        if child + 1 < end and cmp(&self[lo + child], &self[lo + child + 1]):
+                            child += 1
+                        if not cmp(&self[lo + root], &self[lo + child]):
+                            break
+                        self.swap_at(lo + root, lo + child)
+                        root = child
+                if sp == 0:
+                    break
+                sp -= 1
+                lo = st_lo[sp]
+                hi = st_hi[sp]
+                depth = st_depth[sp]
+                continue
+            let mid = lo + len / 2
+            let last = hi - 1
+            if cmp(&self[mid], &self[lo]):
+                self.swap_at(lo, mid)
+            if cmp(&self[last], &self[mid]):
+                self.swap_at(mid, last)
+                if cmp(&self[mid], &self[lo]):
+                    self.swap_at(lo, mid)
+            self.swap_at(lo, mid)
+            var i = lo
+            var j = hi
+            while true:
+                i += 1
+                while i < hi and cmp(&self[i], &self[lo]):
+                    i += 1
                 j -= 1
+                while j > lo and cmp(&self[lo], &self[j]):
+                    j -= 1
+                if i >= j:
+                    break
+                self.swap_at(i, j)
+            self.swap_at(lo, j)
+            let next_depth = depth - 1
+            let left_len = j - lo
+            let right_len = hi - (j + 1)
+            if left_len > right_len:
+                if left_len > 1:
+                    st_lo[sp] = lo
+                    st_hi[sp] = j
+                    st_depth[sp] = next_depth
+                    sp += 1
+                lo = j + 1
+            else:
+                if right_len > 1:
+                    st_lo[sp] = j + 1
+                    st_hi[sp] = hi
+                    st_depth[sp] = next_depth
+                    sp += 1
+                hi = j
+            depth = next_depth
+
+impl[T: Copy] Vec[T]:
+    pub fn extend_from_slice(&mut self, items: &[T]):
+        self.reserve(items.len())
+        for item in items:
+            self.push(*item)
+
+impl[T: Ord] Vec[T]:
+    pub fn sort(&mut self):
+        self.sort_by(|a, b| a.less(b))
+
+    pub fn sort_unstable(&mut self):
+        self.sort_unstable_by(|a, b| a.less(b))
+
+    pub fn binary_search(&self, target: &T) -> Result[usize, usize]:
+        var lo: usize = 0
+        var hi: usize = self.len()
+        while lo < hi:
+            let mid = lo + (hi - lo) / 2
+            if self[mid].less(target):
+                lo = mid + 1
+            elif target.less(&self[mid]):
+                hi = mid
+            else:
+                return Ok(mid)
+        return Err(lo)
+
+impl[T: Eq] Vec[T]:
+    pub fn dedup(&mut self):
+        self.dedup_by(|a, b| a.equals(b))

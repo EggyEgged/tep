@@ -20,6 +20,25 @@ impl Checker<'_> {
         let expected = expected.map(|t| self.inf.resolve(t));
         match name {
             "Box.new" => {
+                if let Some(Ty::Adt(n, ts)) = &expected
+                    && n == "Box"
+                    && let Some(Ty::Dyn(trait_name)) = ts.first()
+                {
+                    let value = self.expr(&args[0].1, None)?;
+                    let concrete = self.ty(value);
+                    self.world.ensure_sized(&concrete, args[0].1.span)?;
+                    let table = self.trait_vtable(&concrete, trait_name, true, span)?;
+                    let boxed = self.value(
+                        Ty::adt("Box", vec![concrete]),
+                        Rvalue::Builtin(Builtin::BoxNew, vec![value]),
+                        span,
+                    );
+                    return Ok(self.value(
+                        Ty::adt("Box", vec![Ty::Dyn(trait_name.clone())]),
+                        Rvalue::BoxObject(boxed, table),
+                        span,
+                    ));
+                }
                 let inner = if let Some(Ty::Adt(n, ts)) = &expected
                     && n == "Box"
                 {
@@ -34,11 +53,41 @@ impl Checker<'_> {
                     span,
                 ))
             }
+            "VecIntoIter.new" => {
+                let inner = if let Some(Ty::Adt(n, ts)) = &expected
+                    && n == "VecIntoIter"
+                {
+                    ts.first().cloned()
+                } else {
+                    None
+                };
+                let want = inner.map(Ty::vector);
+                let vec_val = self.expr(&args[0].1, want.as_ref())?;
+                let Ty::Adt(n, ts) = self.ty(vec_val) else {
+                    return Err(Diagnostic::new("E0301", args[0].1.span, "expected a Vec"));
+                };
+                if n != "Vec" {
+                    return Err(Diagnostic::new("E0301", args[0].1.span, "expected a Vec"));
+                }
+                Ok(self.value(
+                    Ty::adt("VecIntoIter", ts),
+                    Rvalue::Builtin(Builtin::VecIntoIterNew, vec![vec_val]),
+                    span,
+                ))
+            }
             "String.from" => {
                 let value = self.expr(&args[0].1, Some(&Ty::text()))?;
                 Ok(self.value(
                     Ty::string(),
                     Rvalue::Builtin(Builtin::BufferClone, vec![value]),
+                    span,
+                ))
+            }
+            "String.from_utf8" => {
+                let value = self.expr(&args[0].1, Some(&Ty::vector(Ty::U8)))?;
+                Ok(self.value(
+                    Ty::result(Ty::string(), Ty::string()),
+                    Rvalue::Builtin(Builtin::DecodeUtf8, vec![value]),
                     span,
                 ))
             }

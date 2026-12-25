@@ -1,0 +1,527 @@
+import core.ptr
+import core.slice
+
+const SQLITE_OK: i32 = 0
+const SQLITE_ROW: i32 = 100
+const SQLITE_DONE: i32 = 101
+const SQLITE_NULL: i32 = 5
+const SQLITE_OPEN_READWRITE: i32 = 2
+const SQLITE_OPEN_CREATE: i32 = 4
+const SQLITE_OPEN_FULLMUTEX: i32 = 65536
+const MAX_SQLITE_LEN: usize = 2147483647
+const MAX_ERR_BYTES: usize = 4096
+
+@link("sqlite3")
+extern "C" fn sqlite3_open_v2(filename: *const u8, pp_db: *mut *mut u8, flags: i32, z_vfs: *const u8) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_close_v2(db: *mut u8) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_busy_timeout(db: *mut u8, ms: i32) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_prepare_v2(
+    db: *mut u8,
+    z_sql: *const u8,
+    n_byte: i32,
+    pp_stmt: *mut *mut u8,
+    pz_tail: *mut *const u8,
+) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_finalize(stmt: *mut u8) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_step(stmt: *mut u8) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_clear_bindings(stmt: *mut u8) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_bind_int64(stmt: *mut u8, idx: i32, value: i64) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_bind_null(stmt: *mut u8, idx: i32) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_bind_text(
+    stmt: *mut u8,
+    idx: i32,
+    text: *const u8,
+    n: i32,
+    destructor: *const u8,
+) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_column_type(stmt: *mut u8, col: i32) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_column_int64(stmt: *mut u8, col: i32) -> i64
+
+@link("sqlite3")
+extern "C" fn sqlite3_column_text(stmt: *mut u8, col: i32) -> *const u8
+
+@link("sqlite3")
+extern "C" fn sqlite3_column_bytes(stmt: *mut u8, col: i32) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_last_insert_rowid(db: *mut u8) -> i64
+
+@link("sqlite3")
+extern "C" fn sqlite3_changes(db: *mut u8) -> i32
+
+@link("sqlite3")
+extern "C" fn sqlite3_errmsg(db: *mut u8) -> *const u8
+
+@link("sqlite3")
+extern "C" fn sqlite3_errstr(code: i32) -> *const u8
+
+@link("sqlite3")
+extern "C" fn sqlite3_extended_errcode(db: *mut u8) -> i32
+
+## Error returned by SQLite operations.
+pub struct SqliteError:
+    pub code: i32
+    pub message: String
+
+## Task record persisted in SQLite.
+pub struct Task:
+    pub id: i64
+    pub title: String
+    pub description: String
+    pub status: String
+    pub priority: String
+    pub due_date: Option[String]
+    pub created_at: String
+    pub updated_at: String
+
+## RAII wrapper around an opaque `sqlite3*` database handle.
+pub struct Database:
+    handle: *mut u8
+
+## RAII wrapper around an opaque `sqlite3_stmt*` prepared statement handle.
+struct Statement:
+    handle: *mut u8
+
+impl Drop for Database:
+    fn drop(&mut self):
+        if not self.handle.is_null():
+            unsafe:
+                let _ = sqlite3_close_v2(self.handle)
+            self.handle = ptr.null_mut()
+
+impl Drop for Statement:
+    fn drop(&mut self):
+        if not self.handle.is_null():
+            unsafe:
+                let _ = sqlite3_clear_bindings(self.handle)
+                let _ = sqlite3_finalize(self.handle)
+            self.handle = ptr.null_mut()
+
+impl Statement:
+    fn finish(self):
+        var stmt = self
+        if not stmt.handle.is_null():
+            unsafe:
+                let _ = sqlite3_clear_bindings(stmt.handle)
+                let _ = sqlite3_finalize(stmt.handle)
+            stmt.handle = ptr.null_mut()
+
+fn read_c_string(p: *const u8) -> String:
+    if p.is_null():
+        return String.new()
+    var out: Vec[u8] = []
+    var i: usize = 0
+    while i < MAX_ERR_BYTES:
+        var b: u8 = 0
+        unsafe:
+            b = ptr.read(ptr.add(p, i))
+        if b == 0:
+            break
+        out.push(b)
+        i += 1
+    match String.from_utf8(out):
+        case Ok(text):
+            return text
+        case Err(_):
+            return String.from("non-UTF-8 SQLite error message")
+
+fn db_error(db: *mut u8, fallback_code: i32) -> SqliteError:
+    if db.is_null():
+        var msg = String.from("SQLite error")
+        unsafe:
+            let p = sqlite3_errstr(fallback_code)
+            if not p.is_null():
+                msg = read_c_string(p)
+        return SqliteError(code=fallback_code, message=msg)
+    var code = fallback_code
+    var msg = String.new()
+    unsafe:
+        code = sqlite3_extended_errcode(db)
+        msg = read_c_string(sqlite3_errmsg(db))
+    if msg.is_empty():
+        unsafe:
+            msg = read_c_string(sqlite3_errstr(fallback_code))
+    return SqliteError(code=code, message=msg)
+
+fn to_c_bytes(text: &str) -> Result[Vec[u8], SqliteError]:
+    let raw = text.bytes()
+    if raw.len() > MAX_SQLITE_LEN:
+        return Err(SqliteError(code=18, message=String.from("string exceeds SQLite length limit")))
+    var out: Vec[u8] = Vec.with_capacity(raw.len() + 1)
+    for b in raw:
+        if *b == 0:
+            return Err(SqliteError(code=21, message=String.from("string contains embedded NUL byte")))
+        out.push(*b)
+    out.push(0)
+    return Ok(out)
+
+fn bind_c_text(db: *mut u8, stmt: &Statement, idx: i32, buf: &[u8]) -> Result[(), SqliteError]:
+    let n = (buf.len() - 1).truncate_i32()
+    let static_dtor: *const u8 = ptr.null()
+    var rc = SQLITE_OK
+    unsafe:
+        rc = sqlite3_bind_text(stmt.handle, idx, buf.as_ptr(), n, static_dtor)
+    if rc != SQLITE_OK:
+        return Err(db_error(db, rc))
+    return Ok(())
+
+fn bind_opt_c_text(db: *mut u8, stmt: &Statement, idx: i32, opt_buf: &Option[Vec[u8]]) -> Result[(), SqliteError]:
+    match opt_buf:
+        case None:
+            var rc = SQLITE_OK
+            unsafe:
+                rc = sqlite3_bind_null(stmt.handle, idx)
+            if rc != SQLITE_OK:
+                return Err(db_error(db, rc))
+            return Ok(())
+        case Some(buf):
+            return bind_c_text(db, stmt, idx, buf)
+
+fn bind_i64(db: *mut u8, stmt: &Statement, idx: i32, value: i64) -> Result[(), SqliteError]:
+    var rc = SQLITE_OK
+    unsafe:
+        rc = sqlite3_bind_int64(stmt.handle, idx, value)
+    if rc != SQLITE_OK:
+        return Err(db_error(db, rc))
+    return Ok(())
+
+fn column_text(stmt: &Statement, col: i32) -> Result[String, SqliteError]:
+    var kind = SQLITE_NULL
+    unsafe:
+        kind = sqlite3_column_type(stmt.handle, col)
+    if kind == SQLITE_NULL:
+        return Err(SqliteError(code=20, message=String.from("unexpected NULL text column")))
+    var p: *const u8 = ptr.null()
+    var n: i32 = 0
+    unsafe:
+        p = sqlite3_column_text(stmt.handle, col)
+        n = sqlite3_column_bytes(stmt.handle, col)
+    if n < 0:
+        return Err(SqliteError(code=1, message=String.from("invalid negative SQLite column length")))
+    if n == 0:
+        return Ok(String.new())
+    if p.is_null():
+        return Err(SqliteError(code=7, message=String.from("SQLite returned null pointer for non-empty column")))
+    let len = usize.try_from(n).expect("non-negative SQLite length")
+    var out: Vec[u8] = Vec.with_capacity(len)
+    unsafe:
+        let raw: &[u8] = slice.from_raw_parts(p, len)
+        for b in raw:
+            out.push(*b)
+    match String.from_utf8(out):
+        case Ok(text):
+            return Ok(text)
+        case Err(_):
+            return Err(SqliteError(code=1, message=String.from("column value is not valid UTF-8")))
+
+fn column_opt_text(stmt: &Statement, col: i32) -> Result[Option[String], SqliteError]:
+    var kind = SQLITE_NULL
+    unsafe:
+        kind = sqlite3_column_type(stmt.handle, col)
+    if kind == SQLITE_NULL:
+        return Ok(None)
+    let text = column_text(stmt, col)?
+    return Ok(Some(text))
+
+fn read_task_row(stmt: &Statement) -> Result[Task, SqliteError]:
+    var id: i64 = 0
+    unsafe:
+        id = sqlite3_column_int64(stmt.handle, 0)
+    let title = column_text(stmt, 1)?
+    let description = column_text(stmt, 2)?
+    let status = column_text(stmt, 3)?
+    let priority = column_text(stmt, 4)?
+    let due_date = column_opt_text(stmt, 5)?
+    let created_at = column_text(stmt, 6)?
+    let updated_at = column_text(stmt, 7)?
+    return Ok(Task(
+        id=id,
+        title=title,
+        description=description,
+        status=status,
+        priority=priority,
+        due_date=due_date,
+        created_at=created_at,
+        updated_at=updated_at,
+    ))
+
+impl Database:
+    ## Open (or create) a SQLite database at `path`, configure busy timeout, and initialize schema.
+    pub fn open(path: &str) -> Result[Database, SqliteError]:
+        if path.is_empty():
+            return Err(SqliteError(code=21, message=String.from("database path must not be empty")))
+        let c_path = to_c_bytes(path)?
+        var raw_db: *mut u8 = ptr.null_mut()
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        let null_vfs: *const u8 = ptr.null()
+        var rc = SQLITE_OK
+        unsafe:
+            rc = sqlite3_open_v2(c_path.as_ptr(), ptr.from_mut(&mut raw_db), flags, null_vfs)
+        let db = Database(handle=raw_db)
+        if rc != SQLITE_OK:
+            return Err(db_error(db.handle, rc))
+        if db.handle.is_null():
+            return Err(SqliteError(code=7, message=String.from("sqlite3_open_v2 returned null handle")))
+        var timeout_rc = SQLITE_OK
+        unsafe:
+            timeout_rc = sqlite3_busy_timeout(db.handle, 5000)
+        if timeout_rc != SQLITE_OK:
+            return Err(db_error(db.handle, timeout_rc))
+        db.init_schema()?
+        return Ok(db)
+
+    ## Explicitly close the database handle. Safe to call before Drop runs.
+    pub fn close(self) -> Result[(), SqliteError]:
+        var db = self
+        if db.handle.is_null():
+            return Ok(())
+        let h = db.handle
+        db.handle = ptr.null_mut()
+        var rc = SQLITE_OK
+        unsafe:
+            rc = sqlite3_close_v2(h)
+        if rc != SQLITE_OK:
+            return Err(db_error(ptr.null_mut(), rc))
+        return Ok(())
+
+    fn prepare(&self, sql: &str) -> Result[Statement, SqliteError]:
+        let c_sql = to_c_bytes(sql)?
+        let n = (c_sql.len() - 1).truncate_i32()
+        var raw_stmt: *mut u8 = ptr.null_mut()
+        var tail: *const u8 = ptr.null()
+        var rc = SQLITE_OK
+        unsafe:
+            rc = sqlite3_prepare_v2(
+                self.handle,
+                c_sql.as_ptr(),
+                n,
+                ptr.from_mut(&mut raw_stmt),
+                ptr.from_mut(&mut tail),
+            )
+        let stmt = Statement(handle=raw_stmt)
+        if rc != SQLITE_OK:
+            return Err(db_error(self.handle, rc))
+        if stmt.handle.is_null():
+            return Err(SqliteError(code=1, message=String.from("sqlite3_prepare_v2 returned null statement")))
+        return Ok(stmt)
+
+    fn exec_static(&self, sql: &str) -> Result[(), SqliteError]:
+        let stmt = self.prepare(sql)?
+        var rc = SQLITE_OK
+        unsafe:
+            rc = sqlite3_step(stmt.handle)
+        stmt.finish()
+        if rc != SQLITE_DONE and rc != SQLITE_ROW:
+            return Err(db_error(self.handle, rc))
+        return Ok(())
+
+    fn init_schema(&self) -> Result[(), SqliteError]:
+        self.exec_static("PRAGMA foreign_keys = ON;")?
+        return self.exec_static(
+            "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open', priority TEXT NOT NULL DEFAULT 'medium', due_date TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+
+    ## Verify the database connection responds to a simple read query.
+    pub fn health_check(&self) -> Result[(), SqliteError]:
+        let stmt = self.prepare("SELECT 1")?
+        var rc = SQLITE_OK
+        unsafe:
+            rc = sqlite3_step(stmt.handle)
+        if rc != SQLITE_ROW:
+            stmt.finish()
+            return Err(db_error(self.handle, rc))
+        var val: i64 = 0
+        unsafe:
+            val = sqlite3_column_int64(stmt.handle, 0)
+        stmt.finish()
+        if val != 1:
+            return Err(SqliteError(code=1, message=String.from("unexpected health query result")))
+        return Ok(())
+
+    ## Insert a new task using strictly parameterized bindings and return the stored row.
+    pub fn create_task(
+        &self,
+        title: &str,
+        description: &str,
+        status: &str,
+        priority: &str,
+        due_date: Option[&str],
+        timestamp: &str,
+    ) -> Result[Task, SqliteError]:
+        let c_title = to_c_bytes(title)?
+        let c_desc = to_c_bytes(description)?
+        let c_status = to_c_bytes(status)?
+        let c_priority = to_c_bytes(priority)?
+        let c_ts = to_c_bytes(timestamp)?
+        var c_due: Option[Vec[u8]] = None
+        match due_date:
+            case Some(d):
+                c_due = Some(to_c_bytes(d)?)
+            case None:
+                pass
+        let stmt = self.prepare(
+            "INSERT INTO tasks (title, description, status, priority, due_date, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+        )?
+        bind_c_text(self.handle, &stmt, 1, &c_title)?
+        bind_c_text(self.handle, &stmt, 2, &c_desc)?
+        bind_c_text(self.handle, &stmt, 3, &c_status)?
+        bind_c_text(self.handle, &stmt, 4, &c_priority)?
+        bind_opt_c_text(self.handle, &stmt, 5, &c_due)?
+        bind_c_text(self.handle, &stmt, 6, &c_ts)?
+        bind_c_text(self.handle, &stmt, 7, &c_ts)?
+        var rc = SQLITE_OK
+        unsafe:
+            rc = sqlite3_step(stmt.handle)
+        stmt.finish()
+        if rc != SQLITE_DONE:
+            return Err(db_error(self.handle, rc))
+        var id: i64 = 0
+        unsafe:
+            id = sqlite3_last_insert_rowid(self.handle)
+        match self.get_task(id)?:
+            case Some(task):
+                return Ok(task)
+            case None:
+                return Err(SqliteError(code=1, message=String.from("inserted task missing on read-back")))
+
+    ## Fetch a single task by primary key.
+    pub fn get_task(&self, id: i64) -> Result[Option[Task], SqliteError]:
+        let stmt = self.prepare(
+            "SELECT id, title, description, status, priority, due_date, created_at, updated_at FROM tasks WHERE id = ?1"
+        )?
+        bind_i64(self.handle, &stmt, 1, id)?
+        var rc = SQLITE_OK
+        unsafe:
+            rc = sqlite3_step(stmt.handle)
+        if rc == SQLITE_DONE:
+            stmt.finish()
+            return Ok(None)
+        if rc != SQLITE_ROW:
+            stmt.finish()
+            return Err(db_error(self.handle, rc))
+        let task = read_task_row(&stmt)?
+        stmt.finish()
+        return Ok(Some(task))
+
+    ## List tasks filtered by optional status/priority with limit and offset.
+    pub fn list_tasks(
+        &self,
+        status_filter: Option[&str],
+        priority_filter: Option[&str],
+        limit: i64,
+        offset: i64,
+    ) -> Result[Vec[Task], SqliteError]:
+        var c_status: Option[Vec[u8]] = None
+        match status_filter:
+            case Some(s):
+                c_status = Some(to_c_bytes(s)?)
+            case None:
+                pass
+        var c_priority: Option[Vec[u8]] = None
+        match priority_filter:
+            case Some(p):
+                c_priority = Some(to_c_bytes(p)?)
+            case None:
+                pass
+        let stmt = self.prepare(
+            "SELECT id, title, description, status, priority, due_date, created_at, updated_at FROM tasks WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR priority = ?2) ORDER BY id ASC LIMIT ?3 OFFSET ?4"
+        )?
+        bind_opt_c_text(self.handle, &stmt, 1, &c_status)?
+        bind_opt_c_text(self.handle, &stmt, 2, &c_priority)?
+        bind_i64(self.handle, &stmt, 3, limit)?
+        bind_i64(self.handle, &stmt, 4, offset)?
+        var tasks: Vec[Task] = []
+        while true:
+            var rc = SQLITE_OK
+            unsafe:
+                rc = sqlite3_step(stmt.handle)
+            if rc == SQLITE_DONE:
+                break
+            if rc != SQLITE_ROW:
+                stmt.finish()
+                return Err(db_error(self.handle, rc))
+            tasks.push(read_task_row(&stmt)?)
+        stmt.finish()
+        return Ok(tasks)
+
+    ## Replace mutable columns on an existing task and return the updated row, or None if missing.
+    pub fn update_task(
+        &self,
+        id: i64,
+        title: &str,
+        description: &str,
+        status: &str,
+        priority: &str,
+        due_date: Option[&str],
+        updated_at: &str,
+    ) -> Result[Option[Task], SqliteError]:
+        let c_title = to_c_bytes(title)?
+        let c_desc = to_c_bytes(description)?
+        let c_status = to_c_bytes(status)?
+        let c_priority = to_c_bytes(priority)?
+        let c_updated = to_c_bytes(updated_at)?
+        var c_due: Option[Vec[u8]] = None
+        match due_date:
+            case Some(d):
+                c_due = Some(to_c_bytes(d)?)
+            case None:
+                pass
+        let stmt = self.prepare(
+            "UPDATE tasks SET title = ?1, description = ?2, status = ?3, priority = ?4, due_date = ?5, updated_at = ?6 WHERE id = ?7"
+        )?
+        bind_c_text(self.handle, &stmt, 1, &c_title)?
+        bind_c_text(self.handle, &stmt, 2, &c_desc)?
+        bind_c_text(self.handle, &stmt, 3, &c_status)?
+        bind_c_text(self.handle, &stmt, 4, &c_priority)?
+        bind_opt_c_text(self.handle, &stmt, 5, &c_due)?
+        bind_c_text(self.handle, &stmt, 6, &c_updated)?
+        bind_i64(self.handle, &stmt, 7, id)?
+        var rc = SQLITE_OK
+        unsafe:
+            rc = sqlite3_step(stmt.handle)
+        stmt.finish()
+        if rc != SQLITE_DONE:
+            return Err(db_error(self.handle, rc))
+        var changed: i32 = 0
+        unsafe:
+            changed = sqlite3_changes(self.handle)
+        if changed == 0:
+            return Ok(None)
+        return self.get_task(id)
+
+    ## Delete a task by ID, returning true if a row was removed.
+    pub fn delete_task(&self, id: i64) -> Result[bool, SqliteError]:
+        let stmt = self.prepare("DELETE FROM tasks WHERE id = ?1")?
+        bind_i64(self.handle, &stmt, 1, id)?
+        var rc = SQLITE_OK
+        unsafe:
+            rc = sqlite3_step(stmt.handle)
+        stmt.finish()
+        if rc != SQLITE_DONE:
+            return Err(db_error(self.handle, rc))
+        var changed: i32 = 0
+        unsafe:
+            changed = sqlite3_changes(self.handle)
+        return Ok(changed > 0)

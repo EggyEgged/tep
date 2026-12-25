@@ -1,11 +1,9 @@
 //! Iterator contracts use checked method calls. Immediate sequence pipelines
 //! fuse into one loop, with normal cleanup edges for every discarded item.
+//! Stored and escaping lazy chains construct real nominal iterator ADTs.
 use super::{expr::arity, place::Storage, *};
 type Stage<'a> = (&'a Name, &'a [(Option<Name>, Expr)]);
-pub(super) struct Adapter {
-    item: Ty,
-    steps: Vec<Name>,
-}
+pub(super) struct Adapter;
 pub(super) struct Chain<'a> {
     saved: Option<Local>,
     base: &'a Expr,
@@ -18,14 +16,24 @@ impl Chain<'_> {
             matches!(
                 m.kind.as_str(),
                 "into_iter"
+                    | "iter"
+                    | "iter_mut"
                     | "map"
                     | "filter"
                     | "filter_map"
                     | "inspect"
                     | "take_while"
+                    | "skip_while"
                     | "skip"
                     | "take"
                     | "enumerate"
+                    | "chain"
+                    | "zip"
+                    | "rev"
+                    | "flatten"
+                    | "flat_map"
+                    | "step_by"
+                    | "copied"
             )
         })
     }
@@ -46,6 +54,12 @@ impl Checker<'_> {
                     | "map"
                     | "filter_map"
                     | "take_while"
+                    | "skip_while"
+                    | "rev"
+                    | "flatten"
+                    | "flat_map"
+                    | "step_by"
+                    | "copied"
                     | "inspect"
                     | "for_each"
                     | "product"
@@ -53,11 +67,16 @@ impl Checker<'_> {
                     | "reduce"
                     | "min"
                     | "max"
+                    | "min_by"
+                    | "max_by"
                     | "filter"
                     | "enumerate"
                     | "take"
                     | "skip"
                     | "find"
+                    | "last"
+                    | "nth"
+                    | "partition"
                     | "sum"
                     | "fold"
                     | "count"
@@ -78,9 +97,10 @@ impl Checker<'_> {
             }
             e = base;
         }
-        if let ExprKind::Name(n) = &e.kind
+        if !steps.is_empty()
+            && let ExprKind::Name(n) = &e.kind
             && let Some(id) = self.lookup(n)
-            && self.adapters.contains_key(&id)
+            && (self.adapters.contains_key(&id) || self.world.satisfies(&self.ty(id), "Iterator"))
         {
             steps.reverse();
             return Some(Chain {
@@ -102,9 +122,21 @@ impl Checker<'_> {
     }
     fn protocol(&mut self, id: Local, interface: &str, method: &str, span: Span) -> DResult<Local> {
         let ty = self.ty(id);
-        let Ty::Adt(owner, _) = &ty else {
+        if interface == "Iterator"
+            && method == "next"
+            && let Ty::Adt(adt, elems) = &ty
+            && adt == "VecIntoIter"
+        {
+            let recv = self.borrow_storage(Storage::temp(id, ty.clone()), true, None, span)?;
+            return Ok(self.value(
+                Ty::option(elems[0].clone()),
+                Rvalue::Builtin(Builtin::VecIntoIterNext, vec![recv]),
+                span,
+            ));
+        }
+        if !matches!(&ty, Ty::Adt(..) | Ty::Param(_)) {
             return Err(Diagnostic::unsupported(span, "abstract iterator receivers"));
-        };
+        }
         if !self.world.satisfies(&ty, interface) {
             return Err(Diagnostic::new(
                 "E0501",
@@ -112,8 +144,15 @@ impl Checker<'_> {
                 format!("'{ty}' must implement {interface}"),
             ));
         }
-        let key = self.resolve_method(owner, method, Some(interface), span)?;
-        self.invoke(&key, Some(Storage::temp(id, ty)), &[], span)
+        let key = self.resolve_method_for_ty(&ty, method, Some(interface), span)?;
+        let out = self.invoke(&key, Some(Storage::temp(id, ty.clone())), &[], span)?;
+        if interface == "Iterator"
+            && method == "next"
+            && let Some(item_ty) = self.world.projection(&ty, "Iterator", "Item")
+        {
+            self.expect(out, &Ty::option(item_ty), span)?;
+        }
+        Ok(out)
     }
     fn prepare_iterator(&mut self, mut id: Local, span: Span) -> DResult<Local> {
         let ty = self.ty(id);
@@ -241,6 +280,440 @@ impl Checker<'_> {
         let one = self.constant(Ty::USIZE, Constant::Int(1), span);
         self.set(id, Rvalue::Binary(op.into(), id, one), span);
     }
+    fn lower_nominal_iter(&mut self, e: &Expr, span: Span) -> DResult<(Local, Ty)> {
+        if let ExprKind::Binary(op, a, b) = &e.kind
+            && op == ".."
+        {
+            let numeric = self.inf.fresh(Class::Integer, e.span);
+            let lo = self.expr(a, Some(&numeric))?;
+            let hi = self.expr(b, Some(&numeric))?;
+            let t = self.inf.defaulted(&numeric);
+            self.inf.unify(&numeric, &t, e.span)?;
+            let it = self.value(
+                Ty::adt("RangeIter", vec![t.clone()]),
+                Rvalue::Aggregate(None, vec![lo, hi]),
+                span,
+            );
+            return Ok((it, t));
+        }
+        let source = self.expr(e, None)?;
+        let raw_ty = self.ty(source);
+        let src_ty = self.inf.defaulted(&raw_ty);
+        let _ = self.inf.unify(&raw_ty, &src_ty, span);
+        if src_ty.is_adt("Vec") {
+            let elem = src_ty.sequence_item().unwrap().clone();
+            let it = self.value(
+                Ty::adt("VecIntoIter", vec![elem.clone()]),
+                Rvalue::Builtin(Builtin::VecIntoIterNew, vec![source]),
+                span,
+            );
+            return Ok((it, elem));
+        }
+        if self.world.satisfies(&src_ty, "Iterator")
+            || self.world.satisfies(&src_ty, "IntoIterator")
+        {
+            let it = self.prepare_iterator(source, span)?;
+            let item = self
+                .world
+                .projection(&self.ty(it), "Iterator", "Item")
+                .ok_or_else(|| Diagnostic::new("E0501", span, "expected an Iterator.Item type"))?;
+            return Ok((it, item));
+        }
+        Err(Diagnostic::new(
+            "E0501",
+            span,
+            "expected an iterator or sequence",
+        ))
+    }
+    fn build_lazy_chain(
+        &mut self,
+        chain: &Chain<'_>,
+        steps: &[Stage<'_>],
+        span: Span,
+    ) -> DResult<(Local, Ty)> {
+        let zero = self.constant(Ty::USIZE, Constant::Int(0), span);
+        let (mut cur, mut item, rest) = if let Some(saved) = chain.saved {
+            let saved_ty = self.inf.defaulted(&self.ty(saved));
+            let moved = self.value(saved_ty.clone(), Rvalue::Read(Place::new(saved)), span);
+            let it = self.prepare_iterator(moved, span)?;
+            let t = self
+                .world
+                .projection(&self.ty(it), "Iterator", "Item")
+                .ok_or_else(|| Diagnostic::new("E0501", span, "expected an Iterator.Item type"))?;
+            (it, t, steps)
+        } else {
+            let (start, args) = steps[0];
+            arity(args.len(), 0, start.span)?;
+            match start.kind.as_str() {
+                "iter" | "iter_mut" => {
+                    let mutable = start.kind == "iter_mut";
+                    let s = self.storage(chain.base, true)?.auto(span)?;
+                    if let Some(key) =
+                        self.world
+                            .resolve_method_for_ty(&s.ty, &start.kind, None, start.span)?
+                    {
+                        let produced = self.invoke(&key, Some(s), args, span)?;
+                        if steps.len() == 1 {
+                            let t = self
+                                .world
+                                .projection(&self.ty(produced), "Iterator", "Item")
+                                .unwrap_or(Ty::Unit);
+                            return Ok((produced, t));
+                        }
+                        let it = self.prepare_iterator(produced, span)?;
+                        let t = self
+                            .world
+                            .projection(&self.ty(it), "Iterator", "Item")
+                            .ok_or_else(|| {
+                                Diagnostic::new("E0501", span, "expected an Iterator.Item type")
+                            })?;
+                        (it, t, &steps[1..])
+                    } else {
+                        let Some(elem) = s.ty.sequence_item().cloned() else {
+                            return Err(Diagnostic::new(
+                                "E0501",
+                                span,
+                                "expected a sequence for iter/iter_mut",
+                            ));
+                        };
+                        if mutable && !s.writable {
+                            return Err(Diagnostic::new(
+                                "E0401",
+                                start.span,
+                                "cannot mutably borrow an immutable value",
+                            ));
+                        }
+                        if mutable {
+                            return Err(Diagnostic::unsupported(
+                                start.span,
+                                "storing mutable slice iterators (mem::replace on references is unavailable)",
+                            ));
+                        }
+                        let slice = self.value(
+                            Ty::Slice(Box::new(elem.clone())).reference(false),
+                            Rvalue::Slice(false, s.place, None),
+                            span,
+                        );
+                        let len = self.value(
+                            Ty::USIZE,
+                            Rvalue::Len(Place::new(slice).project(Projection::Deref)),
+                            span,
+                        );
+                        let it = self.value(
+                            Ty::adt("SliceIter", vec![elem.clone()]),
+                            Rvalue::Aggregate(None, vec![slice, zero, len]),
+                            span,
+                        );
+                        (it, elem.reference(false), &steps[1..])
+                    }
+                }
+                "into_iter" => {
+                    let (it, t) = self.lower_nominal_iter(chain.base, span)?;
+                    (it, t, &steps[1..])
+                }
+                _ => unreachable!(),
+            }
+        };
+        for &(method, args) in rest {
+            let site = method.span;
+            let op = method.kind.as_str();
+            if args.iter().any(|a| a.0.is_some()) {
+                return Err(Diagnostic::new("E0301", site, "invalid iterator chain"));
+            }
+            arity(
+                args.len(),
+                match op {
+                    "enumerate" | "rev" | "flatten" | "copied" => 0,
+                    _ => 1,
+                },
+                site,
+            )?;
+            let cur_ty = self.ty(cur);
+            match op {
+                "map" => {
+                    let out = self.inf.fresh(Class::Any, site);
+                    let f = self.callback(&args[0].1, vec![item.clone()], out.clone())?;
+                    let out_ty = self.inf.resolve(&out);
+                    cur = self.value(
+                        Ty::adt("Map", vec![cur_ty, self.ty(f), item, out_ty.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, f]),
+                        site,
+                    );
+                    item = out_ty;
+                }
+                "filter" => {
+                    let p =
+                        self.callback(&args[0].1, vec![item.clone().reference(false)], Ty::Bool)?;
+                    cur = self.value(
+                        Ty::adt("Filter", vec![cur_ty, self.ty(p), item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, p]),
+                        site,
+                    );
+                }
+                "filter_map" => {
+                    let out = self.inf.fresh(Class::Any, site);
+                    let f =
+                        self.callback(&args[0].1, vec![item.clone()], Ty::option(out.clone()))?;
+                    let out_ty = self.inf.resolve(&out);
+                    cur = self.value(
+                        Ty::adt("FilterMap", vec![cur_ty, self.ty(f), item, out_ty.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, f]),
+                        site,
+                    );
+                    item = out_ty;
+                }
+                "take" => {
+                    let n = self.expr(&args[0].1, Some(&Ty::USIZE))?;
+                    cur = self.value(
+                        Ty::adt("Take", vec![cur_ty, item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, n]),
+                        site,
+                    );
+                }
+                "skip" => {
+                    let n = self.expr(&args[0].1, Some(&Ty::USIZE))?;
+                    cur = self.value(
+                        Ty::adt("Skip", vec![cur_ty, item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, n]),
+                        site,
+                    );
+                }
+                "skip_while" | "take_while" => {
+                    let p =
+                        self.callback(&args[0].1, vec![item.clone().reference(false)], Ty::Bool)?;
+                    let done = self.constant(Ty::Bool, Constant::Bool(false), site);
+                    let name = if op == "skip_while" {
+                        "SkipWhile"
+                    } else {
+                        "TakeWhile"
+                    };
+                    cur = self.value(
+                        Ty::adt(name, vec![cur_ty, self.ty(p), item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, p, done]),
+                        site,
+                    );
+                }
+                "enumerate" => {
+                    cur = self.value(
+                        Ty::adt("Enumerate", vec![cur_ty, item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, zero]),
+                        site,
+                    );
+                    item = Ty::Tuple(vec![Ty::USIZE, item]);
+                }
+                "inspect" => {
+                    let f =
+                        self.callback(&args[0].1, vec![item.clone().reference(false)], Ty::Unit)?;
+                    cur = self.value(
+                        Ty::adt("Inspect", vec![cur_ty, self.ty(f), item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, f]),
+                        site,
+                    );
+                }
+                "chain" => {
+                    let (other, other_item) = self.lower_nominal_iter(&args[0].1, site)?;
+                    self.inf.unify(&item, &other_item, site)?;
+                    let first = self.value(
+                        Ty::option(cur_ty.clone()),
+                        Rvalue::Aggregate(Some(1), vec![cur]),
+                        site,
+                    );
+                    cur = self.value(
+                        Ty::adt("Chain", vec![cur_ty, self.ty(other), item.clone()]),
+                        Rvalue::Aggregate(None, vec![first, other]),
+                        site,
+                    );
+                }
+                "zip" => {
+                    let (other, other_item) = self.lower_nominal_iter(&args[0].1, site)?;
+                    cur = self.value(
+                        Ty::adt(
+                            "Zip",
+                            vec![cur_ty, self.ty(other), item.clone(), other_item.clone()],
+                        ),
+                        Rvalue::Aggregate(None, vec![cur, other]),
+                        site,
+                    );
+                    item = Ty::Tuple(vec![item, other_item]);
+                }
+                "rev" => {
+                    if !self.world.satisfies(&cur_ty, "DoubleEndedIterator") {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("'{cur_ty}' must implement DoubleEndedIterator for rev()"),
+                        ));
+                    }
+                    cur = self.value(
+                        Ty::adt("Rev", vec![cur_ty, item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur]),
+                        site,
+                    );
+                }
+                "flatten" => {
+                    if self.world.satisfies(&item, "Iterator") {
+                        let inner_item = self
+                            .world
+                            .projection(&item, "Iterator", "Item")
+                            .ok_or_else(|| {
+                                Diagnostic::new("E0501", site, "expected an Iterator.Item type")
+                            })?;
+                        let empty = self.value(
+                            Ty::option(item.clone()),
+                            Rvalue::Aggregate(Some(0), vec![]),
+                            site,
+                        );
+                        cur = self.value(
+                            Ty::adt("Flatten", vec![cur_ty, item, inner_item.clone()]),
+                            Rvalue::Aggregate(None, vec![cur, empty]),
+                            site,
+                        );
+                        item = inner_item;
+                    } else if self.world.satisfies(&item, "IntoIterator") {
+                        let inner_iter = self
+                            .world
+                            .projection(&item, "IntoIterator", "Iter")
+                            .ok_or_else(|| {
+                                Diagnostic::new("E0501", site, "expected an IntoIterator.Iter type")
+                            })?;
+                        let inner_item = self
+                            .world
+                            .projection(&inner_iter, "Iterator", "Item")
+                            .ok_or_else(|| {
+                                Diagnostic::new("E0501", site, "expected an Iterator.Item type")
+                            })?;
+                        let empty = self.value(
+                            Ty::option(inner_iter.clone()),
+                            Rvalue::Aggregate(Some(0), vec![]),
+                            site,
+                        );
+                        cur = self.value(
+                            Ty::adt(
+                                "FlattenInto",
+                                vec![cur_ty, item, inner_iter, inner_item.clone()],
+                            ),
+                            Rvalue::Aggregate(None, vec![cur, empty]),
+                            site,
+                        );
+                        item = inner_item;
+                    } else {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!(
+                                "'{item}' must implement Iterator or IntoIterator for flatten()"
+                            ),
+                        ));
+                    }
+                }
+                "flat_map" => {
+                    let out = self.inf.fresh(Class::Any, site);
+                    let f = self.callback(&args[0].1, vec![item.clone()], out.clone())?;
+                    let src_ty = self.inf.resolve(&out);
+                    if self.world.satisfies(&src_ty, "Iterator") {
+                        let inner_item = self
+                            .world
+                            .projection(&src_ty, "Iterator", "Item")
+                            .ok_or_else(|| {
+                                Diagnostic::new("E0501", site, "expected an Iterator.Item type")
+                            })?;
+                        let empty = self.value(
+                            Ty::option(src_ty.clone()),
+                            Rvalue::Aggregate(Some(0), vec![]),
+                            site,
+                        );
+                        cur = self.value(
+                            Ty::adt(
+                                "FlatMap",
+                                vec![cur_ty, self.ty(f), item, src_ty, inner_item.clone()],
+                            ),
+                            Rvalue::Aggregate(None, vec![cur, f, empty]),
+                            site,
+                        );
+                        item = inner_item;
+                    } else if self.world.satisfies(&src_ty, "IntoIterator") {
+                        let inner_iter = self
+                            .world
+                            .projection(&src_ty, "IntoIterator", "Iter")
+                            .ok_or_else(|| {
+                                Diagnostic::new("E0501", site, "expected an IntoIterator.Iter type")
+                            })?;
+                        let inner_item = self
+                            .world
+                            .projection(&inner_iter, "Iterator", "Item")
+                            .ok_or_else(|| {
+                                Diagnostic::new("E0501", site, "expected an Iterator.Item type")
+                            })?;
+                        let empty = self.value(
+                            Ty::option(inner_iter.clone()),
+                            Rvalue::Aggregate(Some(0), vec![]),
+                            site,
+                        );
+                        cur = self.value(
+                            Ty::adt(
+                                "FlatMapInto",
+                                vec![
+                                    cur_ty,
+                                    self.ty(f),
+                                    item,
+                                    src_ty,
+                                    inner_iter,
+                                    inner_item.clone(),
+                                ],
+                            ),
+                            Rvalue::Aggregate(None, vec![cur, f, empty]),
+                            site,
+                        );
+                        item = inner_item;
+                    } else {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!(
+                                "'{src_ty}' must implement Iterator or IntoIterator for flat_map()"
+                            ),
+                        ));
+                    }
+                }
+                "step_by" => {
+                    let step = self.expr(&args[0].1, Some(&Ty::USIZE))?;
+                    let pos = self.value(Ty::Bool, Rvalue::Binary(">".into(), step, zero), site);
+                    self.value(Ty::Unit, Rvalue::Builtin(Builtin::Assert, vec![pos]), site);
+                    let first = self.constant(Ty::Bool, Constant::Bool(true), site);
+                    cur = self.value(
+                        Ty::adt("StepBy", vec![cur_ty, item.clone()]),
+                        Rvalue::Aggregate(None, vec![cur, step, first]),
+                        site,
+                    );
+                }
+                "copied" => {
+                    let Ty::Ref(_, inner) = &item else {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("copied() requires reference items, found '{item}'"),
+                        ));
+                    };
+                    if !self.world.copy(inner) {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("'{inner}' must implement Copy for copied()"),
+                        ));
+                    }
+                    let elem = (**inner).clone();
+                    cur = self.value(
+                        Ty::adt("Copied", vec![cur_ty, elem.clone()]),
+                        Rvalue::Aggregate(None, vec![cur]),
+                        site,
+                    );
+                    item = elem;
+                }
+                _ => return Err(unknown(op, site)),
+            }
+        }
+        Ok((cur, item))
+    }
     pub(super) fn pipeline(
         &mut self,
         chain: Chain<'_>,
@@ -248,27 +721,28 @@ impl Checker<'_> {
         body: Option<(&Pattern, &ast::Block)>,
         span: Span,
     ) -> DResult<Local> {
+        if binding.is_some() || (body.is_none() && chain.lazy()) {
+            let (it, _) = self.build_lazy_chain(&chain, &chain.steps, span)?;
+            if let Some(name) = binding {
+                let local = self.bind(name, self.ty(it), false)?;
+                self.set(local, Rvalue::Read(Place::new(it)), span);
+                return Ok(local);
+            }
+            return Ok(it);
+        }
         let mut stages = vec![];
         let mut prior_item = None;
-        let (mode, source, steps) = if let Some(saved) = chain.saved {
-            let names = self.adapters[&saved].steps.clone();
-            prior_item = Some(self.adapters[&saved].item.clone());
-            let Ty::Tuple(fields) = self.ty(saved) else {
-                unreachable!()
-            };
+        let force_nominal = chain
+            .steps
+            .iter()
+            .rposition(|(m, _)| matches!(m.kind.as_str(), "rev" | "flatten" | "flat_map"));
+        let (mode, source, steps) = if let Some(k) = force_nominal {
+            let (it, item) = self.build_lazy_chain(&chain, &chain.steps[..=k], span)?;
+            prior_item = Some(item);
+            (None, it, &chain.steps[k + 1..])
+        } else if let Some(saved) = chain.saved {
             let moved = self.value(self.ty(saved), Rvalue::Read(Place::new(saved)), span);
-            let mut unpack = |i: usize| {
-                self.value(
-                    fields[i].clone(),
-                    Rvalue::Read(Place::new(moved).project(Projection::Field(i))),
-                    span,
-                )
-            };
-            let source = unpack(0);
-            for (i, name) in names.into_iter().enumerate() {
-                stages.push((name.kind, unpack(i + 1), name.span));
-            }
-            (None, source, &chain.steps[..])
+            (None, moved, &chain.steps[..])
         } else {
             let (start, args) = chain.steps[0];
             arity(args.len(), 0, start.span)?;
@@ -279,11 +753,9 @@ impl Checker<'_> {
             };
             let source = if let Some(m) = mode {
                 let s = self.storage(chain.base, true)?.auto(span)?;
-                // A user-defined iter method may itself produce a sequence.
-                // Evaluate its receiver only once and iterate the returned value.
-                if let Ty::Adt(owner, _) = &s.ty
-                    && let key = format!("{owner}.{}", start.kind)
-                    && self.world.methods.contains_key(&key)
+                if let Some(key) =
+                    self.world
+                        .resolve_method_for_ty(&s.ty, &start.kind, None, start.span)?
                 {
                     let result = self.invoke(&key, Some(s), args, span)?;
                     if body.is_none() && chain.steps.len() == 1 {
@@ -299,11 +771,7 @@ impl Checker<'_> {
             };
             (mode, source, &chain.steps[1..])
         };
-        let id = if binding.is_some() {
-            source
-        } else {
-            self.sequence_owner(source, span)
-        };
+        let id = self.sequence_owner(source, span);
         let (seq, place) = if let Ty::Ref(_, t) = self.ty(id) {
             if mode.is_none() {
                 return Err(Diagnostic::new(
@@ -349,7 +817,10 @@ impl Checker<'_> {
         let mut len = first_len;
         let mut companion = None;
         let mut position = None;
-        for &(method, args) in steps {
+        let mut partition_pair = None;
+        let mut skip_flags = vec![];
+        let mut step_rems = vec![];
+        for (step_idx, &(method, args)) in steps.iter().enumerate() {
             let site = method.span;
             let op = method.kind.as_str();
             if terminal || args.iter().any(|a| a.0.is_some()) {
@@ -358,7 +829,8 @@ impl Checker<'_> {
             arity(
                 args.len(),
                 match op {
-                    "count" | "sum" | "product" | "min" | "max" | "collect" | "enumerate" => 0,
+                    "count" | "sum" | "product" | "min" | "max" | "collect" | "enumerate"
+                    | "last" | "copied" => 0,
                     "fold" => 2,
                     _ => 1,
                 },
@@ -374,10 +846,21 @@ impl Checker<'_> {
                         || companion.is_some()
                         || (mode.is_none() && !self.world.copy(&elem))
                     {
-                        return Err(Diagnostic::unsupported(
-                            site,
-                            "zip or chain except as the first adapter over two shared or two owned copyable sequences",
-                        ));
+                        let prefix_len = if let Some(base_idx) = force_nominal {
+                            base_idx + 1 + step_idx + 1
+                        } else if chain.saved.is_some() {
+                            step_idx + 1
+                        } else {
+                            step_idx + 2
+                        };
+                        let (it, _new_item) =
+                            self.build_lazy_chain(&chain, &chain.steps[..prefix_len], span)?;
+                        let tail = Chain {
+                            saved: Some(it),
+                            base: chain.base,
+                            steps: chain.steps[prefix_len..].to_vec(),
+                        };
+                        return self.pipeline(tail, None, body, span);
                     }
                     let e = &args[0].1;
                     let (other, other_place) = if mode == Some(false) {
@@ -436,6 +919,29 @@ impl Checker<'_> {
                     continue;
                 }
                 "take" | "skip" => arg = self.expr(&args[0].1, Some(&Ty::USIZE))?,
+                "step_by" => {
+                    arg = self.expr(&args[0].1, Some(&Ty::USIZE))?;
+                    let pos = self.value(Ty::Bool, Rvalue::Binary(">".into(), arg, zero), site);
+                    self.value(Ty::Unit, Rvalue::Builtin(Builtin::Assert, vec![pos]), site);
+                    step_rems.push(self.constant(Ty::USIZE, Constant::Int(0), site));
+                }
+                "copied" => {
+                    let Ty::Ref(_, inner) = &item else {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("copied() requires reference items, found '{item}'"),
+                        ));
+                    };
+                    if !self.world.copy(inner) {
+                        return Err(Diagnostic::new(
+                            "E0501",
+                            site,
+                            format!("'{inner}' must implement Copy for copied()"),
+                        ));
+                    }
+                    item = (**inner).clone();
+                }
                 "enumerate" => {
                     arg = self.constant(Ty::USIZE, Constant::Int(0), site);
                     item = Ty::Tuple(vec![Ty::USIZE, item]);
@@ -457,6 +963,21 @@ impl Checker<'_> {
                         site,
                     ));
                 }
+                "last" => {
+                    result = Some(self.value(
+                        Ty::option(item.clone()),
+                        Rvalue::Aggregate(Some(0), vec![]),
+                        site,
+                    ));
+                }
+                "nth" => {
+                    arg = self.expr(&args[0].1, Some(&Ty::USIZE))?;
+                    result = Some(self.value(
+                        Ty::option(item.clone()),
+                        Rvalue::Aggregate(Some(0), vec![]),
+                        site,
+                    ));
+                }
                 "reduce" | "min" | "max" => {
                     if op == "reduce" {
                         input.push(item.clone());
@@ -474,9 +995,31 @@ impl Checker<'_> {
                         site,
                     ));
                 }
-                "filter" | "find" | "take_while" => {
+                "min_by" | "max_by" => {
+                    let r = item.clone().reference(false);
+                    arg =
+                        self.callback(&args[0].1, vec![r.clone(), r], Ty::adt("Ordering", vec![]))?;
+                    result = Some(self.value(
+                        Ty::option(item.clone()),
+                        Rvalue::Aggregate(Some(0), vec![]),
+                        site,
+                    ));
+                }
+                "partition" => {
                     arg =
                         self.callback(&args[0].1, vec![item.clone().reference(false)], Ty::Bool)?;
+                    let vec_ty = Ty::vector(item.clone());
+                    let yes_vec = self.alloc_fn("Vec.new", &[], Some(&vec_ty), site)?;
+                    let no_vec = self.alloc_fn("Vec.new", &[], Some(&vec_ty), site)?;
+                    partition_pair = Some((yes_vec, no_vec));
+                    result = Some(self.local(Ty::Tuple(vec![vec_ty.clone(), vec_ty]), site));
+                }
+                "filter" | "find" | "take_while" | "skip_while" => {
+                    arg =
+                        self.callback(&args[0].1, vec![item.clone().reference(false)], Ty::Bool)?;
+                    if op == "skip_while" {
+                        skip_flags.push(self.constant(Ty::Bool, Constant::Bool(true), site));
+                    }
                     if op == "find" {
                         result = Some(self.value(
                             Ty::option(item.clone()),
@@ -534,25 +1077,6 @@ impl Checker<'_> {
             }
             terminal = result.is_some();
             stages.push((op.to_owned(), arg, site))
-        }
-        if let Some(name) = binding {
-            if terminal || companion.is_some() || mode.is_some() || !seq.is_adt("Vec") {
-                return Err(Diagnostic::unsupported(
-                    span,
-                    "storing this iterator source",
-                ));
-            }
-            let mut values = vec![id];
-            let mut names = vec![];
-            for (op, arg, site) in stages {
-                names.push(Name::new(op, site));
-                values.push(arg);
-            }
-            let ty = Ty::Tuple(values.iter().map(|&v| self.ty(v)).collect());
-            let local = self.bind(name, ty, false)?;
-            self.set(local, Rvalue::Aggregate(None, values), span);
-            self.adapters.insert(local, Adapter { item, steps: names });
-            return Ok(local);
         }
         if terminal == body.is_some() {
             return Err(Diagnostic::new(
@@ -649,6 +1173,8 @@ impl Checker<'_> {
         } else {
             return Err(Diagnostic::unsupported(span, "consuming array elements"));
         };
+        let mut skip_iter = skip_flags.into_iter();
+        let mut step_iter = step_rems.into_iter();
         for (op, arg, site) in stages {
             let op = op.as_str();
             match op {
@@ -664,6 +1190,56 @@ impl Checker<'_> {
                     self.jump(advance);
                     self.current = keep;
                 }
+                "step_by" => {
+                    let rem = step_iter.next().unwrap();
+                    let skip = self.value(Ty::Bool, Rvalue::Binary(">".into(), rem, zero), site);
+                    let yes = self.new_block();
+                    let keep = self.new_block();
+                    self.end(Term::If(skip, yes, keep));
+                    self.current = yes;
+                    self.bump(rem, "-", site);
+                    self.cleanup(self.scopes.len() - 1, None, site);
+                    self.jump(advance);
+                    self.current = keep;
+                    let one = self.constant(Ty::USIZE, Constant::Int(1), site);
+                    let next_rem =
+                        self.value(Ty::USIZE, Rvalue::Binary("-".into(), arg, one), site);
+                    self.set(rem, Rvalue::Read(Place::new(next_rem)), site);
+                }
+                "copied" => {
+                    let Ty::Ref(_, inner) = self.ty(value) else {
+                        unreachable!()
+                    };
+                    value = self.value(
+                        *inner,
+                        Rvalue::Read(Place::new(value).project(Projection::Deref)),
+                        site,
+                    );
+                }
+                "skip_while" => {
+                    let skipping = skip_iter.next().unwrap();
+                    let check = self.new_block();
+                    let keep = self.new_block();
+                    self.end(Term::If(skipping, check, keep));
+                    self.current = check;
+                    let view = self.value(
+                        self.ty(value).reference(false),
+                        Rvalue::Borrow(false, Place::new(value)),
+                        site,
+                    );
+                    let drop_it = self.apply_slot(arg, vec![view], site)?;
+                    let yes = self.new_block();
+                    let stop = self.new_block();
+                    self.end(Term::If(drop_it, yes, stop));
+                    self.current = yes;
+                    self.cleanup(self.scopes.len() - 1, None, site);
+                    self.jump(advance);
+                    self.current = stop;
+                    let false_const = self.constant(Ty::Bool, Constant::Bool(false), site);
+                    self.set(skipping, Rvalue::Read(Place::new(false_const)), site);
+                    self.jump(keep);
+                    self.current = keep;
+                }
                 "enumerate" => {
                     value = self.value(
                         Ty::Tuple(vec![Ty::USIZE, self.ty(value)]),
@@ -672,7 +1248,22 @@ impl Checker<'_> {
                     );
                     self.bump(arg, "+", site);
                 }
-                "reduce" | "min" | "max" => {
+                "last" => {
+                    self.set(result, Rvalue::Aggregate(Some(1), vec![value]), site);
+                }
+                "nth" => {
+                    let hit = self.value(Ty::Bool, Rvalue::Binary("==".into(), arg, zero), site);
+                    let found = self.new_block();
+                    let skip_it = self.new_block();
+                    self.end(Term::If(hit, found, skip_it));
+                    self.current = found;
+                    self.set(result, Rvalue::Aggregate(Some(1), vec![value]), site);
+                    self.cleanup(self.scopes.len() - 1, None, site);
+                    self.jump(exit);
+                    self.current = skip_it;
+                    self.bump(arg, "-", site);
+                }
+                "reduce" | "min" | "max" | "min_by" | "max_by" => {
                     let has = self.has_tag(&Place::new(result), 1, site);
                     let combine = self.new_block();
                     let first = self.new_block();
@@ -682,6 +1273,29 @@ impl Checker<'_> {
                     self.set(result, Rvalue::Aggregate(Some(1), vec![value]), site);
                     self.jump(done);
                     self.current = combine;
+                    if op == "min_by" || op == "max_by" {
+                        let payload_p = Place::new(result)
+                            .project(Projection::Variant(1))
+                            .project(Projection::Field(0));
+                        let vr = self.value(
+                            self.ty(value).reference(false),
+                            Rvalue::Borrow(false, Place::new(value)),
+                            site,
+                        );
+                        let ar = self.value(
+                            self.ty(value).reference(false),
+                            Rvalue::Borrow(false, payload_p),
+                            site,
+                        );
+                        let ord = self.apply_slot(arg, vec![vr, ar], site)?;
+                        self.emit(Op::End(ar), site);
+                        self.emit(Op::End(vr), site);
+                        let tag = if op == "min_by" { 0 } else { 2 };
+                        let better = self.has_tag(&Place::new(ord), tag, site);
+                        self.end(Term::If(better, first, done));
+                        self.current = done;
+                        continue;
+                    }
                     let acc = self.take_payload(result, 1, site);
                     if op == "reduce" {
                         let reduced = self.apply_slot(arg, vec![acc, value], site)?;
@@ -697,6 +1311,46 @@ impl Checker<'_> {
                     }
                     self.jump(done);
                     self.current = done;
+                }
+                "partition" => {
+                    let (yes_vec, no_vec) = partition_pair.unwrap();
+                    let view = self.value(
+                        self.ty(value).reference(false),
+                        Rvalue::Borrow(false, Place::new(value)),
+                        site,
+                    );
+                    let ok = self.apply_slot(arg, vec![view], site)?;
+                    let yes_b = self.new_block();
+                    let no_b = self.new_block();
+                    let done_b = self.new_block();
+                    self.end(Term::If(ok, yes_b, no_b));
+                    self.current = yes_b;
+                    let ry = self.borrow_storage(
+                        Storage::temp(yes_vec, self.ty(yes_vec)),
+                        true,
+                        None,
+                        site,
+                    )?;
+                    self.value(
+                        Ty::Unit,
+                        Rvalue::Builtin(Builtin::Push, vec![ry, value]),
+                        site,
+                    );
+                    self.jump(done_b);
+                    self.current = no_b;
+                    let rn = self.borrow_storage(
+                        Storage::temp(no_vec, self.ty(no_vec)),
+                        true,
+                        None,
+                        site,
+                    )?;
+                    self.value(
+                        Ty::Unit,
+                        Rvalue::Builtin(Builtin::Push, vec![rn, value]),
+                        site,
+                    );
+                    self.jump(done_b);
+                    self.current = done_b;
                 }
                 "position" => {
                     let i = position.unwrap();
@@ -786,6 +1440,9 @@ impl Checker<'_> {
         }
         self.jump(test);
         self.current = exit;
+        if let Some((yes_vec, no_vec)) = partition_pair {
+            self.set(result, Rvalue::Aggregate(None, vec![yes_vec, no_vec]), span);
+        }
         Ok(result)
     }
 }

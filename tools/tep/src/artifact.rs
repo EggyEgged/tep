@@ -5,7 +5,24 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
+
+pub fn file_digest(path: &Path) -> Result<String> {
+    digest(path)
+}
+pub fn host_object_digest() -> &'static str {
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST.get_or_init(|| blake3::hash(tep_llvm::HOST_OBJECT).to_hex().to_string())
+}
+pub fn clang_version() -> Result<&'static [u8]> {
+    static VERSION: OnceLock<Vec<u8>> = OnceLock::new();
+    if let Some(bytes) = VERSION.get() {
+        return Ok(bytes.as_slice());
+    }
+    let version = tep_llvm::clang().arg("--version").output()?;
+    Ok(VERSION.get_or_init(|| version.stdout).as_slice())
+}
 fn digest(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hash = blake3::Hasher::new();
@@ -24,11 +41,25 @@ pub fn key(ir: &str, profile: &str, emit: Option<Emit>) -> Result<String> {
     hash.update(ir.as_bytes());
     hash.update(profile.as_bytes());
     hash.update(format!("{emit:?}").as_bytes());
-    hash.update(tep_llvm::HOST_OBJECT);
+    hash.update(host_object_digest().as_bytes());
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    let version = tep_llvm::clang().arg("--version").output()?;
-    hash.update(&version.stdout);
+    hash.update(clang_version()?);
     Ok(hash.finalize().to_hex().to_string())
+}
+pub fn matches_receipt(path: &Path, expected_key: Option<&str>) -> Result<bool> {
+    let record = receipt(path);
+    if path.is_symlink() || record.is_symlink() || !path.is_file() || !record.is_file() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(&record)?;
+    if !content.starts_with("tep-v1 ") {
+        return Ok(false);
+    }
+    let hash = digest(path)?;
+    Ok(match expected_key {
+        Some(key) => content == format!("tep-v1 {key} {hash}\n"),
+        None => content.ends_with(&format!(" {hash}\n")),
+    })
 }
 fn receipt(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();

@@ -79,4 +79,5 @@ void tep_rt_float(unsigned err, double x, unsigned single) {
 #include "text.inc"
 #include "io.inc"
 #include "net.inc"
+#include "tls.inc"
 #include "process.inc"

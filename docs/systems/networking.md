@@ -1,37 +1,57 @@
-# Networking and HTTP in 0.3.0-dev.1
+# Networking, HTTP/1.1, and TLS in 0.3.0-dev.2
 
-Experimental std.net provides blocking Linux sockets in native programs.
-Operations return Result with IoError. Name resolution uses getaddrinfo.
-Addresses are UTF-8 hostnames or IP literals and ports are u64 in 0..65536.
-Port zero on bind asks the kernel to select a port. Each socket owns one
-close-on-exec descriptor and closes it on drop. No operation retains a
-borrowed address or byte slice. See the [server and loopback tests](../../examples/apps/server/src/main.tep).
+Experimental `std.net`, `std.http`, and `std.tls` provide blocking Linux
+sockets, strict HTTP/1.1 framing, and verified TLS 1.2+ in native programs.
+See [server](../../examples/apps/server/src/main.tep),
+[taskapi](../../examples/apps/taskapi/README.md), and
+[tools/tep/tests/networking.rs](../../tools/tep/tests/networking.rs).
 
-- `net.TcpListener.bind(address: &str, port: u64)` returns a listener.
-  `accept()` returns an owned TcpStream. `net.TcpStream.connect(address, port)`
-  initiates a connection.
-- Mutable stream `write_all(data: &[u8])` sends the complete slice or
-  reports an error after a possible partial send. `read(limit: usize)`
-  allocates a Vec[u8] and returns up to limit bytes. Empty means EOF.
-  `shutdown()` disables reads and writes. `read_headers(limit)` returns UTF-8
-  through CRLF CRLF, reading one byte at a time. A premature close or
-  oversized header fails. The maximum requested header size is 64 KiB.
-- `net.UdpSocket.bind(address, port)` returns a socket. `send_to(data, address, port)`
-  sends one byte slice. `receive(limit)` allocates a Vec[u8] for one datagram.
-  Oversize packets produce an error and are discarded. Sender addresses
-  are unavailable. Both transport byte limits must be 1 through 16 MiB.
-- Listeners and UDP sockets expose `local_port()`. All three types support
-  `set_timeout(millis: u64)` for individual socket operations. Zero clears
-  the timeout. Name resolution, connection establishment and an entire
-  sequence of reads have no total deadline.
+## std.net
 
-The std.http example serves one request and closes the connection.
-`http.parse_request(headers: String) -> Option[http.Request]` accepts a
-minimal HTTP/1.1 request line with a slash-prefixed target and terminated
-headers. Request owns the method, target and original headers. It does
-limited validation and ignores bodies. `http.respond(stream: &mut net.TcpStream,
-status: u32, json: bool, body: &str)` writes a fixed-length text or JSON
-response. Supported statuses are 200, 400, 404 and 405. Other statuses
-assert. Supply already encoded JSON. The [demo](../../examples/apps/server)
-is for loopback experiments. Full header validation, body framing, TLS,
-a client and persistent connections are pending.
+- `TcpListener`: `bind(address, port)`, `local_port`, `local_addr`, `accept`,
+  `set_timeout`, `close`.
+- `TcpStream`: `connect`, `connect_timeout`, `set_timeout`, `set_read_timeout`,
+  `set_write_timeout`, `set_nodelay`, `local_port`, `local_addr`, `peer_addr`,
+  `write_all`, `read`, `read_headers`, `read_headers_timeout`, `shutdown`,
+  `shutdown_read`, `shutdown_write`, `close`.
+- `UdpSocket`: `bind`, `local_port`, `local_addr`, `set_timeout`,
+  `set_read_timeout`, `set_write_timeout`, `send_to`, `receive`,
+  `receive_from() -> Result[(Vec[u8], String, u64), IoError]`, `close`.
+- `monotonic_ms()` supplies monotonic deadline timestamps. Each socket owns
+  one close-on-exec descriptor and closes it on drop. Limits remain 64 KiB for
+  headers and 1 through 16 MiB for transport buffers.
+
+## std.tls (lazy OpenSSL 4.1.1)
+
+`runtime/tls.inc` loads `libssl` and `libcrypto` lazily via `dlopen`/`dlsym`
+(no `-lssl`/`-lcrypto` link flag on non-TLS binaries) and never calls
+`dlclose` so ASan/LSan symbolization remains intact. Client contexts enforce
+TLS 1.2+ and `SSL_VERIFY_PEER` with hostname or IP checks.
+
+- `TlsStream`: `connect`, `connect_with_ca`, `connect_timeout`,
+  `connect_with_ca_timeout`, `read`, `write_all`, `set_timeout`, `local_port`,
+  `local_addr`, `peer_addr`, `shutdown`, `close`.
+- `TlsAcceptor`: `bind(addr, port, cert_pem, key_pem)`, `local_port`,
+  `local_addr`, `accept`, `set_timeout`, `close`.
+
+HTTPS verification with zero ASan/LSan leaks is exercised by
+`https_tls_verification_and_asan_zero_leaks` in `tools/tep/tests/networking.rs`.
+
+## std.http
+
+- Structured `HttpError`, `Limits` (default 64 KiB headers, 100 headers, 4 MiB
+  body, 10 s timeout), ordered `Headers` with ASCII case-insensitive lookup and
+  CR/LF/NUL validation, `Url.parse`, `percent_decode`, `Response` builders,
+  `Router` with path parameters, and `Client` (`get`, `post`, `put`, `patch`,
+  `delete`, `request`, `with_timeout`, `with_max_body_bytes`, `with_ca_cert`,
+  `with_max_redirects`).
+- Strict streaming helpers: `read_request`, `read_request_with_limits`,
+  `read_request_tls`, `read_request_tls_with_limits`, `write_response`,
+  `write_response_tls`, `read_response`, `read_response_with_limits`,
+  `read_response_tls`, `read_response_tls_with_limits`. Includes
+  `Transfer-Encoding` / `Content-Length` smuggling checks and chunked decoding.
+- Backwards-compatible `parse_request(headers: String)` and `respond(...)`
+  remain available. Known gaps: `read_request` reads headers byte-at-a-time via
+  `net.read_headers`, `parse_request` allocates eagerly via `split()` (see
+  [v03_compare](../../benchmarks/v03_compare/README.md)), `write_response` uses
+  a fixed 10 s timeout, and keep-alive pooling / HTTP/2 / async I/O are pending.

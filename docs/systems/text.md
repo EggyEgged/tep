@@ -1,4 +1,4 @@
-# Text and numbers in 0.3.0-dev.1
+# Text and numbers in 0.3.0-dev.2
 
 These experimental methods operate on UTF-8 `&str` and String views. See
 [words.tep](../../examples/words.tep) for executable examples, including

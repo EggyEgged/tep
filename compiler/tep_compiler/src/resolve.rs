@@ -4,6 +4,7 @@ use crate::{
     types::*,
 };
 mod regions;
+pub(crate) use regions::DEREF_STEP;
 pub type Regions = BTreeMap<Vec<usize>, String>;
 use std::collections::BTreeMap;
 use tep_frontend::{DResult, Diagnostic, Span, ast::*};
@@ -189,7 +190,10 @@ impl World {
                 }
             }
             if Ty::primitive(&name).is_some()
-                || matches!(name.as_str(), "String" | "Vec" | "Box" | "IoError")
+                || matches!(
+                    name.as_str(),
+                    "String" | "Vec" | "Box" | "VecIntoIter" | "IoError"
+                )
             {
                 return Err(Diagnostic::new(
                     "E0202",
@@ -233,11 +237,6 @@ impl World {
                     }
                     if let Some(target) = world.methods.get(name) {
                         params.insert("Self".into(), target.substitute(&params));
-                        if let Some(assoc) = world.traits.method_types.get(name) {
-                            for (field, ty) in assoc {
-                                params.insert(format!("Self.{field}"), ty.substitute(&params));
-                            }
-                        }
                     }
                     for (key, ty) in params.clone() {
                         if let Ty::Param(p) = ty
@@ -246,6 +245,11 @@ impl World {
                             for (field, ty) in fields {
                                 params.insert(format!("{key}.{field}"), ty.clone());
                             }
+                        }
+                    }
+                    if let Some(assoc) = world.traits.method_types.get(name) {
+                        for (field, ty) in assoc {
+                            params.insert(format!("Self.{field}"), ty.substitute(&params));
                         }
                     }
                     let args = f
@@ -363,7 +367,7 @@ impl World {
                     self.canonical(&raw, t.span)
                 };
                 if self.config.layer == Layer::Core
-                    && matches!(name.as_str(), "Vec" | "String" | "Box")
+                    && matches!(name.as_str(), "Vec" | "String" | "Box" | "VecIntoIter")
                 {
                     return Err(Diagnostic::new(
                         "E0701",
@@ -377,7 +381,9 @@ impl World {
                         continue;
                     }
                     let ty = self.ty_inner(arg, params, stack)?;
-                    self.ensure_sized(&ty, arg.span)?;
+                    if !(name == "Box" && args.len() == 1 && matches!(ty, Ty::Dyn(_))) {
+                        self.ensure_sized(&ty, arg.span)?;
+                    }
                     actuals.push(ty);
                 }
                 let count = |want: usize| -> DResult<()> {
@@ -401,7 +407,7 @@ impl World {
                     self.require(Layer::Std, t.span, "IoError")?;
                     count(0)?;
                     Ty::adt("IoError", vec![])
-                } else if matches!(name.as_str(), "String" | "Vec" | "Box") {
+                } else if matches!(name.as_str(), "String" | "Vec" | "Box" | "VecIntoIter") {
                     count(usize::from(name != "String"))?;
                     Ty::Adt(name, actuals)
                 } else if let Some(def) = self.defs.get(&name) {
@@ -536,49 +542,13 @@ impl World {
                 unreachable!()
             };
             let names = type_params(&item)?;
-            let params = names
+            let params: Substitution = names
                 .iter()
                 .map(|n| (n.clone(), Ty::Param(n.clone())))
                 .collect();
             let ty = self.value_with(target, &params)?;
-            if self.config.library_files.contains(&item.span.file)
-                && (ty.is_adt("String") || matches!(ty, Ty::Int(_)))
-                && let Some(interface) = interface
-            {
-                self.implement(interface, &ty, members, &item.params)?;
-                continue;
-            }
-            let Ty::Adt(n, _) = &ty else {
-                return Err(Diagnostic::new(
-                    "E0501",
-                    target.span,
-                    "expected a nominal implementing type",
-                ));
-            };
-            if !self.defs.contains_key(n) && !(builtin && n == "Vec" && interface.is_none()) {
-                return Err(unknown(n, target.span));
-            }
-            let Ty::Adt(_, args) = &ty else {
-                unreachable!()
-            };
-            if let Some(interface) = interface
-                && let TypeKind::Path(path, _) = &interface.kind
-            {
-                let trait_name = self.canonical(&dotted(path), interface.span);
-                if let Some(old) = self
-                    .traits
-                    .implementations
-                    .get(&(trait_name.clone(), n.clone()))
-                {
-                    return Err(Diagnostic::new(
-                        "E0502",
-                        interface.span,
-                        format!("overlapping implementations of {trait_name} for {n}"),
-                    )
-                    .label(*old, "previous implementation"));
-                }
-            }
-            if !builtin && let Some(package) = self.config.packages.get(&item.span.file) {
+            let is_lib = builtin || self.config.library_files.contains(&item.span.file);
+            if !is_lib && let Some(package) = self.config.packages.get(&item.span.file) {
                 let local = |key: &str| {
                     !matches!(
                         key,
@@ -595,8 +565,15 @@ impl World {
                         .get(key)
                         .is_some_and(|it| self.config.packages.get(&it.span.file) == Some(package))
                 };
-                let local_trait=interface.as_ref().is_some_and(|t|matches!(&t.kind,TypeKind::Path(path,_) if local(&self.canonical(&dotted(path),t.span))));
-                if !local(n) && !local_trait {
+                let local_trait = interface.as_ref().is_some_and(|t| {
+                    matches!(&t.kind, TypeKind::Path(path, _) if local(&self.canonical(&dotted(path), t.span)))
+                });
+                let local_target = if interface.is_some() {
+                    covered_local(&ty, &local)
+                } else {
+                    matches!(&ty, Ty::Adt(n, _) if local(n))
+                };
+                if !local_target && !local_trait {
                     return Err(Diagnostic::new(
                         "E0502",
                         target.span,
@@ -604,40 +581,45 @@ impl World {
                     ));
                 }
             }
-            // A permutation of distinct variables still covers the entire
-            // nominal head. Index its bounds by receiver slot, not spelling.
-            let mut ordered = vec![];
-            let mut remaining: BTreeMap<_, _> =
-                item.params.iter().map(|g| (&g.name.kind, g)).collect();
-            for arg in args {
-                if let Ty::Param(key) = arg
-                    && let Some(g) = remaining.remove(key)
-                {
-                    ordered.push(g.clone());
-                }
-            }
-            if !remaining.is_empty() || ordered.len() != args.len() || ordered.len() != names.len()
+            if interface.is_none()
+                && !is_lib
+                && let Ty::Adt(n, _) = &ty
+                && !self.defs.contains_key(n)
             {
-                return Err(Diagnostic::unsupported(
+                return Err(unknown(n, target.span));
+            }
+            if interface.is_none() && !is_lib && !matches!(&ty, Ty::Adt(..)) {
+                return Err(Diagnostic::new(
+                    "E0501",
                     target.span,
-                    "specialized or repeated implementation parameters",
+                    "expected a nominal implementing type",
                 ));
             }
-            if !args.is_empty()
-                && let Some(interface) = interface
-                && let TypeKind::Path(path, _) = &interface.kind
-                && matches!(dotted(path).as_str(), "Drop" | "Copy")
-            {
-                return Err(Diagnostic::unsupported(
-                    interface.span,
-                    "generic Drop or Copy implementations",
-                ));
-            }
-            if let Some(interface) = interface {
-                if let TypeKind::Path(path, args) = &interface.kind
-                    && dotted(path) == "Drop"
-                    && args.is_empty()
-                {
+            let is_drop = interface.as_ref().is_some_and(|iface| {
+                matches!(&iface.kind, TypeKind::Path(path, args) if dotted(path) == "Drop" && args.is_empty())
+            });
+            let is_copy = interface.as_ref().is_some_and(|iface| {
+                matches!(&iface.kind, TypeKind::Path(path, args) if dotted(path) == "Copy" && args.is_empty())
+            });
+            if is_drop || is_copy {
+                let Ty::Adt(n, args) = &ty else {
+                    return Err(Diagnostic::new(
+                        "E0501",
+                        target.span,
+                        "expected a nominal implementing type",
+                    ));
+                };
+                if !self.defs.contains_key(n) {
+                    return Err(unknown(n, target.span));
+                }
+                if !args.is_empty() || !names.is_empty() {
+                    return Err(Diagnostic::unsupported(
+                        interface.as_ref().unwrap().span,
+                        "generic Drop or Copy implementations",
+                    ));
+                }
+                let iface = interface.as_ref().unwrap();
+                if is_drop {
                     let [member] = members.as_slice() else {
                         return Err(Diagnostic::new(
                             "E0501",
@@ -655,7 +637,7 @@ impl World {
                         || f.args.len() != 1
                         || f.args[0].0.kind != "self"
                         || !matches!(f.args[0].1.kind, TypeKind::Ref(_, true, _))
-                        || !matches!(&f.output.kind,TypeKind::Tuple(ts) if ts.is_empty())
+                        || !matches!(&f.output.kind, TypeKind::Tuple(ts) if ts.is_empty())
                     {
                         return Err(Diagnostic::new(
                             "E0501",
@@ -667,7 +649,7 @@ impl World {
                     if def.destructor.is_some() {
                         return Err(Diagnostic::new(
                             "E0502",
-                            interface.span,
+                            iface.span,
                             "duplicate Drop implementation",
                         ));
                     }
@@ -677,24 +659,26 @@ impl World {
                     self.items.insert(key, member.clone());
                     continue;
                 }
-
-                if let TypeKind::Path(path, args) = &interface.kind
-                    && dotted(path) == "Copy"
-                    && args.is_empty()
-                    && members.is_empty()
-                {
-                    let def = self.defs.get_mut(n).unwrap();
-                    if def.copy {
-                        return Err(Diagnostic::new(
-                            "E0502",
-                            interface.span,
-                            "duplicate Copy implementation",
-                        ));
-                    }
-                    def.copy = true;
-                    continue;
+                if !members.is_empty() {
+                    return Err(Diagnostic::new(
+                        "E0501",
+                        item.span,
+                        "Copy accepts an empty implementation",
+                    ));
                 }
-                self.implement(interface, &ty, members, &ordered)?;
+                let def = self.defs.get_mut(n).unwrap();
+                if def.copy {
+                    return Err(Diagnostic::new(
+                        "E0502",
+                        iface.span,
+                        "duplicate Copy implementation",
+                    ));
+                }
+                def.copy = true;
+                continue;
+            }
+            if let Some(interface) = interface {
+                self.implement(interface, &ty, target, members, &item.params)?;
                 continue;
             }
             if members.is_empty() {
@@ -704,23 +688,7 @@ impl World {
                     "only marker traits accept an empty implementation",
                 ));
             }
-            for member in members {
-                let key = format!("{n}.{}", member.name.kind);
-                if let Some(old) = self.items.get(&key) {
-                    return Err(duplicate(&member.name, old.name.span));
-                }
-                if !matches!(member.kind, ItemKind::Function(_)) {
-                    return Err(Diagnostic::new(
-                        "E0501",
-                        member.span,
-                        "associated types require a trait",
-                    ));
-                }
-                let mut method = member.clone();
-                method.params.splice(..0, item.params.clone());
-                self.methods.insert(key.clone(), ty.clone());
-                self.items.insert(key, method);
-            }
+            self.implement_inherent(&ty, target, members, &item.params, item.span)?;
         }
         for def in self.defs.values().filter(|d| d.copy) {
             if def.destructor.is_some()
@@ -761,4 +729,25 @@ pub fn duplicate(name: &Name, previous: Span) -> Diagnostic {
 }
 pub fn unknown(name: &str, span: Span) -> Diagnostic {
     Diagnostic::new("E0201", span, format!("cannot find '{name}' in this scope"))
+}
+fn covered_local(ty: &Ty, local: &impl Fn(&str) -> bool) -> bool {
+    match ty {
+        Ty::Adt(n, _) if local(n) => true,
+        Ty::Param(_) => false,
+        Ty::Ref(_, inner) | Ty::Raw(_, inner) | Ty::Array(inner, _) | Ty::Slice(inner) => {
+            covered_local(inner, local)
+        }
+        Ty::Adt(_, args) | Ty::Tuple(args) => {
+            for arg in args {
+                if matches!(arg, Ty::Param(_)) {
+                    return false;
+                }
+                if covered_local(arg, local) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }

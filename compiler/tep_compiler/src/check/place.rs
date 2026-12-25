@@ -227,9 +227,52 @@ impl Checker<'_> {
         let s = self.storage(x, true)?;
         self.borrow_storage(s, m, inner, span)
     }
+    pub(super) fn trait_vtable(
+        &self,
+        concrete: &Ty,
+        trait_name: &str,
+        require_static: bool,
+        span: Span,
+    ) -> DResult<Vec<String>> {
+        if require_static && self.world.has_ref(concrete) {
+            return Err(Diagnostic::new(
+                "E0411",
+                span,
+                format!("Box[dyn {trait_name}] requires an owned value without borrows"),
+            )
+            .help("use a borrowed '&dyn Trait' or store owned data instead"));
+        }
+        if !self.world.satisfies(concrete, trait_name) {
+            return Err(Diagnostic::new(
+                "E0501",
+                span,
+                format!("'{concrete}' does not implement '{trait_name}'"),
+            ));
+        }
+        let mut table = vec![];
+        for method in self.world.object_methods(trait_name, span)? {
+            let key =
+                self.resolve_method_for_ty(concrete, &method.name.kind, Some(trait_name), span)?;
+            let sig = &self.world.functions[&key];
+            if sig.params.values().any(|t| matches!(t, Ty::Param(_))) {
+                return Err(Diagnostic::unsupported(
+                    span,
+                    "trait objects over generic receivers",
+                ));
+            }
+            if self.world.has_ref(&sig.output) {
+                return Err(Diagnostic::unsupported(
+                    span,
+                    "borrowed return values in virtual signatures",
+                ));
+            }
+            table.push(key);
+        }
+        Ok(table)
+    }
     pub(super) fn borrow_storage(
         &mut self,
-        s: Storage,
+        mut s: Storage,
         m: bool,
         want: Option<&Ty>,
         span: Span,
@@ -240,40 +283,17 @@ impl Checker<'_> {
         if let Some(Ty::Dyn(name)) = want
             && !matches!(s.ty, Ty::Dyn(_))
         {
-            let Ty::Adt(owner, args) = &s.ty else {
-                return Err(Diagnostic::new(
-                    "E0501",
-                    span,
-                    format!("'{}' cannot implement {name} here", s.ty),
-                ));
-            };
-            if !args.is_empty() {
-                return Err(Diagnostic::unsupported(
-                    span,
-                    "trait objects over generic receivers",
-                ));
-            }
-            if !self.world.satisfies(&s.ty, name) {
-                return Err(Diagnostic::new(
-                    "E0501",
-                    span,
-                    format!("'{owner}' does not implement '{name}'"),
-                ));
-            }
-            let mut table = vec![];
-            for method in self.world.object_methods(name, span)? {
-                let key = self.resolve_method(owner, &method.name.kind, Some(name), span)?;
-                let sig = &self.world.functions[&key];
-                if self.world.has_ref(&sig.output)
-                    || sig.args.iter().skip(1).any(|t| self.world.has_ref(t))
-                {
-                    return Err(Diagnostic::unsupported(
+            if s.ty.is_adt("Box") {
+                s = s.deref(span, false)?;
+                if matches!(&s.ty, Ty::Dyn(inner) if inner == name) {
+                    return Ok(self.value(
+                        Ty::Dyn(name.clone()).reference(m),
+                        Rvalue::Borrow(m, s.place),
                         span,
-                        "borrowed values in virtual signatures",
                     ));
                 }
-                table.push(key);
             }
+            let table = self.trait_vtable(&s.ty, name, false, span)?;
             return Ok(self.value(
                 Ty::Dyn(name.clone()).reference(m),
                 Rvalue::Object(m, s.place, table),

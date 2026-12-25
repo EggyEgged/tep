@@ -1,7 +1,8 @@
-# Math, random values and time in 0.3.0-dev.1
+# Math, random values and time in 0.3.0-dev.2
 
 These experimental modules require the std layer. [numeric.tep](../../examples/numeric.tep)
-runs with the interpreter and the native compiler. [The hosted fixture](../../tests/runtime/host.tep)
+and [datetime.tep](../../examples/datetime.tep) run with both the interpreter
+and the native compiler. [The hosted fixture](../../tests/runtime/host.tep)
 shows fallible clock calls in a native executable.
 
 ## std.math
@@ -15,28 +16,39 @@ Libm and the interpreter may differ in last-place rounding. The functions
 is_nan, is_infinite, is_finite and is_normal return bool.
 `clamp(x, lo, hi)` asserts ordered bounds. `gcd(a: u64, b: u64) -> u64`
 uses Euclid's algorithm. `lcm` has the same signature and checks overflow.
-Neither allocates. See [math.tep](../../library/std/math.tep).
+Additional helpers include `fma`, `rem_euclid`, `lerp`, `approx_eq`, `isqrt`,
+and `abs_diff`. None allocate. See [math.tep](../../library/std/math.tep).
 
 ## std.random
 
-`random.seeded(seed: u64) -> random.Random` owns SplitMix64 state. Every
-draw takes a mutable receiver. `next_u64()` advances the stream, `boolean()`
-uses the high bit, and `fraction() -> f64` uses 53 high bits for [0, 1).
-`range(low: u64, high: u64) -> u64` samples [low, high) with rejection,
-expected O(1). Empty or reversed bounds panic. `choose(items: &[T])` returns
-an optional borrow from the slice. `shuffle(items: &mut Vec[T])` uses
-in-place Fisher–Yates in expected O(n). Draws require no heap allocation.
-This generator is for reproducible tests and simulations. Never use it
-for secrets.
+`random.seeded(seed: u64) -> random.Random` owns SplitMix64 state. On native
+Linux, `random.fill_bytes(len)` and `random.from_entropy()` draw from OS
+entropy. Methods include `next_u64()`, `next_u32()`, `boolean()`, `fraction()`,
+`range(low, high)`, `range_i64(low, high)`, `range_f64(low, high)`, `choose`,
+and in-place Fisher–Yates `shuffle`. Only the seeded generator should be used
+for reproducible tests; never use `seeded` for secrets.
 
 ## std.time
 
-`Duration.from_nanos(n: u64)`, from_micros and from_millis store a u64
-nanosecond count. as_nanos, as_micros and as_millis return whole units.
-`add(other: &Duration)` and sub return new durations. Overflow and underflow
-panic. Native Linux `Instant.now()` and `SystemTime.now()` return the
-corresponding clock value inside Result with IoError. `instant.elapsed()`
-returns a fallible monotonic duration. `system.unix_seconds()` returns
-whole seconds since the Unix epoch. `time.sleep(delay: &Duration)` blocks,
-retrying interruptions, and returns `Result[(), IoError]`. Calendar dates,
-time zones and formatting are pending.
+`Duration` supports `from_nanos`, `from_micros`, `from_millis`, `from_secs`,
+`as_nanos`, `as_micros`, `as_millis`, `as_secs`, `subsec_nanos`, `as_secs_f64`,
+`add`, `sub`, `checked_add`, `checked_sub`, and `saturating_sub`. Native Linux
+`Instant.now()`, `SystemTime.now()`, and `time.sleep(&delay)` remain available.
+
+Pure-tep Gregorian calendar types implement Howard Hinnant's formulas with
+strict ISO 8601 / RFC 3339 parsing and formatting (see
+[datetime.tep](../../examples/datetime.tep)):
+
+- `Timestamp` (`secs: i64`, `nanos: u32`): `now`, `from_unix`, `unix_seconds`,
+  `unix_millis`, `subsec_nanos`, `add_duration`, `sub_duration`,
+  `to_utc_datetime`, `to_datetime`.
+- `UtcOffset`: `utc`, `from_hm`, `from_seconds`, `local_for(unix_secs)`,
+  `format_iso`, `parse_iso`.
+- `Date`: `is_leap_year`, `days_in_month`, `from_ymd`, `days_since_epoch`,
+  `from_days_since_epoch`, `day_of_week`, `day_of_year`, `format_iso`,
+  `parse_iso`.
+- `Time`: `from_hms`, `from_hms_nanos`, `format_iso`, `parse_iso`.
+- `DateTime`: `now_utc`, `from_timestamp`, `to_timestamp`, `to_utc`,
+  `format_iso`, `parse_iso`.
+
+Named IANA time-zone databases remain pending.

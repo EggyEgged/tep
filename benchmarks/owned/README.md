@@ -29,3 +29,22 @@ copy, so consuming and cleaning up n records takes O(n) element operations.
 Early exit still pays construction cost. High relative dispersion at short
 durations limits conclusions about small inputs and early exit. This
 experiment measures one x86-64 machine and makes no cross-language claim.
+
+## 0.3.0-dev.2 rerun (against 0.3.0-dev.1 baseline)
+
+The committed [linux-x86_64.json](linux-x86_64.json) remains the historical
+baseline. Re-running `python3 benchmarks/owned/run.py` on 0.3.0-dev.2
+(`target/owned/results.json`, 20 rounds, 1 allocation call in every row):
+
+| Records | Consumed | 0.3.0-dev.1 median ± MAD (µs) | 0.3.0-dev.2 median ± MAD (µs) |
+| ---: | ---: | ---: | ---: |
+| 8,192 | 1 | 43.52 ± 19.50 | 54.47 ± 18.83 |
+| 16,384 | 1 | 127.10 ± 50.20 | 118.96 ± 38.87 |
+| 32,768 | 1 | 322.93 ± 69.01 | 336.85 ± 83.28 |
+| 8,192 | all | 51.57 ± 22.69 | 71.56 ± 10.95 |
+| 16,384 | all | 194.38 ± 19.97 | 116.15 ± 31.04 |
+| 32,768 | all | 346.08 ± 51.11 | 252.79 ± 82.42 |
+
+All rows still make exactly 1 wrapped allocator call; high dispersion at
+short durations limits small-size comparisons. See
+[v03_compare](../v03_compare/README.md) for matched C and Rust controls.

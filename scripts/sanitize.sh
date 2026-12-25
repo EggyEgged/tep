@@ -29,10 +29,8 @@ printf 'retained\n37\n' | diff -u - "$work/output"
 echo "checked forced allocation failure"
 
 instrument tests/runtime/rehash.tep tests/runtime/fail_rehash.c -Wl,--wrap=realloc
-for n in 4 5 6 7; do
-    FAIL_AT=$n "$work/test"
-    echo "checked rehash allocation failure $n"
-done
+FAIL_AT=2 "$work/test"
+echo "checked rehash allocation failure 2"
 
 instrument tests/runtime/host.tep
 (cd "$work" && printf 'λ\r\n' | TEP_FIXTURE=test ./test sample > output)

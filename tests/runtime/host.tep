@@ -3,6 +3,16 @@ import std.env
 import std.io
 import std.time
 import std.path
+import std.random
+import std.math
+import std.json
+
+fn read_via_dyn(src: &mut dyn io.Read) -> Result[Vec[u8], io.Error]:
+    return src.read(64)
+
+fn write_via_dyn(dst: &mut dyn io.Write, data: &[u8]) -> Result[(), io.Error]:
+    dst.write_all(data)?
+    return dst.flush()
 
 fn main() -> Result[(), io.Error]:
     let start = time.Instant.now()?
@@ -36,6 +46,20 @@ fn main() -> Result[(), io.Error]:
     assert(env.executable()?.starts_with("/"))
     assert(not env.temp_dir()?.is_empty())
     assert(not env.vars()?.is_empty())
+    check_paths()?
+    buffered()?
+    check_fs_extended()?
+    check_cursor_and_traits()?
+    check_time()?
+    check_random()?
+    check_math()
+    check_core_helpers()
+    check_json()
+    fs.remove_file("work/log")?
+    fs.remove_dir("work")?
+    return Ok(())
+
+fn check_paths() -> Result[(), io.Error]:
     let root = path.PathBuf.from("work")
     let file = root.join("λ.txt")
     assert(file.is_relative())
@@ -48,9 +72,20 @@ fn main() -> Result[(), io.Error]:
     assert(file.canonicalize().is_err())
     assert(path.PathBuf.from(".profile").extension().is_none())
     assert(path.PathBuf.from("/").parent().is_none())
-    buffered()?
-    fs.remove_file("work/log")?
-    fs.remove_dir("work")?
+
+    var p = path.PathBuf.from("/a//b/./c/../d")
+    assert(p.normalize().as_str() == "/a/b/d")
+    assert(path.PathBuf.from("../../a/../b").normalize().as_str() == "../../b")
+    assert(path.PathBuf.from("./.").normalize().as_str() == ".")
+    assert(path.PathBuf.from("/a/b/file.tar.gz").with_extension("xz").as_str() == "/a/b/file.tar.xz")
+    assert(path.PathBuf.from("/a/b/file.txt").with_extension("").as_str() == "/a/b/file")
+    assert(path.PathBuf.from("/a/b/file.txt").with_file_name("other.bin").as_str() == "/a/b/other.bin")
+    assert(path.PathBuf.from("/a/b/c").starts_with("/a/b"))
+    assert(not path.PathBuf.from("/a/bc").starts_with("/a/b"))
+    assert(path.PathBuf.from("/a/b/c/d").strip_prefix("/a/b").expect("prefix").as_str() == "c/d")
+    assert(path.PathBuf.from("a/b").strip_prefix("/a").is_none())
+    p.push("e")
+    assert(p.as_str() == "/a//b/./c/../d/e")
     return Ok(())
 
 fn buffered() -> Result[(), io.Error]:
@@ -61,7 +96,11 @@ fn buffered() -> Result[(), io.Error]:
     writer.seek(0)?
     writer.write_all("z".bytes())?
     writer.flush()?
-    var reader = io.BufReader.new(fs.open("work/log")?)
+    var inner_w = writer.into_inner()?
+    inner_w.sync_data()?
+    inner_w.close()?
+
+    var reader = io.BufReader.with_capacity(fs.open("work/log")?, 64)
     let line = reader.read_line()?.expect("first")
     assert(line.len() == 8195 and line.ends_with("🐍"))
     assert(reader.read_line()?.expect("blank").is_empty())
@@ -69,4 +108,238 @@ fn buffered() -> Result[(), io.Error]:
     assert(reader.read_line()?.is_none())
     reader.seek(0)?
     assert(reader.read_byte()?.expect("first byte") == 122)
+    assert(reader.read_exact(3)?.len() == 3)
+    assert(reader.seek_from(io.SeekFrom.Start(0))? == 0)
+    assert(reader.read_line_limited(10).is_err())
+    assert(reader.seek_from(io.SeekFrom.End(-3))? == 8198)
+    assert(reader.read_to_string_limited(10)?.as_str() == "end")
+    assert(reader.seek_from(io.SeekFrom.Start(0))? == 0)
+    assert(reader.read_to_end_limited(16).is_err())
+    var inner_r = reader.into_inner()
+    inner_r.close()?
     return Ok(())
+
+fn check_fs_extended() -> Result[(), io.Error]:
+    var opts = fs.OpenOptions.new()
+    opts.write(true)
+    opts.create_new(true)
+    var f = opts.open("work/opts.txt")?
+    f.write_all("hello".bytes())?
+    f.sync_all()?
+    f.close()?
+    assert(opts.open("work/opts.txt").unwrap_err().is_already_exists())
+
+    var app = fs.OpenOptions.new()
+    app.read(true)
+    app.write(true)
+    app.append(true)
+    var af = app.open("work/opts.txt")?
+    af.write_all(" world".bytes())?
+    assert(af.seek_from(io.SeekFrom.Start(0))? == 0)
+    assert(af.read(32)?.len() == 11)
+    af.set_len(5)?
+    af.close()?
+    assert(fs.read_text_limited("work/opts.txt", 5)?.as_str() == "hello")
+    assert(fs.read_text_limited("work/opts.txt", 4).unwrap_err().code() == 90)
+    assert(fs.read_bytes_limited("work/opts.txt", 5)?.len() == 5)
+    assert(fs.read_bytes_limited("work/opts.txt", 4).unwrap_err().code() == 90)
+
+    let atomic_data: Vec[u8] = [1, 2, 3, 4]
+    fs.write_bytes_atomic("work/atomic.bin", &atomic_data)?
+    assert(fs.copy("work/atomic.bin", "work/copy.bin")? == 4)
+    assert(fs.read_bytes("work/copy.bin")?.len() == 4)
+    let m = fs.metadata("work/copy.bin")?
+    assert(m.is_file and not m.is_dir and not m.is_symlink and m.size == 4)
+    fs.set_permissions("work/copy.bin", 0o600)?
+    let m2 = fs.metadata("work/copy.bin")?
+    assert((m2.mode & 0o777) == 0o600)
+
+    # create_dir_all + remove_dir_all must NOT traverse directory symlinks.
+    fs.create_dir_all("work/tree/a/b")?
+    fs.create_dir_all("work/outside")?
+    fs.write_text("work/outside/keep.txt", "safe")?
+    fs.write_text("work/tree/a/file.txt", "bye")?
+    fs.hard_link("work/tree/a/file.txt", "work/tree/a/hard.txt")?
+    fs.symlink("../outside", "work/tree/link_dir")?
+    assert(fs.is_symlink("work/tree/link_dir")?)
+    assert(fs.read_link("work/tree/link_dir")?.as_str() == "../outside")
+    let sm = fs.symlink_metadata("work/tree/link_dir")?
+    assert(sm.is_symlink and not sm.is_dir)
+    let fm = fs.metadata("work/tree/link_dir")?
+    assert(fm.is_dir and not fm.is_symlink)
+    fs.remove_dir_all("work/tree")?
+    assert(not fs.exists("work/tree")?)
+    assert(fs.read_text("work/outside/keep.txt")?.as_str() == "safe")
+    fs.remove_dir_all("work/outside")?
+
+    # Large direct write in BufWriter bypasses buffer.
+    var bw = io.BufWriter.with_capacity(fs.create("work/big.txt")?, 16)
+    let payload = "A".repeat(100)
+    bw.write_str(&payload)?
+    assert(bw.write("!".bytes())? == 1)
+    bw.into_inner()?.close()?
+    assert(fs.file_size("work/big.txt")? == 101)
+    fs.remove_file("work/big.txt")?
+    fs.remove_file("work/opts.txt")?
+    fs.remove_file("work/atomic.bin")?
+    fs.remove_file("work/copy.bin")?
+
+    # temp_file, temp_dir, set_current_dir (restoring cwd).
+    let saved = env.current_dir()?
+    let tf = fs.temp_file("tep_test_")?
+    assert(fs.exists(&tf)?)
+    fs.remove_file(&tf)?
+    let td = fs.temp_dir("tep_dir_")?
+    fs.set_current_dir(&td)?
+    fs.set_current_dir(&saved)?
+    fs.remove_dir_all(&td)?
+    return Ok(())
+
+fn check_cursor_and_traits() -> Result[(), io.Error]:
+    var cur = io.Cursor.new([])
+    write_via_dyn(&mut cur, "abcdef".bytes())?
+    assert(cur.position() == 6)
+    assert(cur.seek_from(io.SeekFrom.Start(2))? == 2)
+    let chunk = read_via_dyn(&mut cur)?
+    assert(chunk.len() == 4 and chunk[0] == 99)
+    assert(cur.seek_from(io.SeekFrom.Current(-4))? == 2)
+    assert(cur.seek_from(io.SeekFrom.End(-1))? == 5)
+    assert(cur.seek_from(io.SeekFrom.Current(-100)).is_err())
+    cur.set_position(8)
+    cur.write_all("!".bytes())?
+    assert(cur.get_ref().len() == 9 and cur.get_ref()[6] == 0 and cur.get_ref()[8] == 33)
+
+    var src = io.Cursor.new(cur.into_inner())
+    var dst = io.Cursor.new([])
+    assert(io.copy_limited(&mut src, &mut dst, 9)? == 9)
+    assert(dst.get_ref().len() == 9)
+    assert(src.seek_from(io.SeekFrom.Start(0))? == 0)
+    var dst2 = io.Cursor.new([])
+    assert(io.copy_limited(&mut src, &mut dst2, 4).unwrap_err().code() == 90)
+    assert(src.seek_from(io.SeekFrom.Start(0))? == 0)
+    assert(io.read_to_end_limited(&mut src, 9)?.len() == 9)
+    assert(src.seek_from(io.SeekFrom.Start(0))? == 0)
+    assert(io.read_to_end_limited(&mut src, 5).unwrap_err().code() == 90)
+    return Ok(())
+
+fn check_time() -> Result[(), io.Error]:
+    let ts = time.Timestamp.now()?
+    assert(ts.unix_seconds() > 0)
+    assert(ts.subsec_nanos() < 1000000000)
+    let dt = time.DateTime.now_utc()?
+    assert(dt.date.year >= 2024)
+    let formatted = dt.format_iso()
+    let parsed = time.DateTime.parse_iso(&formatted).expect("round-trip RFC 3339")
+    assert(parsed.to_timestamp().unix_seconds() == ts.unix_seconds())
+    let off = time.UtcOffset.local_for(ts.unix_seconds())?
+    assert(off.seconds > -86400 and off.seconds < 86400)
+    let d1 = time.Duration.from_secs(2)
+    let d2 = time.Duration.from_millis(500)
+    let d3 = d1.checked_add(&d2).expect("sum")
+    assert(d3.as_secs() == 2 and d3.subsec_nanos() == 500000000)
+    assert(d2.checked_sub(&d1).is_none())
+    assert(d2.saturating_sub(&d1).as_nanos() == 0)
+    return Ok(())
+
+fn check_random() -> Result[(), io.Error]:
+    let entropy = random.fill_bytes(32)?
+    assert(entropy.len() == 32)
+    var rng = random.from_entropy()?
+    let _ = rng.next_u32()
+    for i in 0..20:
+        let x = rng.range_i64(-100, 100)
+        assert(x >= -100 and x < 100)
+        let f = rng.range_f64(-5.0, 5.0)
+        assert(f >= -5.0 and f < 5.0)
+    return Ok(())
+
+fn check_math():
+    assert(math.approx_eq(math.sinh(0.0), 0.0, 1e-12))
+    assert(math.approx_eq(math.cosh(0.0), 1.0, 1e-12))
+    assert(math.approx_eq(math.tanh(1.0), math.sinh(1.0) / math.cosh(1.0), 1e-12))
+    assert(math.approx_eq(math.asinh(math.sinh(1.2)), 1.2, 1e-12))
+    assert(math.approx_eq(math.acosh(math.cosh(1.5)), 1.5, 1e-12))
+    assert(math.approx_eq(math.atanh(math.tanh(0.4)), 0.4, 1e-12))
+    assert(math.approx_eq(math.exp2(3.0), 8.0, 1e-12))
+    assert(math.approx_eq(math.expm1(0.0), 0.0, 1e-12))
+    assert(math.approx_eq(math.log1p(0.0), 0.0, 1e-12))
+    assert(math.copysign(3.5, -2.0) == -3.5)
+    assert(math.approx_eq(math.fma(1.5, 2.0, 0.25), 3.25, 1e-12))
+    assert(math.approx_eq(math.rem_euclid(-1.0, 4.0), 3.0, 1e-12))
+    assert(math.approx_eq(math.lerp(10.0, 20.0, 0.25), 12.5, 1e-12))
+    assert(math.isqrt(0) == 0 and math.isqrt(1) == 1 and math.isqrt(2) == 1 and math.isqrt(15) == 3 and math.isqrt(16) == 4)
+    assert(math.isqrt(u64.MAX) == 4294967295)
+    assert(math.abs_diff(3, 10) == 7 and math.abs_diff(10, 3) == 7)
+
+fn check_core_helpers():
+    assert("HeLLo".eq_ignore_ascii_case("hello"))
+    assert(not "abc".eq_ignore_ascii_case("abcd"))
+    let (left, right) = "a:b:c".rsplit_once(":").expect("rsplit")
+    assert(left == "a:b" and right == "c")
+    assert("xxhelloxx".trim_matches('x') == "hello")
+    assert("🐍🐍ok🐍".trim_matches('🐍') == "ok")
+    assert("-42".parse_i32().expect("i32") == -42)
+    assert("65535".parse_u16().expect("u16") == 65535)
+    assert("256".parse_u8().is_err())
+    assert("123".parse_usize().expect("usize") == 123)
+    let limited = "a,b,c,d".splitn(3, ",")
+    assert(limited.len() == 3 and limited[2] == "c,d")
+    let words: Vec[String] = [String.from("a"), String.from("b"), String.from("c")]
+    assert("-".join(&words).as_str() == "a-b-c")
+    let parts: Vec[&str] = ["x", "y"]
+    assert(",".join_str(&parts).as_str() == "x,y")
+
+    let some_v: Option[i32] = Some(5)
+    let none1: Option[i32] = None
+    let none2: Option[i32] = None
+    let none3: Option[i32] = None
+    assert(some_v.ok_or_else(|| 9).expect("ok") == 5)
+    assert(none1.ok_or_else(|| 9).unwrap_err() == 9)
+    assert(none2.or_option(Some(7)).expect("or_option") == 7)
+    assert(none3.or_else(|| Some(8)).expect("or_else") == 8)
+    let zipped = Some(1).zip(Some(2)).expect("zip")
+    assert(zipped.0 == 1 and zipped.1 == 2)
+    let nested: Option[Option[i32]] = Some(Some(9))
+    assert(nested.flatten().expect("flatten") == 9)
+    var r_ok: Result[i32, i32] = Ok(10)
+    match r_ok.as_mut():
+        case Ok(p):
+            *p = 20
+        case Err(_):
+            assert(false)
+    assert(r_ok.ok().expect("ok") == 20)
+    let r_err1: Result[i32, i32] = Err(3)
+    let r_err2: Result[i32, i32] = Err(3)
+    let r_err3: Result[i32, i32] = Err(3)
+    let r_err4: Result[i32, i32] = Err(3)
+    let ok4: Result[i32, i32] = Ok(4)
+    assert(r_err1.err().expect("err") == 3)
+    assert(r_err2.or_result(ok4).expect("or_result") == 4)
+    let r_rec: Result[i32, i32] = r_err3.or_else(|e| Ok(e + 1))
+    assert(r_rec.expect("or_else") == 4)
+    assert(r_err4.expect_err("must fail") == 3)
+
+fn check_json():
+    assert(json.null().is_null())
+    assert(json.boolean(true).is_bool() and json.boolean(true).as_bool().expect("bool"))
+    let i = json.int(-9007199254740993)
+    assert(i.is_number() and i.as_i64().expect("exact i64") == -9007199254740993)
+    assert(json.number(math.NAN).is_err())
+    assert(json.number(math.INFINITY).is_err())
+    let s = json.string("hi\n\"λ\"").expect("string")
+    assert(s.is_string() and s.as_str().expect("str") == "hi\n\"λ\"")
+    assert(json.escape_string("a\nb\"").as_str() == "\"a\\nb\\\"\"")
+    let items: Vec[json.Value] = [json.int(1), json.boolean(false), json.null()]
+    let arr = json.array(&items).expect("array")
+    assert(arr.is_array() and arr.len() == 3)
+    assert(arr.at_value(1).expect("elem").as_bool().expect("bool") == false)
+    let entries: Vec[(String, json.Value)] = [
+        (String.from("id"), json.int(42)),
+        (String.from("arr"), arr),
+    ]
+    let obj = json.object(&entries).expect("object")
+    assert(obj.is_object() and obj.len() == 2)
+    let keys = obj.keys()
+    assert(keys.len() == 2 and keys[0] == "id" and keys[1] == "arr")
+    let sub = obj.get_value("arr").expect("subtree")
+    assert(sub.at_value(0).expect("first").as_u64().expect("u64") == 1)

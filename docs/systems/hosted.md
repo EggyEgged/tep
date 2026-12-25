@@ -1,4 +1,4 @@
-# Files, streams and processes in 0.3.0-dev.1
+# Files, streams and processes in 0.3.0-dev.2
 
 These experimental APIs require native std on x86-64 Linux with glibc.
 They block the calling thread. Below, host results are written as their
@@ -29,7 +29,15 @@ can panic. Whole-input operations use space proportional to input size.
 | `read_dir(path)` | Vec[String] of UTF-8 names in OS order, excluding dot and dot-dot |
 | `rename(from, to)`, `remove_file(path)` | Rename or unlink. Existing destinations can be replaced by rename |
 | `current_dir()` | Owned absolute working directory |
-| `open(path)`, `create(path)` | Owning File for reading or for writing with truncation |
+| `open(path)`, `create(path)`, `OpenOptions` | Owning `File` for reading, truncating, appending, or `create_new` |
+| `metadata(path)`, `symlink_metadata(path)`, `is_symlink(path)` | File type, mode, size, and mtime (`Metadata`) |
+| `create_dir_all(path)`, `remove_dir_all(path)`, `copy(src, dst)` | Recursive directory helpers and file copy |
+| `write_bytes_atomic(path, data)` | Atomic sibling temp write + rename for raw bytes |
+| `read_text_limited(path, max)`, `read_bytes_limited(path, max)` | Bounded whole-file reads |
+| `set_permissions(path, mode)`, `read_link`, `symlink`, `hard_link`, `set_current_dir`, `temp_file`, `temp_dir` | POSIX metadata, links, cwd, and temporary entries |
+
+`File` also adds `seek_pos`, `sync_all`, `sync_data`, `set_len`, and explicit
+`close(self) -> Result[(), IoError]`.
 
 Checks and subsequent opens are separate operations. Names can change
 between them. The [directory search](../../examples/apps/search) demonstrates
@@ -37,17 +45,19 @@ traversal for trusted local trees. Use an isolated test directory.
 Ordinary writes can leave partial data on error.
 
 `path.PathBuf.from(text: &str)` copies POSIX path spelling.
-`as_str()` borrows it. `join(child: &str)` creates a new buffer and an
-absolute child replaces its base. is_absolute and is_relative inspect
-a leading slash. parent, file_name, file_stem and extension return optional
-borrowed text. A plain relative name has an empty parent. Root has none.
-A leading dot alone does not introduce an extension. `components()`
-allocates a vector of nonempty borrowed slash-separated components.
-These lexical operations preserve dot and parent components and do no
-filesystem access. `canonicalize()` resolves an existing path into a
-fallible owned PathBuf. See [path.tep](../../library/std/path.tep).
+`as_str()` borrows it. `join(child: &str)` returns a new buffer and `push`
+mutates in place; an absolute child replaces the base. `normalize`,
+`with_file_name`, `with_extension`, `starts_with`, and `strip_prefix` perform
+lexical operations without filesystem access, alongside `is_absolute`,
+`is_relative`, `parent`, `file_name`, `file_stem`, `extension`, and
+`components()`. `canonicalize()` resolves an existing path into a fallible
+owned `PathBuf`. See [path.tep](../../library/std/path.tep).
 
 ## std.io and buffered files
+
+`std.io` defines `SeekFrom`, `Read`, `Write`, and `Seek` traits, an in-memory
+`Cursor`, `copy_limited`, `read_to_end_limited`, `write_stderr`, `flush_stderr`,
+`read_line_limited`, and `read_to_end_stdin_limited` alongside stdio helpers.
 
 `io.read_line()` returns a String without LF or CRLF. A blank line succeeds
 and EOF before any bytes returns ENODATA. `io.input(prompt: &str)` writes
@@ -64,15 +74,14 @@ Vec[u8] containing up to limit bytes, empty at EOF. Limits are 1 through
 uses absolute byte positions. Unsupported seeks and offsets above i64.MAX fail.
 File drop closes the descriptor once and reports a close error on stderr.
 
-`io.BufReader.new(file)` and `io.BufWriter.new(file)` consume a File and use
-8 KiB chunks. `reader.read_byte()` and `reader.read_line()` return fallible
-Option[u8] and Option[String]. None indicates EOF. Lines may span chunks and
-use memory proportional to line length. Seek discards prefetched bytes after
-a successful reposition. `writer.write_all(bytes)` can buffer writes.
-Call `writer.flush()?` to observe errors. A partially flushed prefix is
-remembered to avoid duplicating bytes when retrying. Seek flushes first.
-Drop attempts a final flush and reports failure on stderr. Flush does not
-guarantee durable storage.
+`io.BufReader.new(file)` and `BufWriter.new(file)` (plus `with_capacity` and
+`into_inner`) consume a `File` and default to 8 KiB chunks. `BufReader` adds
+`read`, `read_exact`, `read_line_limited`, `read_to_end_limited`,
+`read_to_string_limited`, and `seek_from`. `BufWriter` adds `write`,
+`write_str`, and `seek_from`. Call `writer.flush()?` (or `into_inner()?`) to
+observe errors. A partially flushed prefix is remembered to avoid duplicating
+bytes when retrying. Seek flushes first. Drop attempts a final flush and
+reports failure on stderr. Flush does not guarantee durable storage.
 
 ## std.env and std.process
 
@@ -82,15 +91,13 @@ returns owned NAME=VALUE strings. Invalid UTF-8 fails the whole enumeration.
 `env.current_dir()`, `env.executable()` and `env.temp_dir()` return String.
 Executable lookup requires /proc. The temporary directory uses TMPDIR or /tmp.
 
-`process.Command.new(program: &str)` copies a program name. `arg(value: &str)`
-appends a literal argument. `current_dir(path: &str)` sets a child directory
-and an empty value restores inheritance. Both mutate the command. The command
-is reusable. `status()` waits with inherited stdio and returns u64, with
-signal termination encoded as 128 plus signal number. `output()` waits with
-inherited stdin and captures stdout and stderr separately in temporary files.
-It returns Output with status and two Vec[u8] fields. `stdout_text()` and
-`stderr_text()` validate UTF-8 and allocate copies. Spawn and wait errors
-are distinct from nonzero child exit. The runtime uses posix_spawnp with the
-parent environment and direct argv. No shell is inserted. The call can wait
-indefinitely and consume disk and memory proportional to child output.
-There is no asynchronous handle, timeout, termination or environment override.
+`process.Command.new(program: &str)` supports `arg`, `current_dir`, `env`,
+`env_remove`, `env_clear`, `stdin_bytes`, `stdin_null`, `max_output_bytes`, and
+`timeout_ms`. `status()` waits with inherited stdio (signal exits encoded as
+`128 + signal`). `output()` captures stdout and stderr simultaneously via
+nonblocking `pipe2(O_CLOEXEC | O_NONBLOCK)` and `poll(2)` in
+[runtime/process.inc](../../runtime/process.inc), enforcing configured output
+limits and timeouts without temporary files. `spawn()` returns an owned
+`Child` handle supporting `id()`, `try_wait()`, `wait()`, `wait_timeout(ms)`,
+and `kill()`. `Output` provides `stdout_text()` and `stderr_text()`. The
+runtime uses direct argv with no shell.

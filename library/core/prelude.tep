@@ -30,5 +30,102 @@ pub trait IntoIterator:
     type Iter
     fn into_iter(self) -> Self.Iter
 
+pub trait DoubleEndedIterator:
+    type Item
+    fn next_back(&mut self) -> Option[Self.Item]
+
+pub trait Eq:
+    fn equals(&self, other: &Self) -> bool
+
+pub trait Ord:
+    fn less(&self, other: &Self) -> bool
+
+pub trait Hash:
+    fn hash(&self) -> usize
+
+pub struct RangeIter[T]:
+    current: T
+    end: T
+
+pub struct SliceIter['a, T]:
+    slice: &'a [T]
+    index: usize
+    end: usize
+
+pub struct Map[I, F, T, U]:
+    iter: I
+    func: F
+
+pub struct Filter[I, P, T]:
+    iter: I
+    pred: P
+
+pub struct FilterMap[I, F, T, U]:
+    iter: I
+    func: F
+
+pub struct Take[I, T]:
+    iter: I
+    remaining: usize
+
+pub struct Skip[I, T]:
+    iter: I
+    remaining: usize
+
+pub struct SkipWhile[I, P, T]:
+    iter: I
+    pred: P
+    done: bool
+
+pub struct TakeWhile[I, P, T]:
+    iter: I
+    pred: P
+    done: bool
+
+pub struct Enumerate[I, T]:
+    iter: I
+    count: usize
+
+pub struct Inspect[I, F, T]:
+    iter: I
+    func: F
+
+pub struct Chain[A, B, T]:
+    first: Option[A]
+    second: B
+
+pub struct Zip[A, B, T, U]:
+    first: A
+    second: B
+
+pub struct Rev[I, T]:
+    iter: I
+
+pub struct Flatten[I, Cur, E]:
+    outer: I
+    current: Option[Cur]
+
+pub struct FlattenInto[I, Src, Cur, E]:
+    outer: I
+    current: Option[Cur]
+
+pub struct FlatMap[I, F, T, Cur, E]:
+    iter: I
+    func: F
+    current: Option[Cur]
+
+pub struct FlatMapInto[I, F, T, Src, Cur, E]:
+    iter: I
+    func: F
+    current: Option[Cur]
+
+pub struct StepBy[I, T]:
+    iter: I
+    step: usize
+    first: bool
+
+pub struct Copied[I, T]:
+    iter: I
+
 pub enum AllocError:
     AllocationFailed

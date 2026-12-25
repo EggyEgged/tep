@@ -34,7 +34,8 @@ def build(app):
              for s in ir.splitlines()]
     instrumented.write_text("\n".join(lines) + "\n")
     subprocess.run(["opt", "-passes=verify", "-disable-output", instrumented], check=True)
-    subprocess.run([*flags, instrumented, work / "host.o", "-lm", "-o", work / app], check=True)
+    extra_libs = ["-lsqlite3"] if app == "taskapi" else []
+    subprocess.run([*flags, instrumented, work / "host.o", "-lm", *extra_libs, "-o", work / app], check=True)
 
 
 def run(app, *argv, stdin=b"", code=0):
@@ -69,7 +70,7 @@ with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     if args.sanitize:
         subprocess.run([*flags, "-c", root / "runtime/host.c", "-o", work / "host.o"], check=True)
-    for app in ("calc", "tasks", "wordfreq", "search", "csvstats", "jsonfmt", "life", "server"):
+    for app in ("calc", "tasks", "wordfreq", "search", "csvstats", "jsonfmt", "life", "server", "taskapi"):
         build(app)
     out, err = run("calc", stdin=b"3.5 * (2 + 4)\n5/0\nquit\n")
     assert "21\n" in out and "division by zero" in err
@@ -104,4 +105,9 @@ with tempfile.TemporaryDirectory() as directory:
     request("/", 200, b"Hello from tep!\n")
     request("/status", 200, b'{"ok":true}\n')
     request("/missing", 404, b"not found\n")
-    print("8 application packages passed")
+    subprocess.run(
+        ["python3", apps / "taskapi/integration_test.py", "--binary", work / "taskapi"],
+        check=True,
+        timeout=90,
+    )
+    print("9 application packages passed")

@@ -1,0 +1,147 @@
+import std.io
+import std.json
+import std.time
+
+pub const LEVEL_DEBUG: u8 = 0
+pub const LEVEL_INFO: u8 = 1
+pub const LEVEL_WARN: u8 = 2
+pub const LEVEL_ERROR: u8 = 3
+
+## Structured JSON-line logger writing UTC-timestamped entries to stderr.
+pub struct Logger:
+    min_level: u8
+
+## Parse a case-insensitive log level name (`debug`, `info`, `warn`, `error`).
+pub fn parse_level(text: &str) -> Option[u8]:
+    let lower = text.trim().to_ascii_lowercase()
+    let name = lower.as_str()
+    if name == "debug":
+        return Some(LEVEL_DEBUG)
+    if name == "info":
+        return Some(LEVEL_INFO)
+    if name == "warn":
+        return Some(LEVEL_WARN)
+    if name == "error":
+        return Some(LEVEL_ERROR)
+    return None
+
+## Return the lowercase canonical name for a numeric log level.
+pub fn level_name(level: u8) -> &str:
+    if level == LEVEL_DEBUG:
+        return "debug"
+    if level == LEVEL_INFO:
+        return "info"
+    if level == LEVEL_WARN:
+        return "warn"
+    return "error"
+
+## Return the current UTC wall-clock timestamp formatted as RFC 3339 / ISO 8601.
+pub fn utc_timestamp() -> String:
+    match time.DateTime.now_utc():
+        case Ok(dt):
+            return dt.format_iso()
+        case Err(_):
+            return String.from("1970-01-01T00:00:00Z")
+
+fn format_latency_ms(elapsed: &time.Duration) -> String:
+    let micros = elapsed.as_micros()
+    let whole = micros / 1000
+    let frac = micros % 1000
+    if frac < 10:
+        return f"{whole}.00{frac}"
+    if frac < 100:
+        return f"{whole}.0{frac}"
+    return f"{whole}.{frac}"
+
+fn write_stderr_line(line: &str):
+    match io.write_stderr(line):
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+    match io.flush_stderr():
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+
+fn push_kv_str(out: &mut String, key: &str, value: &str):
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    let escaped = json.escape_string(value)
+    out.push_str(escaped.as_str())
+
+impl Logger:
+    ## Create a logger filtering out entries below `min_level`.
+    pub fn new(min_level: u8) -> Logger:
+        return Logger(min_level=min_level)
+
+    fn emit(&self, level: u8, msg: &str):
+        if level < self.min_level:
+            return
+        let ts = utc_timestamp()
+        let lvl = level_name(level)
+        var line = String.from("{\"ts\":")
+        let ts_esc = json.escape_string(ts.as_str())
+        line.push_str(ts_esc.as_str())
+        push_kv_str(&mut line, "level", lvl)
+        push_kv_str(&mut line, "msg", msg)
+        line.push_str("}\n")
+        write_stderr_line(line.as_str())
+
+    ## Emit a debug-level structured log line.
+    pub fn debug(&self, msg: &str):
+        self.emit(LEVEL_DEBUG, msg)
+
+    ## Emit an info-level structured log line.
+    pub fn info(&self, msg: &str):
+        self.emit(LEVEL_INFO, msg)
+
+    ## Emit a warn-level structured log line.
+    pub fn warn(&self, msg: &str):
+        self.emit(LEVEL_WARN, msg)
+
+    ## Emit an error-level structured log line.
+    pub fn error(&self, msg: &str):
+        self.emit(LEVEL_ERROR, msg)
+
+    ## Emit a structured HTTP request log entry with method, path, status, and latency.
+    pub fn request(&self, method: &str, path: &str, status: u32, elapsed: &time.Duration):
+        var level = LEVEL_INFO
+        if status >= 500:
+            level = LEVEL_ERROR
+        elif status >= 400:
+            level = LEVEL_WARN
+        if level < self.min_level:
+            return
+        let ts = utc_timestamp()
+        let lvl = level_name(level)
+        let lat = format_latency_ms(elapsed)
+        var line = String.from("{\"ts\":")
+        let ts_esc = json.escape_string(ts.as_str())
+        line.push_str(ts_esc.as_str())
+        push_kv_str(&mut line, "level", lvl)
+        push_kv_str(&mut line, "msg", "request")
+        push_kv_str(&mut line, "method", method)
+        push_kv_str(&mut line, "path", path)
+        let tail = f",\"status\":{status},\"latency_ms\":{lat}}}\n"
+        line.push_str(tail.as_str())
+        write_stderr_line(line.as_str())
+
+    ## Emit a structured startup entry including host, port, and database path.
+    pub fn startup(&self, host: &str, port: u64, db_path: &str):
+        if LEVEL_INFO < self.min_level:
+            return
+        let ts = utc_timestamp()
+        var line = String.from("{\"ts\":")
+        let ts_esc = json.escape_string(ts.as_str())
+        line.push_str(ts_esc.as_str())
+        push_kv_str(&mut line, "level", "info")
+        push_kv_str(&mut line, "msg", "server listening")
+        push_kv_str(&mut line, "host", host)
+        let port_part = f",\"port\":{port}"
+        line.push_str(port_part.as_str())
+        push_kv_str(&mut line, "db", db_path)
+        line.push_str("}\n")
+        write_stderr_line(line.as_str())

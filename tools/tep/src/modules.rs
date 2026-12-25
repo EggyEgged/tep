@@ -3,8 +3,264 @@
 use super::{package::Graph, *};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use tep_frontend::FileId;
 use tep_frontend::ast::*;
 type Exports = BTreeMap<String, String>;
+
+fn cached_library(module: &str, source: &str) -> Result<Module, Vec<Diagnostic>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Module>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(parsed) = guard.get(module)
+    {
+        return Ok(parsed.clone());
+    }
+    let src = tep_frontend::Source::new(
+        0,
+        format!("library/{}.tep", module.replace('.', "/")),
+        source,
+    );
+    let (parsed, errors) = tep_frontend::parser::frontend(&src);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(module.to_owned(), parsed.clone());
+    }
+    Ok(parsed)
+}
+
+fn remap_module(module: &mut Module, file: FileId) {
+    for item in &mut module.items {
+        remap_item(item, file);
+    }
+}
+fn remap_item(item: &mut Item, file: FileId) {
+    item.span.file = file;
+    item.name.span.file = file;
+    for attr in &mut item.attrs {
+        attr.name.span.file = file;
+    }
+    for g in &mut item.params {
+        g.name.span.file = file;
+        for b in &mut g.bounds {
+            remap_ty(b, file);
+        }
+    }
+    match &mut item.kind {
+        ItemKind::Import(path) => {
+            for p in path {
+                p.span.file = file;
+            }
+        }
+        ItemKind::Constant(ty, expr) => {
+            remap_ty(ty, file);
+            remap_expr(expr, file);
+        }
+        ItemKind::Alias(ty) => remap_ty(ty, file),
+        ItemKind::Struct(fields) => {
+            for f in fields {
+                f.name.span.file = file;
+                remap_ty(&mut f.ty, file);
+            }
+        }
+        ItemKind::Enum(variants) => {
+            for v in variants {
+                v.name.span.file = file;
+                for f in &mut v.fields {
+                    remap_ty(f, file);
+                }
+            }
+        }
+        ItemKind::Function(func) => {
+            for (n, t) in &mut func.args {
+                n.span.file = file;
+                remap_ty(t, file);
+            }
+            remap_ty(&mut func.output, file);
+            if let Some(body) = &mut func.body {
+                remap_block(body, file);
+            }
+        }
+        ItemKind::Test(block) => remap_block(block, file),
+        ItemKind::Trait(items) => {
+            for i in items {
+                remap_item(i, file);
+            }
+        }
+        ItemKind::Associated(ty) => {
+            if let Some(ty) = ty {
+                remap_ty(ty, file);
+            }
+        }
+        ItemKind::Impl {
+            interface,
+            target,
+            members,
+        } => {
+            if let Some(iface) = interface {
+                remap_ty(iface, file);
+            }
+            remap_ty(target, file);
+            for m in members {
+                remap_item(m, file);
+            }
+        }
+    }
+}
+fn remap_ty(ty: &mut Type, file: FileId) {
+    ty.span.file = file;
+    match &mut ty.kind {
+        TypeKind::Path(path, args) => {
+            for p in path {
+                p.span.file = file;
+            }
+            for a in args {
+                remap_ty(a, file);
+            }
+        }
+        TypeKind::Binding(name, inner) => {
+            name.span.file = file;
+            remap_ty(inner, file);
+        }
+        TypeKind::Ref(_, _, inner) | TypeKind::Raw(_, inner) | TypeKind::Dyn(inner) => {
+            remap_ty(inner, file);
+        }
+        TypeKind::Array(inner, len) => {
+            remap_ty(inner, file);
+            if let Some(n) = len {
+                n.span.file = file;
+            }
+        }
+        TypeKind::Tuple(ts) => {
+            for t in ts {
+                remap_ty(t, file);
+            }
+        }
+        TypeKind::Function(args, ret) => {
+            for a in args {
+                remap_ty(a, file);
+            }
+            remap_ty(ret, file);
+        }
+        TypeKind::Lifetime(_) | TypeKind::Never => {}
+    }
+}
+fn remap_block(block: &mut Block, file: FileId) {
+    for stmt in block {
+        stmt.span.file = file;
+        match &mut stmt.kind {
+            StmtKind::Bind { pat, ty, value, .. } => {
+                remap_pat(pat, file);
+                if let Some(ty) = ty {
+                    remap_ty(ty, file);
+                }
+                remap_expr(value, file);
+            }
+            StmtKind::Assign(lhs, _, rhs) => {
+                remap_expr(lhs, file);
+                remap_expr(rhs, file);
+            }
+            StmtKind::Expr(e) | StmtKind::Return(Some(e)) => remap_expr(e, file),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue | StmtKind::Pass => {}
+            StmtKind::If(branches, other) => {
+                for (cond, body) in branches {
+                    remap_expr(cond, file);
+                    remap_block(body, file);
+                }
+                if let Some(body) = other {
+                    remap_block(body, file);
+                }
+            }
+            StmtKind::While(cond, body) => {
+                remap_expr(cond, file);
+                remap_block(body, file);
+            }
+            StmtKind::For(pat, iter, body) => {
+                remap_pat(pat, file);
+                remap_expr(iter, file);
+                remap_block(body, file);
+            }
+            StmtKind::Match(expr, cases) => {
+                remap_expr(expr, file);
+                for c in cases {
+                    remap_pat(&mut c.pat, file);
+                    if let Some(g) = &mut c.guard {
+                        remap_expr(g, file);
+                    }
+                    remap_block(&mut c.body, file);
+                }
+            }
+            StmtKind::Unsafe(body) => remap_block(body, file),
+        }
+    }
+}
+fn remap_pat(pat: &mut Pattern, file: FileId) {
+    pat.span.file = file;
+    match &mut pat.kind {
+        PatKind::Path(path, args) => {
+            for p in path {
+                p.span.file = file;
+            }
+            if let Some(args) = args {
+                for a in args {
+                    remap_pat(a, file);
+                }
+            }
+        }
+        PatKind::Record(path, fields, _) => {
+            for p in path {
+                p.span.file = file;
+            }
+            for (n, p) in fields {
+                n.span.file = file;
+                remap_pat(p, file);
+            }
+        }
+        PatKind::Tuple(ps) | PatKind::Or(ps) => {
+            for p in ps {
+                remap_pat(p, file);
+            }
+        }
+        PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_) => {}
+    }
+}
+fn remap_expr(expr: &mut Expr, file: FileId) {
+    expr.span.file = file;
+    match &mut expr.kind {
+        ExprKind::List(xs) | ExprKind::Tuple(xs) => {
+            for x in xs {
+                remap_expr(x, file);
+            }
+        }
+        ExprKind::Unary(_, x) | ExprKind::Try(x) => remap_expr(x, file),
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            remap_expr(a, file);
+            remap_expr(b, file);
+        }
+        ExprKind::Call(callee, args) => {
+            remap_expr(callee, file);
+            for (n, a) in args {
+                if let Some(n) = n {
+                    n.span.file = file;
+                }
+                remap_expr(a, file);
+            }
+        }
+        ExprKind::Field(base, name) => {
+            remap_expr(base, file);
+            name.span.file = file;
+        }
+        ExprKind::Closure(_, params, body) => {
+            for p in params {
+                p.span.file = file;
+            }
+            remap_expr(body, file);
+        }
+        ExprKind::Name(_) | ExprKind::Lit(_) | ExprKind::Format(_) => {}
+    }
+}
 
 pub struct Unit {
     pub db: Sources,
@@ -76,14 +332,12 @@ impl Loader<'_> {
         if let Some(done) = self.bundled.get(module) {
             return Ok(done.clone());
         }
+        let mut parsed = cached_library(module, source)?;
         let id = self
             .unit
             .db
             .add(format!("library/{}.tep", module.replace('.', "/")), source);
-        let (parsed, errors) = tep_frontend::parser::frontend(&self.unit.db[id]);
-        if !errors.is_empty() {
-            return Err(errors);
-        }
+        remap_module(&mut parsed, id);
         let mut names = Exports::new();
         let mut exports = Exports::new();
         for mut item in parsed.items {
@@ -113,10 +367,17 @@ impl Loader<'_> {
         if module == "std.net" {
             names.insert("host".into(), "__net".into());
         }
+        if module == "std.tls" {
+            names.insert("host".into(), "__tls".into());
+        }
         if module == "std.http" {
             let net = self.library("std.net", include_str!("../../../library/std/net.tep"))?;
             for (n, key) in net {
                 names.insert(format!("net.{n}"), key);
+            }
+            let tls = self.library("std.tls", include_str!("../../../library/std/tls.tep"))?;
+            for (n, key) in tls {
+                names.insert(format!("tls.{n}"), key);
             }
         }
         self.unit.config.names.insert(id, names);
@@ -202,6 +463,7 @@ impl Loader<'_> {
                         "std.path" => Some(include_str!("../../../library/std/path.tep")),
                         "std.process" => Some(include_str!("../../../library/std/process.tep")),
                         "std.net" => Some(include_str!("../../../library/std/net.tep")),
+                        "std.tls" => Some(include_str!("../../../library/std/tls.tep")),
                         "std.http" => Some(include_str!("../../../library/std/http.tep")),
                         "std.json" => Some(include_str!("../../../library/std/json.tep")),
                         "std.csv" => Some(include_str!("../../../library/std/csv.tep")),

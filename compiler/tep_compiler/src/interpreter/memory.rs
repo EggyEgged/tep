@@ -7,6 +7,8 @@ pub(super) enum Value {
     Empty,
     Function(String),
     Object(Address, Vec<String>),
+    BoxObject(usize, Ty, Vec<String>),
+    VecIntoIter(usize, usize, usize, usize),
     Scalar(Constant),
     Fields(Vec<Value>),
     Enum(usize, Box<Value>),
@@ -51,6 +53,7 @@ pub(super) struct Address {
     pub root: usize,
     pub path: Vec<Part>,
     pub permission: Option<Rc<Loan>>,
+    pub outer_shared: Option<Rc<Loan>>,
 }
 impl Address {
     pub fn new(root: usize) -> Self {
@@ -58,6 +61,7 @@ impl Address {
             root,
             path: vec![],
             permission: None,
+            outer_shared: None,
         }
     }
     pub fn field(mut self, i: usize) -> Self {
@@ -70,7 +74,25 @@ impl Address {
     }
 }
 
+pub(super) fn propagate_shared(outer: &Address, mut inner: Address) -> Address {
+    if let Some(shared) = outer
+        .outer_shared
+        .clone()
+        .or_else(|| outer.permission.clone().filter(|p| !p.exclusive))
+        && inner.outer_shared.is_none()
+    {
+        inner.outer_shared = Some(shared);
+    }
+    inner
+}
+
 impl Machine<'_> {
+    pub(super) fn free_root(&mut self, id: usize) -> Option<Value> {
+        self.loans.remove(&id);
+        self.moved_fields.remove(&id);
+        self.capacity.remove(&id);
+        self.memory.remove(&id)
+    }
     pub(super) fn allocate(&mut self, value: Value) -> usize {
         let id = self.next;
         self.next += 1;
@@ -124,6 +146,9 @@ impl Machine<'_> {
     }
     pub(super) fn read(&mut self, at: &Address, ty: &Ty, span: Span) -> DResult<Value> {
         let copy = self.program.world.copy(ty);
+        if !copy && (at.permission.is_some() || at.outer_shared.is_some()) {
+            return Err(failure(span, "cannot move through a borrow"));
+        }
         self.access(at, !copy, None, span)?;
         self.validate_value(self.get(at, span)?, span)?;
         let value = self.slot(at, span)?;
@@ -135,14 +160,34 @@ impl Machine<'_> {
         } else {
             let moved = std::mem::replace(value, Value::Empty);
             self.retire(at);
+            self.revoke_moved_owners(&moved, span)?;
+            moved
+        })
+    }
+    pub(super) fn take_element(&mut self, at: &Address, ty: &Ty, span: Span) -> DResult<Value> {
+        let copy = self.program.world.copy(ty);
+        self.access(at, !copy, None, span)?;
+        self.validate_value(self.get(at, span)?, span)?;
+        let value = self.slot(at, span)?;
+        if !value.initialized() {
+            return Err(failure(span, "read of moved or uninitialized storage"));
+        }
+        Ok(if copy {
+            value.clone()
+        } else {
+            let moved = std::mem::replace(value, Value::Empty);
+            self.retire(at);
+            self.revoke_moved_owners(&moved, span)?;
             moved
         })
     }
     pub(super) fn follow(&self, mut at: Address, span: Span) -> DResult<Address> {
         for _ in 0..96 {
             match self.get(&at, span)? {
-                Value::Ref(addr) => at = addr.clone(),
-                Value::Owner(root) => at = Address::new(*root),
+                Value::Ref(addr) => at = propagate_shared(&at, addr.clone()),
+                Value::Owner(root) | Value::BoxObject(root, ..) => {
+                    at = propagate_shared(&at, Address::new(*root))
+                }
                 Value::Empty => return Err(failure(span, "uninitialized referent")),
                 _ => return Ok(at),
             }
@@ -168,13 +213,66 @@ impl Machine<'_> {
             _ => Err(failure(span, "expected an initialized sequence")),
         }
     }
-    pub(super) fn address(&self, base: usize, p: &Place, span: Span) -> DResult<Address> {
+    pub(super) fn place_ty_checked(&self, body: &Body, p: &Place, span: Span) -> DResult<Ty> {
+        let mut ty = body
+            .locals
+            .get(p.base)
+            .ok_or_else(|| failure(span, "invalid local index"))?
+            .ty
+            .clone();
+        let world = &self.program.world;
+        for proj in &p.path {
+            ty = match proj {
+                Projection::Deref => match &ty {
+                    Ty::Ref(_, t) | Ty::Raw(_, t) => (**t).clone(),
+                    Ty::Adt(n, args) if n == "Box" && args.len() == 1 => args[0].clone(),
+                    _ => return Err(failure(span, "invalid dereference projection")),
+                },
+                Projection::Field(i) => world
+                    .fields(&ty)
+                    .get(*i)
+                    .ok_or_else(|| failure(span, "field projection out of bounds"))?
+                    .clone(),
+                Projection::Variant(i) => {
+                    let Some((def, _)) = world.def(&ty) else {
+                        return Err(failure(span, "variant projection on non-enum"));
+                    };
+                    if !def.is_enum() || *i >= def.variants.len() {
+                        return Err(failure(span, "variant projection out of bounds"));
+                    }
+                    Ty::tuple(world.payload(&ty, *i))
+                }
+                Projection::Index(local) => {
+                    if *local >= body.locals.len() {
+                        return Err(failure(span, "invalid index local"));
+                    }
+                    ty.sequence_item()
+                        .ok_or_else(|| failure(span, "index projection on non-sequence"))?
+                        .clone()
+                }
+            };
+        }
+        Ok(ty)
+    }
+    pub(super) fn address(
+        &self,
+        base: usize,
+        body: &Body,
+        p: &Place,
+        span: Span,
+    ) -> DResult<Address> {
+        if p.base >= body.locals.len() {
+            return Err(failure(span, "invalid local index"));
+        }
         let mut at = Address::new(base + p.base);
         for part in &p.path {
             at = match part {
                 Projection::Field(i) => at.field(*i),
                 Projection::Variant(i) => at.variant(*i),
                 Projection::Index(local) => {
+                    if *local >= body.locals.len() {
+                        return Err(failure(span, "invalid index local"));
+                    }
                     let i = self.get(&Address::new(base + local), span)?.number(span)?;
                     let (start, lo, len) = self.sequence(at, span)?;
                     if i >= len {
@@ -183,9 +281,12 @@ impl Machine<'_> {
                     start.field(lo + i)
                 }
                 Projection::Deref => match self.get(&at, span)? {
-                    Value::Ref(target) => target.clone(),
-                    Value::Owner(root) => Address::new(*root),
-                    Value::Object(..) | Value::Slice(..) | Value::Scalar(Constant::Text(_)) => at,
+                    Value::Ref(target) => propagate_shared(&at, target.clone()),
+                    Value::Owner(root) => propagate_shared(&at, Address::new(*root)),
+                    Value::BoxObject(..)
+                    | Value::Object(..)
+                    | Value::Slice(..)
+                    | Value::Scalar(Constant::Text(_)) => at,
                     _ => return Err(failure(span, "invalid dereference")),
                 },
             };
@@ -215,6 +316,35 @@ impl Machine<'_> {
             self.invoke(dtor, vec![Value::Ref(at.clone())], depth + 1, span)?;
         }
         match ty {
+            Ty::Adt(name, params)
+                if name == "Box" && matches!(params.first(), Some(Ty::Dyn(_))) =>
+            {
+                let Value::BoxObject(id, concrete_ty, _) = self.get(&at, span)?.clone() else {
+                    return Err(failure(span, "missing boxed trait object identity"));
+                };
+                self.destroy(Address::new(id), &concrete_ty, depth, span)?;
+                self.revoke_root_loans(id, span)?;
+                if self.free_root(id).is_none() {
+                    return Err(failure(span, "allocation already freed"));
+                }
+                self.output.frees += 1;
+            }
+            Ty::Adt(name, params) if name == "VecIntoIter" => {
+                let Value::VecIntoIter(id, start, end, _) = *self.get(&at, span)? else {
+                    return Err(failure(span, "missing vector iterator identity"));
+                };
+                let root = Address::new(id);
+                if world.needs_drop(&params[0]) {
+                    for i in start..end {
+                        self.destroy(root.clone().field(i), &params[0], depth, span)?;
+                    }
+                }
+                self.revoke_root_loans(id, span)?;
+                if self.free_root(id).is_none() {
+                    return Err(failure(span, "allocation already freed"));
+                }
+                self.output.frees += 1;
+            }
             Ty::Adt(name, params) if name == "Box" || ty.is_buffer() => {
                 let Value::Owner(id) = *self.get(&at, span)? else {
                     return Err(failure(span, "missing allocation identity"));
@@ -229,11 +359,10 @@ impl Machine<'_> {
                         self.destroy(root.clone().field(i), &params[0], depth, span)?
                     }
                 }
-                if self.memory.remove(&id).is_none() {
+                self.revoke_root_loans(id, span)?;
+                if self.free_root(id).is_none() {
                     return Err(failure(span, "allocation already freed"));
                 }
-                self.moved_fields.remove(&id);
-                self.capacity.remove(&id);
                 self.output.frees += 1;
             }
             Ty::Array(elem, n) => {
@@ -280,7 +409,13 @@ impl Machine<'_> {
                 let n = self.program.world.fields(&ty).len();
                 *self.slot(&at, span)? = Value::Fields(vec![Value::Empty; n]);
             }
-            ty = self.program.world.projection_ty(&ty, step);
+            ty = self
+                .program
+                .world
+                .fields(&ty)
+                .get(*index)
+                .ok_or_else(|| failure(span, "field projection out of bounds"))?
+                .clone();
             at = at.field(*index);
         }
         Ok(())

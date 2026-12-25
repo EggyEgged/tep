@@ -15,6 +15,14 @@ pre,code,a{font: .96rem/1.6 ui-monospace,monospace}pre{padding:1rem;overflow:aut
 p,code{white-space:pre-wrap;overflow-wrap:anywhere}small{float:right;margin-top:1.4rem;opacity:.7}div{padding-left:1rem}
 @media(max-width:45rem){main{display:block}a{display:inline-block;margin-right:1rem}}
 .filtered{display:none}input{font:inherit;padding:.4rem;border:1px solid var(--line);border-radius:.3rem;width:min(100%,25rem);background:var(--tint);color:inherit}
+.src{float:right;margin-top:1.4rem;margin-left:1rem;font-size:.85rem}
+.mod-nav{margin-bottom:1.2rem;padding-bottom:.8rem;border-bottom:1px solid var(--line)}
+.mod-nav strong{display:block;font-size:.85rem;opacity:.7;margin-bottom:.3rem}
+.impl-block{margin-top:.8rem;border-left:2px solid var(--line);padding-left:1rem}
+.impl-block h3{font-size:1rem;margin:.3rem 0}
+pre.source{line-height:1.45;font-size:.88rem}
+.ln{display:inline-block;width:4ch;text-align:right;margin-right:1.2ch;opacity:.55;user-select:none}
+.line:target{background:color-mix(in srgb,var(--accent) 18%,transparent);display:inline-block;min-width:100%}
 </style>
 <header><strong>tep / API reference</strong><h1>{{title}}</h1><p><input type="search" id="query" aria-label="Search declarations" placeholder="Search names, signatures and docs"> <output id="matches"></output></p></header>
 <main><nav aria-label="Public declarations">{{index}}</nav><section>{{entries}}</section></main>

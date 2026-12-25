@@ -1,0 +1,85 @@
+struct DropItem:
+    id: i32
+
+impl Drop for DropItem:
+    fn drop(&mut self):
+        print(self.id)
+
+struct Holder[I]:
+    iter: I
+
+fn make_window(v: Vec[i32]) -> Take[Skip[VecIntoIter[i32], i32], i32]:
+    return v.into_iter().skip(1).take(3)
+
+fn sum_iter[I: Iterator[Item=i32]](it: I) -> i32:
+    var cur = it
+    var total: i32 = 0
+    while true:
+        match cur.next():
+            case Some(x):
+                total += x
+            case None:
+                return total
+    return total
+
+fn cmp_len(a: &String, b: &String) -> Ordering:
+    if a.len() < b.len():
+        return Ordering.Less
+    if a.len() > b.len():
+        return Ordering.Greater
+    return Ordering.Equal
+
+fn main():
+    let win = make_window([10, 20, 30, 40, 50])
+    print(sum_iter(win))
+
+    var held = Holder(iter=RangeIter.new(1, 6).into_iter().step_by(2))
+    while true:
+        match held.iter.next():
+            case Some(x):
+                print(x)
+            case None:
+                break
+
+    let rev_src = [1, 2, 3, 4].into_iter().rev()
+    print(sum_iter(rev_src.take(2)))
+
+    let base = [1, 2, 3, 4, 5]
+    let slice_it = base.iter()
+    for r in slice_it:
+        print(*r)
+    for x in base.iter().copied().skip_while(|x| *x < 3):
+        print(x)
+
+    var zipped = [1, 2].into_iter().chain([3].into_iter()).zip([10, 20, 30].into_iter()).enumerate()
+    while true:
+        match zipped.next():
+            case Some(entry):
+                let (idx, pair) = entry
+                let (a, b) = pair
+                print(idx)
+                print(a + b)
+            case None:
+                break
+
+    let nested = [[1, 2], [], [3, 4, 5]]
+    let flat = nested.into_iter().flatten()
+    print(flat.last().unwrap_or(0))
+
+    let expanded = [1, 2, 3].into_iter().flat_map(|x| [x, x * 10])
+    print(expanded.nth(3).unwrap_or(0))
+
+    let words = [String.from("pear"), String.from("a"), String.from("cherry"), String.from("fig")]
+    let shortest = words.into_iter().min_by(cmp_len)
+    print(shortest.expect("min"))
+
+    let words2 = [String.from("pear"), String.from("a"), String.from("cherry"), String.from("fig")]
+    print(words2.into_iter().max_by(cmp_len).expect("max"))
+
+    let (evens, odds) = [1, 2, 3, 4, 5, 6].into_iter().partition(|x| *x % 2 == 0)
+    print(evens.len())
+    print(odds.len())
+
+    let early = [DropItem(id=11), DropItem(id=12), DropItem(id=13), DropItem(id=14)].into_iter().skip_while(|d| d.id < 12).take(1)
+    for d in early:
+        print(d.id)

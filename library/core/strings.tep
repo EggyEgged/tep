@@ -78,3 +78,55 @@ fn ascii_case(text: &str, upper: bool) -> String:
             start = i + 1
     out.push_str(text.get_range(start..text.len()).expect("valid suffix"))
     return out
+
+fn splitn['a](text: &'a str, limit: usize, delimiter: &str) -> Vec[&'a str]:
+    var result: Vec[&str] = []
+    if limit == 0:
+        return result
+    var start: usize = 0
+    var pos: usize = 0
+    if limit > 1 and delimiter.len() <= text.len():
+        let last = text.len() - delimiter.len()
+        while pos <= last and result.len() + 1 < limit:
+            let end = pos + delimiter.len()
+            match text.get_range(pos..end):
+                case Some(piece):
+                    if piece == delimiter:
+                        result.push(text.get_range(start..pos).expect("valid delimiter boundary"))
+                        start = end
+                        if end > pos:
+                            pos = end
+                            continue
+                case None:
+                    pass
+            pos += 1
+    result.push(text.get_range(start..text.len()).expect("valid suffix"))
+    return result
+
+fn join(sep: &str, items: &[String]) -> String:
+    var out = String.new()
+    var total: usize = 0
+    for i in 0..items.len():
+        if i > 0:
+            total += sep.len()
+        total += items[i].len()
+    out.reserve(total)
+    for i in 0..items.len():
+        if i > 0:
+            out.push_str(sep)
+        out.push_str(items[i].as_str())
+    return out
+
+fn join_str(sep: &str, items: &[&str]) -> String:
+    var out = String.new()
+    var total: usize = 0
+    for i in 0..items.len():
+        if i > 0:
+            total += sep.len()
+        total += items[i].len()
+    out.reserve(total)
+    for i in 0..items.len():
+        if i > 0:
+            out.push_str(sep)
+        out.push_str(items[i])
+    return out

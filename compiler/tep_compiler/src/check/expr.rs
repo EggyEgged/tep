@@ -43,7 +43,7 @@ impl Checker<'_> {
                 return Ok(id);
             }
         }
-        let id = match &e.kind {
+        let mut id = match &e.kind {
             ExprKind::Lit(l) => self.literal(l, span),
             ExprKind::Format(parts) => self.format_text(parts, span)?,
             ExprKind::Try(x) => self.propagate(x, span)?,
@@ -128,6 +128,17 @@ impl Checker<'_> {
             ExprKind::Closure(m, names, body) => self.closure(*m, names, body, expected, span)?,
         };
         if let Some(t) = expected {
+            let want = self.inf.resolve(t);
+            let got = self.ty(id);
+            if let (Ty::Adt(wn, wargs), Ty::Adt(gn, gargs)) = (&want, &got)
+                && wn == "Box"
+                && gn == "Box"
+                && let (Some(Ty::Dyn(trait_name)), Some(concrete)) = (wargs.first(), gargs.first())
+                && !matches!(concrete, Ty::Dyn(_))
+            {
+                let table = self.trait_vtable(concrete, trait_name, true, span)?;
+                id = self.value(want.clone(), Rvalue::BoxObject(id, table), span);
+            }
             self.expect(id, t, span)?;
         }
         Ok(id)

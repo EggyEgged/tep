@@ -74,7 +74,7 @@ pub fn valid_name(name: &str) -> bool {
         && !name.bytes().any(|c| c.is_ascii_uppercase())
         && !matches!(name, "package" | "core" | "alloc" | "std")
 }
-fn discover(manifest: Option<&Path>) -> Result<PathBuf> {
+pub(super) fn discover(manifest: Option<&Path>) -> Result<PathBuf> {
     if let Some(file) = manifest {
         ensure!(
             file.file_name().is_some_and(|f| f == "tep.toml"),
@@ -353,27 +353,102 @@ struct Workspace {
     members: Vec<PathBuf>,
 }
 
-/// Virtual roots coordinate existing independent path graphs and lockfiles.
-/// Resolve every member path before allowing an action to touch build outputs.
-pub(super) fn workspace(project: &Project) -> Result<Option<Vec<Project>>> {
-    let root = discover(project.manifest_path.as_deref())?;
-    let manifest = fs::read_to_string(root.join("tep.toml"))?;
-    let value: toml::Table = toml::from_str(&manifest)?;
+/// Read-only discovery of workspace members or a single package root.
+/// Never writes `tep.lock`.
+pub(super) fn workspace_roots(
+    manifest: Option<&Path>,
+    package: Option<&str>,
+) -> Result<Vec<(String, PathBuf)>> {
+    let root = discover(manifest)?;
+    let text = fs::read_to_string(root.join("tep.toml"))?;
+    let value: toml::Table = toml::from_str(&text)?;
     if !value.contains_key("workspace") {
-        ensure!(
-            project.package.is_none(),
-            "--package requires a workspace manifest"
-        );
-        return Ok(None);
+        ensure!(package.is_none(), "--package requires a workspace manifest");
+        let m: Manifest = toml::from_str(&text)?;
+        return Ok(vec![(m.package.name, root)]);
     }
-    let layout: WorkspaceRoot = toml::from_str(&manifest)?;
+    let members = read_workspace_members(&root, &text)?;
+    if let Some(name) = package {
+        let file = members
+            .get(name)
+            .with_context(|| format!("unknown workspace package '{name}'"))?;
+        return Ok(vec![(
+            name.to_owned(),
+            file.parent().context("manifest has no directory")?.into(),
+        )]);
+    }
+    Ok(members
+        .into_iter()
+        .map(|(name, file)| (name, file.parent().unwrap().to_path_buf()))
+        .collect())
+}
+
+/// Resolve an enclosing `[workspace]` (if any) or nearest `[package]` root for LSP indexing.
+/// Strictly read-only: never writes `tep.lock`.
+pub(super) fn discover_lsp_roots(path: &Path) -> Vec<PathBuf> {
+    let mut pkg_root = None;
+    let mut ws_root = None;
+    for dir in path.ancestors() {
+        let manifest = dir.join("tep.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&manifest) else {
+            continue;
+        };
+        let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+            continue;
+        };
+        if table.contains_key("workspace") {
+            ws_root = Some((dir.to_path_buf(), text));
+            break;
+        }
+        if pkg_root.is_none() && table.contains_key("package") {
+            pkg_root = Some(dir.to_path_buf());
+        }
+    }
+    if let Some((root, text)) = ws_root
+        && let Ok(members) = read_workspace_members(&root, &text)
+    {
+        return members
+            .into_values()
+            .filter_map(|f| f.parent().map(Path::to_path_buf))
+            .collect();
+    }
+    pkg_root.into_iter().collect()
+}
+
+/// Resolve a manifest path for `tep add` / `tep remove` with optional `-p`.
+pub(super) fn resolve_edit_manifest(
+    manifest: Option<&Path>,
+    package: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    let root = discover(manifest)?;
+    let text = fs::read_to_string(root.join("tep.toml"))?;
+    let value: toml::Table = toml::from_str(&text)?;
+    if !value.contains_key("workspace") {
+        ensure!(package.is_none(), "--package requires a workspace manifest");
+        return Ok(manifest.map(Path::to_path_buf));
+    }
+    let members = read_workspace_members(&root, &text)?;
+    let Some(name) = package else {
+        bail!("select one workspace member with --package NAME");
+    };
+    let file = members
+        .get(name)
+        .with_context(|| format!("unknown workspace package '{name}'"))?;
+    Ok(Some(file.clone()))
+}
+
+fn read_workspace_members(root: &Path, manifest: &str) -> Result<BTreeMap<String, PathBuf>> {
+    let layout: WorkspaceRoot = toml::from_str(manifest)?;
     ensure!(!layout.workspace.members.is_empty(), "empty workspace");
     let mut members = BTreeMap::new();
     for path in layout.workspace.members {
         ensure!(path.is_relative(), "expected relative workspace member");
         let dir = root.join(path).canonicalize()?;
         ensure!(
-            dir != root && dir.starts_with(&root),
+            dir != root && dir.starts_with(root),
             "workspace member must be inside the workspace"
         );
         let file = dir.join("tep.toml");
@@ -389,6 +464,23 @@ pub(super) fn workspace(project: &Project) -> Result<Option<Vec<Project>>> {
             "duplicate workspace package '{name}'"
         );
     }
+    Ok(members)
+}
+
+/// Virtual roots coordinate existing independent path graphs and lockfiles.
+/// Resolve every member path before allowing an action to touch build outputs.
+pub(super) fn workspace(project: &Project) -> Result<Option<Vec<Project>>> {
+    let root = discover(project.manifest_path.as_deref())?;
+    let manifest = fs::read_to_string(root.join("tep.toml"))?;
+    let value: toml::Table = toml::from_str(&manifest)?;
+    if !value.contains_key("workspace") {
+        ensure!(
+            project.package.is_none(),
+            "--package requires a workspace manifest"
+        );
+        return Ok(None);
+    }
+    let mut members = read_workspace_members(&root, &manifest)?;
     if let Some(name) = &project.package {
         ensure!(
             members.contains_key(name),

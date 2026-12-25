@@ -453,3 +453,186 @@ fn run() -> u8:
             .replace("read(&self) -> u8", "read(&self) -> i32"),
     );
 }
+
+#[test]
+fn nested_lifetimes_mixed_adts_and_mutable_entries() {
+    // Nested refs &'a &'b T and &'a mut &'b mut T (clamped to outer loan 'a)
+    checked(
+        r#"fn outer_only['a, 'b](r: &'a &'b i32) -> &'a i32:
+    return *r
+fn reborrow_mut['a, 'b](r: &'a mut &'b mut i32) -> &'a mut i32:
+    return *r"#,
+    )
+    .unwrap();
+    reject(
+        "E0411",
+        r#"fn bad_escape['a, 'b](r: &'a mut &'b mut i32) -> &'b mut i32:
+    return *r"#,
+    );
+    reject(
+        "E0411",
+        r#"fn bad_inner['a, 'b](r: &'a &'b i32) -> &'b i32:
+    return *r"#,
+    );
+
+    // Mixed lifetime+type ADTs: Option[&'a T], Result[&'a T, &'b U], Entry['a, K, V], Box[&'a T]
+    let entry_src = r#"struct Entry['a, K, V]:
+    key: K
+    value: &'a mut V
+
+impl['a, K, V] Entry['a, K, V]:
+    fn into_mut(self) -> &'a mut V:
+        return self.value
+    fn get_mut(&mut self) -> &mut V:
+        return self.value
+    fn or_insert_with[F: FnOnce[V]](self, make: F) -> &'a mut V:
+        let _ = make
+        return self.value
+
+fn pick_res['a, 'b](r: Result[&'a i32, &'b i32]) -> Option[&'a i32]:
+    match r:
+        case Ok(v):
+            return Some(v)
+        case Err(_):
+            return None
+
+fn read_box['a](b: Box[&'a i32]) -> &'a i32:
+    return *b
+
+fn use_entry():
+    var x = 10
+    let y = 20
+    var e = Entry(key=1, value=&mut x)
+    let r = e.or_insert_with(|| y + 1)
+    *r = 30
+    print(x)
+
+fn use_box():
+    var x = 5
+    let b = Box.new(&x)
+    let r = *b
+    drop(b)
+    print(*r)
+    x = 6"#;
+    checked(entry_src).unwrap();
+
+    // Escaping &'a mut V through &mut self must be rejected.
+    reject(
+        "E0411",
+        r#"struct Entry['a, K, V]:
+    key: K
+    value: &'a mut V
+impl['a, K, V] Entry['a, K, V]:
+    fn escape(&mut self) -> &'a mut V:
+        return self.value"#,
+    );
+
+    // Box[&'a T] preserves inner provenance (mutating x while r is live fails E0410).
+    reject(
+        "E0410",
+        r#"fn bad_box():
+    var x = 5
+    let b = Box.new(&x)
+    let r = *b
+    drop(b)
+    x = 6
+    print(*r)"#,
+    );
+
+    // Generic function taking &&i32 does not hit false overlap between [] and [DEREF_STEP].
+    checked(
+        r#"fn unwrap_ref[T](x: &T) -> &T:
+    return x
+fn use_nested():
+    let a = 1
+    let r = &a
+    let rr = unwrap_ref(&r)
+    print(**rr)"#,
+    )
+    .unwrap();
+
+    // Generic function taking &mut T and Option[&mut T].
+    checked(
+        r#"fn id[T](x: T) -> T:
+    return x
+fn use_mut():
+    var a = 1
+    let r = id(&mut a)
+    *r = 2
+    let o = id(Some(&mut a))
+    match o:
+        case Some(p):
+            *p = 3
+        case None:
+            pass"#,
+    )
+    .unwrap();
+
+    // Borrowed associated type in Iterator (`type Item = &'a T`).
+    checked(
+        r#"struct RefIter['a, T]:
+    item: &'a T
+    done: bool
+
+impl['a, T] Iterator for RefIter['a, T]:
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T]:
+        if self.done:
+            return None
+        self.done = true
+        return Some(self.item)
+
+fn use_ref_iter():
+    let x = 99
+    var it = RefIter(item=&x, done=false)
+    let a = it.next()
+    let b = it.next()
+    print(*a.expect("one"))
+    print(b.is_none())"#,
+    )
+    .unwrap();
+
+    // Result with wrong lifetime in return fails E0411.
+    reject(
+        "E0411",
+        r#"fn bad_res['a, 'b](r: Result[&'a i32, &'b i32]) -> &'a i32:
+    match r:
+        case Ok(v):
+            return v
+        case Err(e):
+            return e"#,
+    );
+
+    // Box[dyn Trait] rejects borrowed values and unsized ADTs.
+    reject(
+        "E0411",
+        r#"trait S:
+    fn f(&self)
+struct Borrowed['a]:
+    x: &'a i32
+impl['a] S for Borrowed['a]:
+    fn f(&self):
+        pass
+fn bad():
+    let n = 1
+    let b: Box[dyn S] = Box.new(Borrowed(x=&n))"#,
+    );
+    reject(
+        "E0301",
+        "trait S:\n    fn f(&self)\nfn bad(v: Vec[dyn S]):\n    pass",
+    );
+    reject("E0301", "fn bad(b: Box[str]):\n    pass");
+    reject(
+        "E0504",
+        "trait Bad:\n    fn view(&self) -> &str\nfn f(x: &dyn Bad):\n    pass",
+    );
+    // Single-lifetime ADT with mixed & and &mut fields keeps shared field immutable.
+    reject(
+        "E0402",
+        r#"struct Mixed['a]:
+    ro: &'a i32
+    rw: &'a mut i32
+fn bad['a](m: Mixed['a]):
+    *m.ro = 1"#,
+    );
+}

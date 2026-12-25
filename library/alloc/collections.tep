@@ -1,47 +1,154 @@
-pub trait Eq:
-    fn equals(&self, other: &Self) -> bool
+fn mix_hash(raw: usize) -> usize:
+    var z = raw.wrapping_add(11400714819323198485)
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931)
+    return z ^ (z >> 31)
 
-pub trait Hash:
-    fn hash(&self) -> usize
+enum Slot[K, V]:
+    Empty
+    Occupied(usize, K, V)
 
-impl Eq for String:
-    fn equals(&self, other: &String) -> bool:
-        return self.as_str() == other.as_str()
+fn collect_slots_mut['a, K, V](slice: &'a mut [Slot[K, V]], acc: Vec[(&'a K, &'a mut V)]) -> Vec[(&'a K, &'a mut V)]:
+    var out = acc
+    let n = slice.len()
+    if n == 0:
+        return out
+    if n == 1:
+        match &mut slice[0]:
+            case Slot.Occupied(_, k, v):
+                let kr: &'a K = k
+                out.push((kr, v))
+            case Slot.Empty:
+                pass
+        return out
+    let (left, right) = slice.split_at_mut(n / 2)
+    let after_left = collect_slots_mut(left, out)
+    return collect_slots_mut(right, after_left)
 
-impl Hash for String:
-    fn hash(&self) -> usize:
-        var h: usize = 14695981039346656037
-        for b in self.bytes():
-            h = (h ^ usize.from(*b)).wrapping_mul(1099511628211)
-        return h
-
-impl Eq for i32:
-    fn equals(&self, other: &i32) -> bool:
-        return *self == *other
-
-impl Hash for i32:
-    fn hash(&self) -> usize:
-        return usize.from((*self).truncate_u32())
-
-impl Eq for usize:
-    fn equals(&self, other: &usize) -> bool:
-        return *self == *other
-
-impl Hash for usize:
-    fn hash(&self) -> usize:
-        return *self
-
-struct Entry[K, V]:
-    key: K
-    value: V
+fn collect_slot_values_mut['a, K, V](slice: &'a mut [Slot[K, V]], acc: Vec[&'a mut V]) -> Vec[&'a mut V]:
+    var out = acc
+    let n = slice.len()
+    if n == 0:
+        return out
+    if n == 1:
+        match &mut slice[0]:
+            case Slot.Occupied(_, _, v):
+                out.push(v)
+            case Slot.Empty:
+                pass
+        return out
+    let (left, right) = slice.split_at_mut(n / 2)
+    let after_left = collect_slot_values_mut(left, out)
+    return collect_slot_values_mut(right, after_left)
 
 pub struct HashMap[K, V]:
-    buckets: Vec[Vec[Entry[K, V]]]
+    slots: Vec[Slot[K, V]]
     size: usize
+
+pub enum Entry['a, K, V]:
+    Occupied(&'a mut HashMap[K, V], usize)
+    Vacant(&'a mut HashMap[K, V], usize, usize, K)
+
+pub struct HashMapIter['a, K, V]:
+    slots: &'a [Slot[K, V]]
+    index: usize
+
+impl['a, K, V] Iterator for HashMapIter['a, K, V]:
+    type Item = (&'a K, &'a V)
+    fn next(&mut self) -> Option[(&'a K, &'a V)]:
+        let s = self.slots
+        while self.index < s.len():
+            let i = self.index
+            self.index += 1
+            match &s[i]:
+                case Slot.Occupied(_, k, v):
+                    return Some((k, v))
+                case Slot.Empty:
+                    pass
+        return None
+
+impl['a, K: Eq + Hash, V] Entry['a, K, V]:
+    pub fn is_occupied(&self) -> bool:
+        match self:
+            case Entry.Occupied(_, _):
+                return true
+            case Entry.Vacant(_, _, _, _):
+                return false
+
+    pub fn key(&self) -> &K:
+        match self:
+            case Entry.Occupied(map, idx):
+                match &map.slots[*idx]:
+                    case Slot.Occupied(_, k, _):
+                        return k
+                    case Slot.Empty:
+                        panic("occupied entry missing slot")
+            case Entry.Vacant(_, _, _, k):
+                return k
+
+    pub fn and_modify[F: FnOnce[&mut V, ()]](self, f: F) -> Entry['a, K, V]:
+        match self:
+            case Entry.Occupied(map, idx):
+                match &mut map.slots[idx]:
+                    case Slot.Occupied(_, _, v):
+                        f(v)
+                    case Slot.Empty:
+                        panic("occupied entry missing slot")
+                return Entry.Occupied(map, idx)
+            case Entry.Vacant(map, h, idx, key):
+                return Entry.Vacant(map, h, idx, key)
+
+    pub fn or_insert(self, default: V) -> &'a mut V:
+        match self:
+            case Entry.Occupied(map, idx):
+                match &mut map.slots[idx]:
+                    case Slot.Occupied(_, _, v):
+                        return v
+                    case Slot.Empty:
+                        panic("occupied entry missing slot")
+            case Entry.Vacant(map, h, idx, key):
+                let cap = map.slots.len()
+                if cap > 0 and map.size + 1 <= cap - cap / 4:
+                    map.slots[idx] = Slot.Occupied(h, key, default)
+                    map.size += 1
+                    match &mut map.slots[idx]:
+                        case Slot.Occupied(_, _, v):
+                            return v
+                        case Slot.Empty:
+                            panic("inserted slot missing")
+                return map.insert_new_hashed(h, key, default)
+
+    pub fn or_insert_with[F: FnOnce[V]](self, make: F) -> &'a mut V:
+        match self:
+            case Entry.Occupied(map, idx):
+                match &mut map.slots[idx]:
+                    case Slot.Occupied(_, _, v):
+                        return v
+                    case Slot.Empty:
+                        panic("occupied entry missing slot")
+            case Entry.Vacant(map, h, idx, key):
+                let value = make()
+                let cap = map.slots.len()
+                if cap > 0 and map.size + 1 <= cap - cap / 4:
+                    map.slots[idx] = Slot.Occupied(h, key, value)
+                    map.size += 1
+                    match &mut map.slots[idx]:
+                        case Slot.Occupied(_, _, v):
+                            return v
+                        case Slot.Empty:
+                            panic("inserted slot missing")
+                return map.insert_new_hashed(h, key, value)
+
+    pub fn remove(self) -> Option[V]:
+        match self:
+            case Entry.Occupied(map, idx):
+                return map.remove_at(idx)
+            case Entry.Vacant(_, _, _, _):
+                return None
 
 impl[K: Eq + Hash, V] HashMap[K, V]:
     pub fn new() -> HashMap[K, V]:
-        return HashMap(buckets=[], size=0)
+        return HashMap(slots=[], size=0)
 
     pub fn with_capacity(n: usize) -> HashMap[K, V]:
         var map: HashMap[K, V] = HashMap.new()
@@ -49,7 +156,7 @@ impl[K: Eq + Hash, V] HashMap[K, V]:
         return map
 
     pub fn capacity(&self) -> usize:
-        return self.buckets.len()
+        return self.slots.len()
 
     pub fn len(&self) -> usize:
         return self.size
@@ -64,114 +171,297 @@ impl[K: Eq + Hash, V] HashMap[K, V]:
         if extra > usize.MAX - self.size:
             return Err(AllocError.AllocationFailed)
         let target = self.size + extra
-        var count = self.buckets.len()
-        if target <= count:
+        var cap = self.slots.len()
+        if target == 0:
             return Ok(())
-        if count == 0:
-            count = 8
-        while count < target:
-            if count > usize.MAX / 2:
+        if cap > 0 and target <= cap - cap / 4:
+            return Ok(())
+        if cap == 0:
+            cap = 8
+        while target > cap - cap / 4:
+            if cap > usize.MAX / 2:
                 return Err(AllocError.AllocationFailed)
-            count *= 2
-        # Prepare all fallible storage while the original table is intact.
-        var fresh: Vec[Vec[Entry[K, V]]] = []
-        fresh.try_reserve(count)?
-        var sizes: Vec[usize] = []
-        sizes.try_reserve(count)?
-        var destinations: Vec[usize] = []
-        destinations.try_reserve(self.size)?
-        for i in 0..count:
-            fresh.push([])
-            sizes.push(0)
-        for chain in &self.buckets:
-            for entry in chain:
-                let i = entry.key.hash() % count
-                destinations.push(i)
-                sizes[i] += 1
-        for i in 0..count:
-            fresh[i].try_reserve(sizes[i])?
-        let old = core.mem.replace(&mut self.buckets, fresh)
-        var cursor: usize = 0
-        for chain in old:
-            for entry in chain:
-                self.buckets[destinations[cursor]].push(entry)
-                cursor += 1
+            cap *= 2
+        # Single fallible allocation while the original table stays intact.
+        var fresh: Vec[Slot[K, V]] = []
+        fresh.try_reserve(cap)?
+        for _ in 0..cap:
+            fresh.push(Slot.Empty)
+        let mask = cap - 1
+        let old = core.mem.replace(&mut self.slots, fresh)
+        for slot in old:
+            match slot:
+                case Slot.Occupied(h, k, v):
+                    var idx = h & mask
+                    while true:
+                        var empty = false
+                        match &self.slots[idx]:
+                            case Slot.Empty:
+                                empty = true
+                            case Slot.Occupied(_, _, _):
+                                pass
+                        if empty:
+                            self.slots[idx] = Slot.Occupied(h, k, v)
+                            break
+                        idx = (idx + 1) & mask
+                case Slot.Empty:
+                    pass
         return Ok(())
+
+    fn find_slot(&self, h: usize, key: &K) -> Option[usize]:
+        let cap = self.slots.len()
+        if cap == 0:
+            return None
+        let mask = cap - 1
+        var idx = h & mask
+        while true:
+            match &self.slots[idx]:
+                case Slot.Empty:
+                    return None
+                case Slot.Occupied(eh, k, _):
+                    if *eh == h and k.equals(key):
+                        return Some(idx)
+            idx = (idx + 1) & mask
+        return None
+
+    fn insert_new_hashed(&mut self, h: usize, key: K, value: V) -> &mut V:
+        self.reserve(1)
+        let mask = self.slots.len() - 1
+        var idx = h & mask
+        while true:
+            var empty = false
+            match &self.slots[idx]:
+                case Slot.Empty:
+                    empty = true
+                case Slot.Occupied(_, _, _):
+                    pass
+            if empty:
+                self.slots[idx] = Slot.Occupied(h, key, value)
+                self.size += 1
+                match &mut self.slots[idx]:
+                    case Slot.Occupied(_, _, v):
+                        return v
+                    case Slot.Empty:
+                        panic("inserted slot missing")
+            idx = (idx + 1) & mask
+        panic("unreachable")
+
+    pub fn entry['a](&'a mut self, key: K) -> Entry['a, K, V]:
+        let h = mix_hash(key.hash())
+        let cap = self.slots.len()
+        if cap == 0:
+            return Entry.Vacant(self, h, 0, key)
+        let mask = cap - 1
+        var idx = h & mask
+        while true:
+            match &self.slots[idx]:
+                case Slot.Empty:
+                    return Entry.Vacant(self, h, idx, key)
+                case Slot.Occupied(eh, k, _):
+                    if *eh == h and k.equals(&key):
+                        return Entry.Occupied(self, idx)
+            idx = (idx + 1) & mask
+        return Entry.Vacant(self, h, 0, key)
+
+    pub fn get_or_insert(&mut self, key: K, default: V) -> &mut V:
+        return self.entry(key).or_insert(default)
 
     pub fn keys(&self) -> Vec[&K]:
         var out: Vec[&K] = Vec.with_capacity(self.size)
-        for i in 0..self.buckets.len():
-            for j in 0..self.buckets[i].len():
-                out.push(&self.buckets[i][j].key)
+        for slot in &self.slots:
+            match slot:
+                case Slot.Occupied(_, k, _):
+                    out.push(k)
+                case Slot.Empty:
+                    pass
         return out
 
     pub fn values(&self) -> Vec[&V]:
         var out: Vec[&V] = Vec.with_capacity(self.size)
-        for i in 0..self.buckets.len():
-            for j in 0..self.buckets[i].len():
-                out.push(&self.buckets[i][j].value)
+        for slot in &self.slots:
+            match slot:
+                case Slot.Occupied(_, _, v):
+                    out.push(v)
+                case Slot.Empty:
+                    pass
         return out
 
     pub fn into_entries(self) -> Vec[(K, V)]:
         var out: Vec[(K, V)] = Vec.with_capacity(self.size)
-        for chain in self.buckets:
-            for entry in chain:
-                out.push((entry.key, entry.value))
+        for slot in self.slots:
+            match slot:
+                case Slot.Occupied(_, k, v):
+                    out.push((k, v))
+                case Slot.Empty:
+                    pass
         return out
 
-    fn locate(&self, key: &K) -> Option[usize]:
-        if self.size == 0:
-            return None
-        let i = key.hash() % self.buckets.len()
-        for j in 0..self.buckets[i].len():
-            if self.buckets[i][j].key.equals(key):
-                return Some(j)
-        return None
+    pub fn iter['a](&'a self) -> HashMapIter['a, K, V]:
+        let n = self.slots.len()
+        return HashMapIter(slots=&self.slots[0..n], index=0)
+
+    pub fn iter_mut['a](&'a mut self) -> VecIntoIter[(&'a K, &'a mut V)]:
+        let out: Vec[(&'a K, &'a mut V)] = Vec.with_capacity(self.size)
+        let (_, slice) = self.slots.split_at_mut(0)
+        return VecIntoIter.new(collect_slots_mut(slice, out))
+
+    pub fn values_mut['a](&'a mut self) -> VecIntoIter[&'a mut V]:
+        let out: Vec[&'a mut V] = Vec.with_capacity(self.size)
+        let (_, slice) = self.slots.split_at_mut(0)
+        return VecIntoIter.new(collect_slot_values_mut(slice, out))
+
+    pub fn for_each[F: FnMut[&K, &V, ()]](&self, f: F):
+        var cb = f
+        for slot in &self.slots:
+            match slot:
+                case Slot.Occupied(_, k, v):
+                    cb(k, v)
+                case Slot.Empty:
+                    pass
+
+    pub fn for_each_mut[F: FnMut[&K, &mut V, ()]](&mut self, f: F):
+        var cb = f
+        for i in 0..self.slots.len():
+            match &mut self.slots[i]:
+                case Slot.Occupied(_, k, v):
+                    cb(k, v)
+                case Slot.Empty:
+                    pass
+
+    pub fn retain[F: FnMut[&K, &mut V, bool]](&mut self, keep: F):
+        let cap = self.slots.len()
+        if cap == 0 or self.size == 0:
+            return
+        var f = keep
+        var origin: usize = 0
+        while origin < cap:
+            var is_empty = false
+            match &self.slots[origin]:
+                case Slot.Empty:
+                    is_empty = true
+                case Slot.Occupied(_, _, _):
+                    pass
+            if is_empty:
+                break
+            origin += 1
+        let mask = cap - 1
+        var offset: usize = 1
+        while offset < cap:
+            let i = (origin + offset) & mask
+            var is_empty = false
+            var drop_slot = false
+            match &mut self.slots[i]:
+                case Slot.Empty:
+                    is_empty = true
+                case Slot.Occupied(_, k, v):
+                    if not f(k, v):
+                        drop_slot = true
+            if is_empty:
+                offset += 1
+            elif drop_slot:
+                core.mem.drop(self.remove_at(i))
+            else:
+                offset += 1
 
     pub fn insert(&mut self, key: K, value: V) -> Option[V]:
-        match self.locate(&key):
-            case Some(j):
-                let i = key.hash() % self.buckets.len()
-                return Some(core.mem.replace(&mut self.buckets[i][j].value, value))
-            case None:
-                self.reserve(1)
-                let i = key.hash() % self.buckets.len()
-                self.buckets[i].push(Entry(key=key, value=value))
-                self.size += 1
-                return None
+        let h = mix_hash(key.hash())
+        let cap = self.slots.len()
+        if cap > 0:
+            let mask = cap - 1
+            var idx = h & mask
+            while true:
+                var found = false
+                var empty = false
+                match &self.slots[idx]:
+                    case Slot.Empty:
+                        empty = true
+                    case Slot.Occupied(eh, k, _):
+                        if *eh == h and k.equals(&key):
+                            found = true
+                if found:
+                    match &mut self.slots[idx]:
+                        case Slot.Occupied(_, _, v):
+                            # Preserve original key; incoming key drops at return.
+                            return Some(core.mem.replace(v, value))
+                        case Slot.Empty:
+                            panic("occupied slot missing")
+                if empty:
+                    break
+                idx = (idx + 1) & mask
+        let _ = self.insert_new_hashed(h, key, value)
+        return None
 
     pub fn contains_key(&self, key: &K) -> bool:
-        return self.locate(key).is_some()
+        let h = mix_hash(key.hash())
+        return self.find_slot(h, key).is_some()
 
     pub fn get(&self, key: &K) -> Option[&V]:
-        match self.locate(key):
-            case Some(j):
-                let i = key.hash() % self.buckets.len()
-                return Some(&self.buckets[i][j].value)
+        let h = mix_hash(key.hash())
+        match self.find_slot(h, key):
+            case Some(idx):
+                match &self.slots[idx]:
+                    case Slot.Occupied(_, _, v):
+                        return Some(v)
+                    case Slot.Empty:
+                        return None
             case None:
                 return None
 
     pub fn get_mut(&mut self, key: &K) -> Option[&mut V]:
-        match self.locate(key):
-            case Some(j):
-                let i = key.hash() % self.buckets.len()
-                return Some(&mut self.buckets[i][j].value)
+        let h = mix_hash(key.hash())
+        match self.find_slot(h, key):
+            case Some(idx):
+                match &mut self.slots[idx]:
+                    case Slot.Occupied(_, _, v):
+                        return Some(v)
+                    case Slot.Empty:
+                        return None
             case None:
                 return None
 
+    fn remove_at(&mut self, start: usize) -> Option[V]:
+        let cap = self.slots.len()
+        let mask = cap - 1
+        var hole = start
+        let removed = core.mem.replace(&mut self.slots[hole], Slot.Empty)
+        self.size -= 1
+        var scan = (hole + 1) & mask
+        while true:
+            var done = false
+            var move_slot = false
+            match &self.slots[scan]:
+                case Slot.Empty:
+                    done = true
+                case Slot.Occupied(h, _, _):
+                    let ideal = *h & mask
+                    let dist_scan = (scan + cap - ideal) & mask
+                    let dist_hole = (scan + cap - hole) & mask
+                    if dist_scan >= dist_hole:
+                        move_slot = true
+            if done:
+                break
+            if move_slot:
+                let moved = core.mem.replace(&mut self.slots[scan], Slot.Empty)
+                self.slots[hole] = moved
+                hole = scan
+            scan = (scan + 1) & mask
+        match removed:
+            case Slot.Occupied(_, _, v):
+                return Some(v)
+            case Slot.Empty:
+                return None
+
     pub fn remove(&mut self, key: &K) -> Option[V]:
-        match self.locate(key):
-            case Some(j):
-                let i = key.hash() % self.buckets.len()
-                self.size -= 1
-                let removed = self.buckets[i].swap_remove(j)
-                return Some(removed.value)
+        let h = mix_hash(key.hash())
+        match self.find_slot(h, key):
+            case Some(idx):
+                return self.remove_at(idx)
             case None:
                 return None
 
     pub fn clear(&mut self):
-        for i in 0..self.buckets.len():
-            self.buckets[i].clear()
+        for i in 0..self.slots.len():
+            self.slots[i] = Slot.Empty
         self.size = 0
 
 pub struct HashSet[T]:
@@ -180,6 +470,15 @@ pub struct HashSet[T]:
 impl[T: Eq + Hash] HashSet[T]:
     pub fn new() -> HashSet[T]:
         return HashSet(table=HashMap.new())
+
+    pub fn with_capacity(n: usize) -> HashSet[T]:
+        return HashSet(table=HashMap.with_capacity(n))
+
+    pub fn reserve(&mut self, extra: usize):
+        self.table.reserve(extra)
+
+    pub fn try_reserve(&mut self, extra: usize) -> Result[(), AllocError]:
+        return self.table.try_reserve(extra)
 
     pub fn insert(&mut self, item: T) -> bool:
         return self.table.insert(item, ()).is_none()
@@ -200,10 +499,13 @@ impl[T: Eq + Hash] HashSet[T]:
         self.table.clear()
 
     pub fn is_subset(&self, other: &HashSet[T]) -> bool:
-        for chain in &self.table.buckets:
-            for entry in chain:
-                if not other.contains(&entry.key):
-                    return false
+        for slot in &self.table.slots:
+            match slot:
+                case Slot.Occupied(_, key, _):
+                    if not other.contains(key):
+                        return false
+                case Slot.Empty:
+                    pass
         return true
 
     pub fn is_superset(&self, other: &HashSet[T]) -> bool:
@@ -214,29 +516,46 @@ impl[T: Eq + Hash] HashSet[T]:
 
     pub fn union(self, other: HashSet[T]) -> HashSet[T]:
         var result = self
-        for (key, _) in other.table.into_entries():
-            let _ = result.insert(key)
+        result.reserve(other.len())
+        for slot in other.table.slots:
+            match slot:
+                case Slot.Occupied(_, key, _):
+                    let _ = result.insert(key)
+                case Slot.Empty:
+                    pass
         return result
 
     pub fn intersection(self, other: &HashSet[T]) -> HashSet[T]:
         var result: HashSet[T] = HashSet.new()
-        for (key, _) in self.table.into_entries():
-            if other.contains(&key):
-                let _ = result.insert(key)
+        for slot in self.table.slots:
+            match slot:
+                case Slot.Occupied(_, key, _):
+                    if other.contains(&key):
+                        let _ = result.insert(key)
+                case Slot.Empty:
+                    pass
         return result
 
     pub fn difference(self, other: &HashSet[T]) -> HashSet[T]:
         var result: HashSet[T] = HashSet.new()
-        for (key, _) in self.table.into_entries():
-            if not other.contains(&key):
-                let _ = result.insert(key)
+        for slot in self.table.slots:
+            match slot:
+                case Slot.Occupied(_, key, _):
+                    if not other.contains(&key):
+                        let _ = result.insert(key)
+                case Slot.Empty:
+                    pass
         return result
 
     pub fn symmetric_difference(self, other: HashSet[T]) -> HashSet[T]:
         var result = self
-        for (key, _) in other.table.into_entries():
-            if not result.remove(&key):
-                let _ = result.insert(key)
+        for slot in other.table.slots:
+            match slot:
+                case Slot.Occupied(_, key, _):
+                    if not result.remove(&key):
+                        let _ = result.insert(key)
+                case Slot.Empty:
+                    pass
         return result
 
 ## Circular buffer. Occupied slots form a single run starting at head.
@@ -245,9 +564,33 @@ pub struct Deque[T]:
     head: usize
     size: usize
 
+pub struct DequeIntoIter[T]:
+    inner: Deque[T]
+
+impl[T] IntoIterator for Deque[T]:
+    type Item = T
+    type Iter = DequeIntoIter[T]
+    fn into_iter(self) -> DequeIntoIter[T]:
+        return DequeIntoIter(inner=self)
+
+impl[T] Iterator for DequeIntoIter[T]:
+    type Item = T
+    fn next(&mut self) -> Option[T]:
+        return self.inner.pop_front()
+
+impl[T] DoubleEndedIterator for DequeIntoIter[T]:
+    type Item = T
+    fn next_back(&mut self) -> Option[T]:
+        return self.inner.pop_back()
+
 impl[T] Deque[T]:
     pub fn new() -> Deque[T]:
         return Deque(slots=[], head=0, size=0)
+
+    pub fn with_capacity(n: usize) -> Deque[T]:
+        var q: Deque[T] = Deque.new()
+        q.reserve(n)
+        return q
 
     pub fn len(&self) -> usize:
         return self.size
@@ -256,16 +599,24 @@ impl[T] Deque[T]:
         return self.size == 0
 
     fn slot(&self, i: usize) -> usize:
-        return (self.head + i) % self.slots.len()
+        return (self.head + i) & (self.slots.len() - 1)
 
     pub fn reserve(&mut self, extra: usize):
+        self.try_reserve(extra).expect("deque allocation failed")
+
+    pub fn try_reserve(&mut self, extra: usize) -> Result[(), AllocError]:
+        if extra > usize.MAX - self.size:
+            return Err(AllocError.AllocationFailed)
         let target = self.size + extra
         if target <= self.slots.len():
-            return
+            return Ok(())
         var n: usize = 4
         while n < target:
+            if n > usize.MAX / 2:
+                return Err(AllocError.AllocationFailed)
             n *= 2
-        var slots: Vec[Option[T]] = Vec.with_capacity(n)
+        var slots: Vec[Option[T]] = []
+        slots.try_reserve(n)?
         for i in 0..self.size:
             let index = self.slot(i)
             slots.push(self.slots[index].take())
@@ -273,6 +624,7 @@ impl[T] Deque[T]:
             slots.push(None)
         self.slots = slots
         self.head = 0
+        return Ok(())
 
     pub fn push_front(&mut self, item: T):
         self.reserve(1)
@@ -321,6 +673,50 @@ impl[T] Deque[T]:
             return None
         return self.get(self.size - 1)
 
+    pub fn front_mut(&mut self) -> Option[&mut T]:
+        return self.get_mut(0)
+
+    pub fn back_mut(&mut self) -> Option[&mut T]:
+        if self.size == 0:
+            return None
+        let last = self.size - 1
+        return self.get_mut(last)
+
+    pub fn for_each_mut[F: FnMut[&mut T, ()]](&mut self, f: F):
+        var cb = f
+        for i in 0..self.size:
+            let index = self.slot(i)
+            match self.slots[index].as_mut():
+                case Some(v):
+                    cb(v)
+                case None:
+                    pass
+
+    pub fn retain[F: FnMut[&T, bool]](&mut self, keep: F):
+        var f = keep
+        var out: usize = 0
+        let n = self.size
+        for i in 0..n:
+            let read_idx = self.slot(i)
+            var keep_it = false
+            match self.slots[read_idx].as_ref():
+                case Some(v):
+                    keep_it = f(v)
+                case None:
+                    pass
+            if keep_it:
+                if out != i:
+                    let write_idx = self.slot(out)
+                    let item = self.slots[read_idx].take()
+                    self.slots[write_idx] = item
+                out += 1
+            else:
+                core.mem.drop(self.slots[read_idx].take())
+        self.size = out
+
+    pub fn into_iter(self) -> DequeIntoIter[T]:
+        return DequeIntoIter(inner=self)
+
     pub fn iter(&self) -> Vec[&T]:
         var out: Vec[&T] = Vec.with_capacity(self.size)
         for i in 0..self.size:
@@ -330,28 +726,6 @@ impl[T] Deque[T]:
     pub fn clear(&mut self):
         while self.size > 0:
             core.mem.drop(self.pop_front())
-
-pub trait Ord:
-    fn less(&self, other: &Self) -> bool
-
-impl Ord for i32:
-    fn less(&self, other: &i32) -> bool:
-        return *self < *other
-
-impl Ord for usize:
-    fn less(&self, other: &usize) -> bool:
-        return *self < *other
-
-impl Ord for String:
-    fn less(&self, other: &String) -> bool:
-        let a = self.bytes()
-        let b = other.bytes()
-        for i in 0..a.len():
-            if i == b.len():
-                return false
-            if a[i] != b[i]:
-                return a[i] < b[i]
-        return a.len() < b.len()
 
 ## Max heap in breadth-first order.
 pub struct BinaryHeap[T]:
@@ -420,8 +794,12 @@ impl[T: Ord] BinaryHeap[T]:
 
 # AVL tree in a slot arena. Vacant nodes link through left, so rotations
 # change links alone and deletion never shifts the rest of the arena.
+struct TreePair[K, V]:
+    key: K
+    value: V
+
 struct Node[K, V]:
-    item: Option[Entry[K, V]]
+    item: Option[TreePair[K, V]]
     left: usize
     right: usize
     height: usize
@@ -442,7 +820,7 @@ impl[K: Ord, V] TreeMap[K, V]:
     pub fn is_empty(&self) -> bool:
         return self.size == 0
 
-    fn item(&self, i: usize) -> &Entry[K, V]:
+    fn item(&self, i: usize) -> &TreePair[K, V]:
         return self.nodes[i].item.as_ref().expect("live tree node")
 
     fn height(&self, i: usize) -> usize:
@@ -504,42 +882,92 @@ impl[K: Ord, V] TreeMap[K, V]:
                 return i
         return usize.MAX
 
+    pub fn contains_key(&self, key: &K) -> bool:
+        return self.locate(key) != usize.MAX
+
     pub fn get(&self, key: &K) -> Option[&V]:
         let i = self.locate(key)
         if i == usize.MAX:
             return None
         return Some(&self.item(i).value)
 
-    fn add(&mut self, i: usize, entry: Entry[K, V]) -> usize:
+    pub fn get_mut(&mut self, key: &K) -> Option[&mut V]:
+        let i = self.locate(key)
+        if i == usize.MAX:
+            return None
+        let entry = self.nodes[i].item.as_mut().expect("live tree node")
+        return Some(&mut entry.value)
+
+    pub fn clear(&mut self):
+        self.nodes.clear()
+        self.root = usize.MAX
+        self.free = usize.MAX
+        self.size = 0
+
+    fn add_or_replace(&mut self, i: usize, entry: TreePair[K, V]) -> (usize, Option[V]):
         if i == usize.MAX:
             let node = Node(item=Some(entry), left=usize.MAX, right=usize.MAX, height=1)
             self.size += 1
             if self.free == usize.MAX:
                 self.nodes.push(node)
-                return self.nodes.len() - 1
+                return (self.nodes.len() - 1, None)
             let slot = self.free
             self.free = self.nodes[slot].left
             self.nodes[slot] = node
-            return slot
+            return (slot, None)
         if entry.key.less(&self.item(i).key):
             let left = self.nodes[i].left
-            let child = self.add(left, entry)
+            let (child, old) = self.add_or_replace(left, entry)
+            if old.is_some():
+                return (i, old)
             self.nodes[i].left = child
-        else:
+            return (self.balance(i), None)
+        if self.item(i).key.less(&entry.key):
             let right = self.nodes[i].right
-            let child = self.add(right, entry)
+            let (child, old) = self.add_or_replace(right, entry)
+            if old.is_some():
+                return (i, old)
             self.nodes[i].right = child
-        return self.balance(i)
+            return (self.balance(i), None)
+        let existing = self.nodes[i].item.as_mut().expect("live tree node")
+        return (i, Some(core.mem.replace(&mut existing.value, entry.value)))
 
     pub fn insert(&mut self, key: K, value: V) -> Option[V]:
-        let i = self.locate(&key)
-        if i != usize.MAX:
-            let entry = self.nodes[i].item.as_mut().expect("live tree node")
-            return Some(core.mem.replace(&mut entry.value, value))
         let root = self.root
-        let next = self.add(root, Entry(key=key, value=value))
+        let (next, old) = self.add_or_replace(root, TreePair(key=key, value=value))
         self.root = next
-        return None
+        return old
+
+    fn add_or_find(&mut self, i: usize, entry: TreePair[K, V]) -> (usize, usize):
+        if i == usize.MAX:
+            let node = Node(item=Some(entry), left=usize.MAX, right=usize.MAX, height=1)
+            self.size += 1
+            if self.free == usize.MAX:
+                self.nodes.push(node)
+                let idx = self.nodes.len() - 1
+                return (idx, idx)
+            let slot = self.free
+            self.free = self.nodes[slot].left
+            self.nodes[slot] = node
+            return (slot, slot)
+        if entry.key.less(&self.item(i).key):
+            let left = self.nodes[i].left
+            let (child, target) = self.add_or_find(left, entry)
+            self.nodes[i].left = child
+            return (self.balance(i), target)
+        if self.item(i).key.less(&entry.key):
+            let right = self.nodes[i].right
+            let (child, target) = self.add_or_find(right, entry)
+            self.nodes[i].right = child
+            return (self.balance(i), target)
+        return (i, i)
+
+    pub fn get_or_insert(&mut self, key: K, default: V) -> &mut V:
+        let root = self.root
+        let (next, idx) = self.add_or_find(root, TreePair(key=key, value=default))
+        self.root = next
+        let entry = self.nodes[idx].item.as_mut().expect("live tree node")
+        return &mut entry.value
 
     fn detach(&mut self, i: usize):
         self.nodes[i].left = self.free
@@ -603,8 +1031,10 @@ impl[K: Ord, V] TreeMap[K, V]:
         return Some(&self.item(i).key)
 
     fn walk(&self, low: Option[&K], high: Option[&K]) -> Vec[(&K, &V)]:
-        var stack: Vec[usize] = []
+        var stack: Vec[usize] = Vec.with_capacity(self.height(self.root))
         var result: Vec[(&K, &V)] = []
+        if low.is_none() and high.is_none():
+            result.reserve(self.size)
         var i = self.root
         while i != usize.MAX or not stack.is_empty():
             while i != usize.MAX:
@@ -623,6 +1053,88 @@ impl[K: Ord, V] TreeMap[K, V]:
             i = self.nodes[i].right
         return result
 
+    pub fn keys(&self) -> Vec[&K]:
+        var stack: Vec[usize] = Vec.with_capacity(self.height(self.root))
+        var result: Vec[&K] = Vec.with_capacity(self.size)
+        var i = self.root
+        while i != usize.MAX or not stack.is_empty():
+            while i != usize.MAX:
+                stack.push(i)
+                i = self.nodes[i].left
+            if stack.is_empty():
+                break
+            i = stack.pop().expect("pending node")
+            result.push(&self.item(i).key)
+            i = self.nodes[i].right
+        return result
+
+    pub fn values(&self) -> Vec[&V]:
+        var stack: Vec[usize] = Vec.with_capacity(self.height(self.root))
+        var result: Vec[&V] = Vec.with_capacity(self.size)
+        var i = self.root
+        while i != usize.MAX or not stack.is_empty():
+            while i != usize.MAX:
+                stack.push(i)
+                i = self.nodes[i].left
+            if stack.is_empty():
+                break
+            i = stack.pop().expect("pending node")
+            result.push(&self.item(i).value)
+            i = self.nodes[i].right
+        return result
+
+    pub fn into_entries(self) -> Vec[(K, V)]:
+        var tree = self
+        var stack: Vec[usize] = Vec.with_capacity(tree.height(tree.root))
+        var result: Vec[(K, V)] = Vec.with_capacity(tree.size)
+        var i = tree.root
+        while i != usize.MAX or not stack.is_empty():
+            while i != usize.MAX:
+                stack.push(i)
+                i = tree.nodes[i].left
+            if stack.is_empty():
+                break
+            i = stack.pop().expect("pending node")
+            let pair = tree.nodes[i].item.take().expect("live tree node")
+            result.push((pair.key, pair.value))
+            i = tree.nodes[i].right
+        tree.root = usize.MAX
+        tree.size = 0
+        return result
+
+    pub fn for_each[F: FnMut[&K, &V, ()]](&self, f: F):
+        var cb = f
+        var stack: Vec[usize] = Vec.with_capacity(self.height(self.root))
+        var i = self.root
+        while i != usize.MAX or not stack.is_empty():
+            while i != usize.MAX:
+                stack.push(i)
+                i = self.nodes[i].left
+            if stack.is_empty():
+                break
+            i = stack.pop().expect("pending node")
+            let item = self.item(i)
+            cb(&item.key, &item.value)
+            i = self.nodes[i].right
+
+    pub fn for_each_mut[F: FnMut[&K, &mut V, ()]](&mut self, f: F):
+        var cb = f
+        var stack: Vec[usize] = Vec.with_capacity(self.height(self.root))
+        var i = self.root
+        while i != usize.MAX or not stack.is_empty():
+            while i != usize.MAX:
+                stack.push(i)
+                i = self.nodes[i].left
+            if stack.is_empty():
+                break
+            i = stack.pop().expect("pending node")
+            match self.nodes[i].item.as_mut():
+                case Some(pair):
+                    cb(&pair.key, &mut pair.value)
+                case None:
+                    panic("live tree node")
+            i = self.nodes[i].right
+
     pub fn iter(&self) -> Vec[(&K, &V)]:
         return self.walk(None, None)
 
@@ -638,6 +1150,12 @@ impl[K: Ord] TreeSet[K]:
 
     pub fn len(&self) -> usize:
         return self.tree.len()
+
+    pub fn is_empty(&self) -> bool:
+        return self.tree.is_empty()
+
+    pub fn clear(&mut self):
+        self.tree.clear()
 
     pub fn insert(&mut self, key: K) -> bool:
         return self.tree.insert(key, ()).is_none()
@@ -655,13 +1173,25 @@ impl[K: Ord] TreeSet[K]:
         return self.tree.last_key()
 
     pub fn iter(&self) -> Vec[&K]:
-        var keys: Vec[&K] = []
-        for (key, _) in self.tree.iter():
-            keys.push(key)
-        return keys
+        return self.tree.keys()
 
     pub fn range(&self, low: &K, high: &K) -> Vec[&K]:
+        var stack: Vec[usize] = Vec.with_capacity(self.tree.height(self.tree.root))
         var keys: Vec[&K] = []
-        for (key, _) in self.tree.range(low, high):
-            keys.push(key)
+        var i = self.tree.root
+        while i != usize.MAX or not stack.is_empty():
+            while i != usize.MAX:
+                if self.tree.item(i).key.less(low):
+                    i = self.tree.nodes[i].right
+                else:
+                    stack.push(i)
+                    i = self.tree.nodes[i].left
+            if stack.is_empty():
+                break
+            i = stack.pop().expect("pending node")
+            let item = self.tree.item(i)
+            if not item.key.less(high):
+                break
+            keys.push(&item.key)
+            i = self.tree.nodes[i].right
         return keys

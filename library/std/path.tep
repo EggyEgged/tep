@@ -3,18 +3,23 @@ pub struct PathBuf:
     text: String
 
 impl PathBuf:
+    ## Construct a PathBuf from a UTF-8 path string.
     pub fn from(text: &str) -> PathBuf:
         return PathBuf(text=String.from(text))
 
+    ## Borrow the path as a UTF-8 string slice.
     pub fn as_str(&self) -> &str:
         return self.text.as_str()
 
+    ## Return whether the path begins with '/'.
     pub fn is_absolute(&self) -> bool:
         return self.text.starts_with("/")
 
+    ## Return whether the path does not begin with '/'.
     pub fn is_relative(&self) -> bool:
         return not self.is_absolute()
 
+    ## Append child onto self, replacing self if child is absolute.
     pub fn join(&self, child: &str) -> PathBuf:
         if child.starts_with("/") or self.text.is_empty():
             return PathBuf.from(child)
@@ -24,6 +29,15 @@ impl PathBuf:
         result.push_str(child)
         return PathBuf(text=result)
 
+    ## Mutate self in place by appending child, replacing self if child is absolute.
+    pub fn push(&mut self, child: &str):
+        if child.starts_with("/") or self.text.is_empty():
+            self.text = String.from(child)
+            return
+        if not self.text.ends_with("/") and not child.is_empty():
+            self.text.push('/')
+        self.text.push_str(child)
+
     fn trimmed(&self) -> &str:
         var end = self.text.len()
         let bytes = self.text.bytes()
@@ -31,6 +45,7 @@ impl PathBuf:
             end -= 1
         return self.text.get_range(0..end).expect("separator boundary")
 
+    ## Return the parent directory slice, if any.
     pub fn parent(&self) -> Option[&str]:
         let name = self.trimmed()
         if name == "/" or name.is_empty():
@@ -42,6 +57,7 @@ impl PathBuf:
             end -= 1
         return name.get_range(0..end)
 
+    ## Return the final path component, if any.
     pub fn file_name(&self) -> Option[&str]:
         let name = self.trimmed()
         if name == "/" or name.is_empty():
@@ -52,6 +68,7 @@ impl PathBuf:
             case None:
                 return Some(name)
 
+    ## Return the file extension without the leading dot, if present.
     pub fn extension(&self) -> Option[&str]:
         let name = self.file_name()?
         let dot = name.rfind(".")?
@@ -59,6 +76,7 @@ impl PathBuf:
             return None
         return name.get_range(dot + 1..name.len())
 
+    ## Return the file name without its final extension, if present.
     pub fn file_stem(&self) -> Option[&str]:
         let name = self.file_name()?
         match self.extension():
@@ -67,6 +85,7 @@ impl PathBuf:
             case None:
                 return Some(name)
 
+    ## Split the path into non-empty slash-separated components.
     pub fn components(&self) -> Vec[&str]:
         var parts: Vec[&str] = []
         for part in self.text.split("/"):
@@ -74,5 +93,86 @@ impl PathBuf:
                 parts.push(part)
         return parts
 
+    ## Lexically normalize redundant separators, '.' components, and resolvable '..' components.
+    pub fn normalize(&self) -> PathBuf:
+        let abs = self.is_absolute()
+        var stack: Vec[&str] = []
+        for part in self.text.split("/"):
+            if part.is_empty() or part == ".":
+                continue
+            if part == "..":
+                if not stack.is_empty() and stack[stack.len() - 1] != "..":
+                    let _ = stack.pop()
+                elif not abs:
+                    stack.push("..")
+            else:
+                stack.push(part)
+        var out = String.new()
+        if abs:
+            out.push('/')
+        for i in 0..stack.len():
+            if i > 0:
+                out.push('/')
+            out.push_str(stack[i])
+        if out.is_empty():
+            out.push('.')
+        return PathBuf(text=out)
+
+    ## Return a copy with the final file name replaced by name.
+    pub fn with_file_name(&self, name: &str) -> PathBuf:
+        match self.parent():
+            case Some(dir):
+                return PathBuf.from(dir).join(name)
+            case None:
+                if self.is_absolute():
+                    return PathBuf.from("/").join(name)
+                return PathBuf.from(name)
+
+    ## Return a copy with the file extension replaced or removed (when empty).
+    pub fn with_extension(&self, ext: &str) -> PathBuf:
+        match self.file_stem():
+            case Some(stem):
+                var next = String.from(stem)
+                if not ext.is_empty():
+                    next.push('.')
+                    next.push_str(ext)
+                return self.with_file_name(&next)
+            case None:
+                return PathBuf(text=self.text.clone())
+
+    ## Return whether self begins with all path components of prefix.
+    pub fn starts_with(&self, prefix: &str) -> bool:
+        let other = PathBuf.from(prefix)
+        if self.is_absolute() != other.is_absolute():
+            return false
+        let a = self.components()
+        let b = other.components()
+        if b.len() > a.len():
+            return false
+        for i in 0..b.len():
+            if a[i] != b[i]:
+                return false
+        return true
+
+    ## Strip prefix components from self, returning the relative remainder if matched.
+    pub fn strip_prefix(&self, prefix: &str) -> Option[PathBuf]:
+        let other = PathBuf.from(prefix)
+        if self.is_absolute() != other.is_absolute():
+            return None
+        let a = self.components()
+        let b = other.components()
+        if b.len() > a.len():
+            return None
+        for i in 0..b.len():
+            if a[i] != b[i]:
+                return None
+        var out = String.new()
+        for i in b.len()..a.len():
+            if i > b.len():
+                out.push('/')
+            out.push_str(a[i])
+        return Some(PathBuf(text=out))
+
+    ## Resolve symbolic links and relative components using the filesystem.
     pub fn canonicalize(&self) -> Result[PathBuf, IoError]:
         return Ok(PathBuf(text=host.canonicalize(&self.text)?))

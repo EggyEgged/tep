@@ -211,3 +211,226 @@ fn core_layer_rejects_allocation_and_hosted_calls() {
         assert_eq!(err[0].code, "E0701", "{source} {err:?}");
     }
 }
+
+#[test]
+fn generic_impl_matching_coherence_and_projections() {
+    let ok = |src: &str| {
+        let (m, errors) = frontend(&Source::new(0, "test", src));
+        assert!(errors.is_empty(), "{src} {errors:?}");
+        check(
+            m,
+            Config {
+                executable: false,
+                ..Config::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{src} {e:?}"));
+    };
+    // Specialized, repeated, generic container, primitive, tuple, ref, and blanket impls.
+    ok(r#"trait Tag:
+    fn tag(&self) -> i32
+
+trait Double:
+    fn double(&self) -> i32
+
+impl[T: Tag] Double for T:
+    fn double(&self) -> i32:
+        return self.tag() * 2
+
+struct Pair[A, B]:
+    a: A
+    b: B
+
+impl Tag for Pair[i32, i32]:
+    fn tag(&self) -> i32:
+        return 1
+
+impl Tag for Pair[bool, bool]:
+    fn tag(&self) -> i32:
+        return 2
+
+impl Tag for i32:
+    fn tag(&self) -> i32:
+        return *self
+
+impl[T] Tag for Box[T]:
+    fn tag(&self) -> i32:
+        return 3
+
+impl[T] Tag for Vec[T]:
+    fn tag(&self) -> i32:
+        return 4
+
+fn use_all():
+    let p1 = Pair(a=1, b=2)
+    let p2 = Pair(a=true, b=false)
+    print(p1.tag())
+    print(p2.tag())
+    print(p1.double())
+    print(Tag.tag(&42))
+    let b = Box.new(9)
+    print(b.tag())
+    let v = [1, 2]
+    print(v.tag())"#);
+
+    // Repeated parameter impl (disjoint from specialized Pair[i32, bool]).
+    ok(r#"trait Same:
+    fn kind(&self) -> i32
+struct Pair[A, B]:
+    a: A
+    b: B
+impl[T] Same for Pair[T, T]:
+    fn kind(&self) -> i32:
+        return 10
+impl Same for Pair[i32, bool]:
+    fn kind(&self) -> i32:
+        return 20
+fn run():
+    print(Pair(a=1, b=2).kind())
+    print(Pair(a=1, b=true).kind())"#);
+
+    // Overlapping specialized and generic impls -> E0502 pointing to both, no __impl leak.
+    let e = reject(
+        "E0502",
+        r#"trait W:
+    fn w(&self) -> i32
+struct Pair[A, B]:
+    a: A
+    b: B
+impl[A, B] W for Pair[A, B]:
+    fn w(&self) -> i32:
+        return 1
+impl W for Pair[i32, i32]:
+    fn w(&self) -> i32:
+        return 2"#,
+    );
+    assert_eq!(e.labels.len(), 1);
+    assert!(!e.message.contains("__impl"));
+
+    // Overlapping blanket and concrete impl -> E0502.
+    reject(
+        "E0502",
+        r#"trait A:
+    fn a(&self)
+trait B:
+    fn b(&self)
+impl[T: A] B for T:
+    fn b(&self):
+        pass
+struct S:
+    n: i32
+impl B for S:
+    fn b(&self):
+        pass"#,
+    );
+
+    // Ambiguity diagnostic E0503 never leaks __impl.
+    let amb = reject(
+        "E0503",
+        r#"trait A:
+    fn f(&self) -> i32
+trait B:
+    fn f(&self) -> i32
+impl A for i32:
+    fn f(&self) -> i32:
+        return 1
+impl B for i32:
+    fn f(&self) -> i32:
+        return 2
+fn run():
+    print(42.f())"#,
+    );
+    assert_eq!(amb.labels.len(), 2);
+    assert!(amb.labels.iter().all(|(_, m)| !m.contains("__impl")));
+
+    // Associated types on impl type params (`T.Item`), T.assoc_fn(), and generic T: Iterator.
+    ok(r#"trait Source:
+    type Item
+    fn get(&self) -> Self.Item
+
+struct Wrap[T]:
+    inner: T
+
+impl[T: Source] Source for Wrap[T]:
+    type Item = T.Item
+    fn get(&self) -> T.Item:
+        return self.inner.get()
+
+trait Default:
+    fn default() -> Self
+
+fn make[T: Default]() -> T:
+    return T.default()
+
+fn drain[T: Iterator](it: T):
+    for _ in it:
+        pass"#);
+
+    // Disambiguated associated types across two traits on the same param.
+    ok(r#"trait A:
+    type Item
+trait B:
+    type Item
+fn both[T: A[Item=i32] + B[Item=bool]](x: T):
+    pass"#);
+
+    // Multi-level raw pointers in C FFI and core.ptr helpers.
+    let (m, errors) = frontend(&Source::new(
+        0,
+        "ffi.tep",
+        r#"import core.ptr
+@repr(C)
+struct Handle:
+    id: i32
+extern "C" fn open_db(out: *mut *mut Handle) -> i32
+fn run():
+    let p: *const i32 = ptr.null()
+    let pm: *mut i32 = ptr.null_mut()
+    let x = 7
+    let rp: *const i32 = ptr.from_ref(&x)
+    let pa: *const i32 = ptr.from_addr(0)
+    unsafe:
+        let _ = ptr.read(rp)
+        let _ = ptr.add(rp, 0)
+    print(p.is_null() and pm.is_null() and pa.is_null())"#,
+    ));
+    assert!(errors.is_empty(), "{errors:?}");
+    check(
+        m,
+        Config {
+            executable: false,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+
+    // ptr.read and ptr.add still require unsafe.
+    reject(
+        "E0601",
+        "import core.ptr\nfn bad():\n    let p: *const i32 = ptr.null()\n    let _ = ptr.read(p)",
+    );
+    reject(
+        "E0601",
+        "import core.ptr\nfn bad():\n    let p: *const i32 = ptr.null()\n    let _ = ptr.add(p, 1)",
+    );
+
+    // Orphan rule rejects uncovered type param on foreign trait.
+    let (m_orphan, errs) = frontend(&Source::new(
+        0,
+        "orphan.tep",
+        "impl[T] Iterator for Box[T]:\n    type Item = T\n    fn next(&mut self) -> Option[T]:\n        return None",
+    ));
+    assert!(errs.is_empty());
+    let mut packages = std::collections::BTreeMap::new();
+    packages.insert(0, 1);
+    let err = check(
+        m_orphan,
+        Config {
+            executable: false,
+            packages,
+            ..Config::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err[0].code, "E0502", "{err:?}");
+}

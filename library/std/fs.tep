@@ -1,20 +1,101 @@
-## A native file descriptor. Drop releases the descriptor even on early return.
+## A native file descriptor. Drop releases the descriptor unless already closed.
 pub struct File:
     fd: u64
 
+## File metadata returned by stat and lstat queries.
+pub struct Metadata:
+    pub size: u64
+    pub is_file: bool
+    pub is_dir: bool
+    pub is_symlink: bool
+    pub mode: u32
+    pub modified_secs: i64
+    pub modified_nanos: u32
+
+## Builder describing how a file should be opened or created.
+pub struct OpenOptions:
+    read_flag: bool
+    write_flag: bool
+    append_flag: bool
+    create_flag: bool
+    create_new_flag: bool
+    truncate_flag: bool
+
 impl Drop for File:
     fn drop(&mut self):
-        match host.close(self.fd):
-            case Err(error):
-                eprint(error)
-            case Ok(_):
-                pass
+        if self.fd != u64.MAX:
+            match host.close(self.fd):
+                case Err(error):
+                    eprint(error)
+                case Ok(_):
+                    pass
 
+## Open an existing file for reading.
 pub fn open(path: &str) -> Result[File, IoError]:
     return Ok(File(fd=host.open_file(path)?))
 
+## Create or truncate a file for writing.
 pub fn create(path: &str) -> Result[File, IoError]:
     return Ok(File(fd=host.create_file(path)?))
+
+impl OpenOptions:
+    ## Create an empty set of open options with all flags disabled.
+    pub fn new() -> OpenOptions:
+        return OpenOptions(
+            read_flag=false,
+            write_flag=false,
+            append_flag=false,
+            create_flag=false,
+            create_new_flag=false,
+            truncate_flag=false,
+        )
+
+    ## Request read access.
+    pub fn read(&mut self, enable: bool) -> &mut OpenOptions:
+        self.read_flag = enable
+        return self
+
+    ## Request write access.
+    pub fn write(&mut self, enable: bool) -> &mut OpenOptions:
+        self.write_flag = enable
+        return self
+
+    ## Request append mode for writes.
+    pub fn append(&mut self, enable: bool) -> &mut OpenOptions:
+        self.append_flag = enable
+        return self
+
+    ## Create the file if it does not already exist.
+    pub fn create(&mut self, enable: bool) -> &mut OpenOptions:
+        self.create_flag = enable
+        return self
+
+    ## Atomically create a new file, failing if the path already exists.
+    pub fn create_new(&mut self, enable: bool) -> &mut OpenOptions:
+        self.create_new_flag = enable
+        return self
+
+    ## Truncate an existing file to zero length when opened for writing.
+    pub fn truncate(&mut self, enable: bool) -> &mut OpenOptions:
+        self.truncate_flag = enable
+        return self
+
+    ## Open the file at path using the configured options.
+    pub fn open(&self, path: &str) -> Result[File, IoError]:
+        var opts: u32 = 0
+        if self.read_flag:
+            opts = opts | 1
+        if self.write_flag:
+            opts = opts | 2
+        if self.append_flag:
+            opts = opts | 4
+        if self.create_flag:
+            opts = opts | 8
+        if self.create_new_flag:
+            opts = opts | 16
+        if self.truncate_flag:
+            opts = opts | 32
+        return Ok(File(fd=host.open_opts(path, opts)?))
 
 impl File:
     ## Read up to limit bytes. An empty buffer means EOF.
@@ -25,6 +106,7 @@ impl File:
     pub fn write(&mut self, bytes: &[u8]) -> Result[usize, IoError]:
         return host.write_chunk(self.fd, bytes)
 
+    ## Write the entire slice, retrying partial writes until complete.
     pub fn write_all(&mut self, bytes: &[u8]) -> Result[(), IoError]:
         var at: usize = 0
         while at < bytes.len():
@@ -32,5 +114,166 @@ impl File:
             at += self.write(tail)?
         return Ok(())
 
+    ## Seek to an absolute byte offset from the start of the file.
     pub fn seek(&mut self, offset: u64) -> Result[(), IoError]:
         return host.seek(self.fd, offset)
+
+    ## Reposition relative to start (0), current offset (1), or end (2).
+    pub fn seek_pos(&mut self, uoff: u64, ioff: i64, whence: i32) -> Result[u64, IoError]:
+        return host.seek_pos(self.fd, uoff, ioff, whence)
+
+    ## Flush file contents and metadata to the underlying storage device.
+    pub fn sync_all(&mut self) -> Result[(), IoError]:
+        return host.sync_all(self.fd)
+
+    ## Flush file contents to the underlying storage device without metadata sync.
+    pub fn sync_data(&mut self) -> Result[(), IoError]:
+        return host.sync_data(self.fd)
+
+    ## Resize the file to size bytes, extending with zeros or truncating.
+    pub fn set_len(&mut self, size: u64) -> Result[(), IoError]:
+        return host.set_len(self.fd, size)
+
+    ## Explicitly close the file descriptor and observe any close error.
+    pub fn close(self) -> Result[(), IoError]:
+        var file = self
+        let fd = file.fd
+        file.fd = u64.MAX
+        if fd == u64.MAX:
+            return Ok(())
+        return host.close(fd)
+
+fn build_metadata(raw: (u64, i64, u32, u32, u32)) -> Metadata:
+    let (size, modified_secs, mode, modified_nanos, kind) = raw
+    return Metadata(
+        size=size,
+        is_file=(kind & 1) != 0,
+        is_dir=(kind & 2) != 0,
+        is_symlink=(kind & 4) != 0,
+        mode=mode,
+        modified_secs=modified_secs,
+        modified_nanos=modified_nanos,
+    )
+
+## Query metadata for path, following symbolic links.
+pub fn metadata(path: &str) -> Result[Metadata, IoError]:
+    return Ok(build_metadata(host.metadata(path, 1)?))
+
+## Query metadata for path without following a final symbolic link.
+pub fn symlink_metadata(path: &str) -> Result[Metadata, IoError]:
+    return Ok(build_metadata(host.metadata(path, 0)?))
+
+## Create a directory and all missing parent directories.
+pub fn create_dir_all(path: &str) -> Result[(), IoError]:
+    if path.is_empty():
+        return host.io_err(1)
+    var built = String.new()
+    if path.starts_with("/"):
+        built.push('/')
+    var first = true
+    for part in path.split("/"):
+        if part.is_empty() or part == ".":
+            continue
+        if not first and not built.ends_with("/"):
+            built.push('/')
+        built.push_str(part)
+        first = false
+        match host.create_dir(&built):
+            case Ok(_):
+                pass
+            case Err(err):
+                if err.is_already_exists() and host.is_dir(&built).unwrap_or(false):
+                    pass
+                else:
+                    return Err(err)
+    return Ok(())
+
+fn join_child(dir: &str, name: &str) -> String:
+    var out = String.from(dir)
+    if not out.is_empty() and not out.ends_with("/"):
+        out.push('/')
+    out.push_str(name)
+    return out
+
+## Remove a file, symlink, or directory tree without traversing directory symlinks.
+pub fn remove_dir_all(path: &str) -> Result[(), IoError]:
+    let root = symlink_metadata(path)?
+    if root.is_symlink or not root.is_dir:
+        return host.remove_file(path)
+    var stack: Vec[(String, bool)] = [(String.from(path), false)]
+    while not stack.is_empty():
+        let (current, expanded) = stack.pop().expect("nonempty stack")
+        if expanded:
+            host.remove_dir(&current)?
+            continue
+        let meta = symlink_metadata(&current)?
+        if meta.is_symlink or not meta.is_dir:
+            host.remove_file(&current)?
+            continue
+        stack.push((current.clone(), true))
+        for entry in host.read_dir(&current)?:
+            let child = join_child(&current, &entry)
+            let child_meta = symlink_metadata(&child)?
+            if child_meta.is_symlink or not child_meta.is_dir:
+                host.remove_file(&child)?
+            else:
+                stack.push((child, false))
+    return Ok(())
+
+## Copy the contents of src to dst in chunks and return total bytes copied.
+pub fn copy(src: &str, dst: &str) -> Result[u64, IoError]:
+    var reader = open(src)?
+    var writer = create(dst)?
+    var total: u64 = 0
+    while true:
+        let chunk = reader.read(65536)?
+        if chunk.is_empty():
+            break
+        writer.write_all(&chunk)?
+        total += chunk.len().truncate_u64()
+    writer.close()?
+    return Ok(total)
+
+## Atomically replace path with raw bytes via a sibling temporary file and rename.
+pub fn write_bytes_atomic(path: &str, data: &[u8]) -> Result[(), IoError]:
+    return host.write_atomic(path, data)
+
+## Read a UTF-8 text file up to max_bytes, failing with EMSGSIZE if exceeded.
+pub fn read_text_limited(path: &str, max_bytes: usize) -> Result[String, IoError]:
+    return host.read_text_limited(path, max_bytes)
+
+## Read a raw byte file up to max_bytes, failing with EMSGSIZE if exceeded.
+pub fn read_bytes_limited(path: &str, max_bytes: usize) -> Result[Vec[u8], IoError]:
+    return host.read_bytes_limited(path, max_bytes)
+
+## Set POSIX permission bits (0..=0o7777) on path.
+pub fn set_permissions(path: &str, mode: u64) -> Result[(), IoError]:
+    return host.set_permissions(path, mode)
+
+## Return whether path names a symbolic link (via lstat).
+pub fn is_symlink(path: &str) -> Result[bool, IoError]:
+    return host.is_symlink(path)
+
+## Read the target stored in the symbolic link at path.
+pub fn read_link(path: &str) -> Result[String, IoError]:
+    return host.read_link(path)
+
+## Create a symbolic link at link_path pointing to target.
+pub fn symlink(target: &str, link_path: &str) -> Result[(), IoError]:
+    return host.symlink(target, link_path)
+
+## Create a hard link at link_path referring to target.
+pub fn hard_link(target: &str, link_path: &str) -> Result[(), IoError]:
+    return host.hard_link(target, link_path)
+
+## Change the current working directory of this process.
+pub fn set_current_dir(path: &str) -> Result[(), IoError]:
+    return host.set_current_dir(path)
+
+## Atomically create a unique temporary file with prefix in TMPDIR or /tmp.
+pub fn temp_file(prefix: &str) -> Result[String, IoError]:
+    return host.temp_file(prefix)
+
+## Atomically create a unique temporary directory with prefix in TMPDIR or /tmp.
+pub fn temp_dir(prefix: &str) -> Result[String, IoError]:
+    return host.temp_dir_create(prefix)

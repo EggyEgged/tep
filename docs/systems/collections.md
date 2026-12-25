@@ -1,10 +1,11 @@
-# Collections in 0.3.0-dev.1
+# Collections in 0.3.0-dev.2
 
 These experimental APIs require the allocation layer. Import each named type or
 trait, for example `import alloc.collections.TreeMap`. The implementation is
 [ordinary tep](../../library/alloc/collections.tep). The examples
-[collections](../../examples/collections.tep), [ordered](../../examples/ordered.tep)
-and [queues](../../examples/queues.tep) run under both backends.
+[collections](../../examples/collections.tep), [ordered](../../examples/ordered.tep),
+[queues](../../examples/queues.tep), [map_entry](../../examples/map_entry.tep)
+and [vec_algos](../../examples/vec_algos.tep) run under both backends.
 
 Use `var table: HashMap[String, i32] = HashMap.new()` to specify the types at
 construction. Constructors return empty owners. All containers own inserted
@@ -29,17 +30,19 @@ hashes can be forced into collisions. Avoid adversarial keys.
 | `insert(key: K, value: V) -> Option[V]` | Move in a pair, return an old value on replacement and keep the original key |
 | `get(key: &K) -> Option[&V]`, `get_mut(key: &K) -> Option[&mut V]` | Borrow a stored value until its last use |
 | `contains_key(key: &K) -> bool`, `remove(key: &K) -> Option[V]` | Test membership or transfer out a value and drop its key |
-| `reserve(extra: usize)`, `try_reserve(extra: usize) -> Result[(), AllocError]` | Grow the directory for len + extra. Individual chains can still allocate on insert |
+| `reserve(extra: usize)`, `try_reserve(extra: usize) -> Result[(), AllocError]` | Grow the flat slot table for `len + extra` |
+| `entry(key: K) -> Entry['a, K, V]`, `get_or_insert(key: K, default: V) -> &mut V` | In-place lookup/update/insert (`is_occupied`, `key`, `and_modify`, `or_insert`, `or_insert_with`, `remove`) |
+| `iter()`, `iter_mut()`, `values_mut()`, `for_each(f)`, `for_each_mut(f)`, `retain(keep)` | Lazy `HashMapIter` for shared iteration, mutable traversal, and in-place filtering |
 | `keys() -> Vec[&K]`, `values() -> Vec[&V]`, `into_entries(self) -> Vec[(K, V)]` | Allocate a snapshot of references or move all pairs into a vector |
-| `clear()` | Drop entries and retain allocated buckets |
+| `clear()` | Drop entries and retain allocated slots |
 
-Separate chaining uses a vector per bucket. The first directory has at least
-eight slots. Growth doubles until the load factor is at most one. Rehashing
-allocates the directory, counts, destination indices and destination chains
-before moving entries. A failed reservation leaves the old table intact.
-Lookup, insert and removal average O(1) under uniform hashing and amortized
-growth, with O(n) collision chains. Scanning costs O(capacity + n), and order
-can change on resize or removal.
+`HashMap` uses a flat open-addressing table (`Vec[Slot[K, V]]`) with SplitMix64
+`mix_hash`, initial capacity 8, max load factor 0.75, and backward-shift
+deletion (no tombstones). Rehashing allocates a single replacement table before
+moving entries, so a failed `try_reserve` leaves the old table intact. Across
+4,096 keys, flat storage reduced allocation calls from 8,213 to 11. Lookup,
+insert, and removal average O(1) under uniform hashing and amortized growth.
+Scanning costs O(capacity + n), and order can change on resize or removal.
 
 `HashSet[T]` uses unit values. `insert(item: T)`, `remove(item: &T)` and
 `contains(item: &T)` return bool. It has len, is_empty, clear and
@@ -59,8 +62,10 @@ and the child heights differ by at most one. Rotations repair these invariants
 after insertion and removal. Vacant slots form a free list. Capacity follows
 the maximum live size until the tree is dropped.
 
-`TreeMap[K, V]` has new, len, is_empty, insert, get and remove with the hash
-map signatures. `first_key()` and `last_key()` return `Option[&K]`.
+`TreeMap[K, V]` has `new`, `len`, `is_empty`, `insert`, `get`, `get_mut`,
+`contains_key`, `get_or_insert`, `remove`, `clear`, `keys`, `values`,
+`into_entries`, `for_each`, and `for_each_mut`. `first_key()` and `last_key()`
+return `Option[&K]`.
 Search and extreme-key operations cost O(log n), updates amortized O(log n)
 including arena growth. `iter() -> Vec[(&K, &V)]` returns entries in order.
 `range(low: &K, high: &K)` returns the same vector type over [low, high).
@@ -72,12 +77,11 @@ produce `Vec[&K]`.
 ## Deque, heap and vector
 
 `Deque[T]` keeps a run of occupied optional slots in a circular buffer.
-`push_front(item: T)` and `push_back(item: T)` grow geometrically.
-`pop_front()` and `pop_back()` return `Option[T]`. Both ends cost amortized
-O(1). `front()`, `back()` and `get(i: usize)` return `Option[&T]`.
-`get_mut(i: usize)` returns `Option[&mut T]`. These, len and is_empty cost
-O(1). `reserve(extra: usize)` may relocate all elements. `iter()` allocates
-a front-to-back vector of references. `clear()` drops all elements in order.
+`with_capacity(n)`, `try_reserve(extra)`, `push_front(item)`, `push_back(item)`
+grow geometrically. `pop_front()` and `pop_back()` return `Option[T]`.
+`front()`, `back()`, `get(i)`, `front_mut()`, `back_mut()`, `get_mut(i)` return
+optional borrows. `for_each_mut`, `retain`, and `into_iter() -> DequeIntoIter[T]`
+complement `iter() -> Vec[&T]` and `clear()`.
 
 `BinaryHeap[T: Ord]` is a max heap. Each parent is at least as large as its
 children. `from_vec(items: Vec[T])` heapifies in O(n) in the existing storage.
@@ -86,10 +90,15 @@ children. `from_vec(items: Vec[T])` heapifies in O(n) in the existing storage.
 items. `into_sorted_vec(self) -> Vec[T]` allocates an ascending result in
 O(n log n) time.
 
-The [vector example](../../examples/vector_ops.tep) exercises
-`swap_at(a, b)` with checked indices, reverse, truncate, stable retain,
-position returning an optional index, `split_off(at)` allocating a tail,
-`extend(items: Vec[T])` and `append(other: &mut Vec[T])` emptying the donor.
-Indices and lengths are usize. Split panics beyond len. Truncating to a
-larger length does nothing. `sort_by(less)` uses a strict comparison on
-two borrowed items and stable in-place insertion sort, O(n²) worst case.
+The [vector examples](../../examples/vector_ops.tep) and
+[algorithm example](../../examples/vec_algos.tep) exercise `swap_at(a, b)`,
+`reverse`, `truncate`, stable `retain`, `position`, `split_off(at)`,
+`drain(start, end)`, `extend(items)`, `extend_from_slice(items)`,
+`append(&mut other)`, `binary_search`, `binary_search_by`, `partition_point`,
+`dedup`, and `dedup_by`. `sort()` / `sort_by(less)` use iterative bottom-up
+stable merge sort with in-place SymMerge; `sort_unstable()` /
+`sort_unstable_by(less)` use introsort (insertion sort ≤ 16 with iterative
+heapsort fallback). Both avoid quadratic worst cases on reverse input.
+`Vec.into_iter()` produces the nominal `VecIntoIter[T]` type.
+Empty `Vec` growth in `runtime/alloc.inc` currently starts at capacity 1
+(`0 -> 1 -> 2 -> 4 -> ...`).

@@ -1,4 +1,4 @@
-# JSON and CSV in 0.3.0-dev.1
+# JSON and CSV in 0.3.0-dev.2
 
 Both experimental std modules run in tep and use allocation. Their parsers
 borrow the input for the call and return owned data. Malformed syntax produces
@@ -16,21 +16,22 @@ of input, 100,000 nodes including member names, and depth 64 with root depth
 zero. The [formatter](../../examples/apps/jsonfmt) buffers input before parsing.
 
 A Value owns the original spelling and a preorder index with subtree ends
-and decoded strings. `get(key: &str)` and `at(index: usize)` return optional
-raw JSON slices. `get_str(key)` returns a decoded string view only for string
-members. The last duplicate key wins on lookup. All duplicate members and
-their order survive formatting. `is_null()` returns bool. `as_str()`,
-`as_bool()` and `as_f64()` yield optional decoded text, bool and f64.
-Borrowed results expire with the document. Lookup scans direct children.
+and decoded strings. `get(key: &str)`, `at(index: usize)` return optional raw JSON slices, while
+`get_value(key)` and `at_value(index)` return owned `Value` subtrees.
+`len()`, `keys() -> Vec[&str]`, `get_str(key)` return container size, member
+names, and decoded string views. Type predicates include `is_null`, `is_bool`,
+`is_number`, `is_string`, `is_array`, and `is_object`; typed accessors include
+`as_str`, `as_bool`, `as_f64`, `as_i64`, and `as_u64`. The last duplicate key
+wins on lookup. All duplicate members and their order survive formatting.
 `format(pretty: bool) -> String` produces compact or two-space indented JSON
 while preserving scalar spellings, including number precision.
 
-`json.string(text: &str)`, `json.array(items: &[json.Value])` and
-`json.object(entries: &[(String, json.Value)])` return the same Result as
-parse. They build text, escape names and strings, then validate a fresh
-document. The constructors copy data and enforce the same final size and
-depth limits. Repeated nested construction can copy large subtrees multiple
-times. Record serialization and editable documents are pending.
+Builders include `json.null()`, `json.boolean(value)`, `json.int(value)`,
+`json.number(value)`, `json.string(text)`, `json.escape_string(text)`,
+`json.array(items)`, and `json.object(entries)`. They build text, escape names
+and strings, and validate a fresh document under the same size and depth
+limits. Repeated nested construction can copy large subtrees multiple times.
+Record serialization and editable documents are pending.
 
 ## std.csv
 

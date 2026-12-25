@@ -1,0 +1,277 @@
+import std.env
+import std.fs
+import std.http
+import std.io
+import std.json
+import std.net
+import std.time
+import package.api
+import package.config
+import package.log
+import package.sqlite
+
+fn http_error_response(err: &http.HttpError) -> Option[http.Response]:
+    match err:
+        case http.HttpError.BodyTooLarge:
+            return Some(api.error_response(413, "request body exceeds configured limit"))
+        case http.HttpError.HeaderTooLarge:
+            return Some(api.error_response(431, "request headers exceed configured limit"))
+        case http.HttpError.TooManyHeaders:
+            return Some(api.error_response(431, "too many request headers"))
+        case http.HttpError.Timeout:
+            return Some(api.error_response(408, "request timed out"))
+        case http.HttpError.InvalidRequest(msg):
+            return Some(api.error_response(400, msg.as_str()))
+        case http.HttpError.InvalidHeader(msg):
+            return Some(api.error_response(400, msg.as_str()))
+        case http.HttpError.Smuggling(msg):
+            return Some(api.error_response(400, msg.as_str()))
+        case _:
+            return None
+
+fn handle_connection(
+    stream: &mut net.TcpStream,
+    router: &http.Router,
+    db: &sqlite.Database,
+    limits: &http.Limits,
+    logger: &log.Logger,
+):
+    var started = time.Instant.now().ok()
+    match http.read_request_with_limits(stream, limits):
+        case Ok(req):
+            let resp = api.handle_request(router, db, &req)
+            match http.write_response(stream, &resp):
+                case Ok(_):
+                    pass
+                case Err(err):
+                    let msg = err.message()
+                    logger.warn(msg.as_str())
+            match started:
+                case Some(t0):
+                    match t0.elapsed():
+                        case Ok(elapsed):
+                            logger.request(req.method.as_str(), req.path.as_str(), resp.status, &elapsed)
+                        case Err(_):
+                            logger.info("request completed")
+                case None:
+                    logger.info("request completed")
+        case Err(err):
+            match http_error_response(&err):
+                case Some(resp):
+                    match http.write_response(stream, &resp):
+                        case Ok(_):
+                            pass
+                        case Err(werr):
+                            let wmsg = werr.message()
+                            logger.warn(wmsg.as_str())
+                    match started:
+                        case Some(t0):
+                            match t0.elapsed():
+                                case Ok(elapsed):
+                                    logger.request("?", "/", resp.status, &elapsed)
+                                case Err(_):
+                                    logger.warn("bad request")
+                        case None:
+                            logger.warn("bad request")
+                case None:
+                    let emsg = err.message()
+                    logger.debug(emsg.as_str())
+
+fn format_listen_url(host: &str, port: u64) -> String:
+    if host.contains(":"):
+        return f"http://[{host}]:{port}/"
+    return f"http://{host}:{port}/"
+
+fn serve(cfg: &config.Config, logger: &log.Logger, db: &sqlite.Database, listener: &net.TcpListener) -> i32:
+    var actual_port: u64 = 0
+    match listener.local_port():
+        case Ok(p):
+            actual_port = p
+        case Err(err):
+            let emsg = f"failed to query local port: {err}"
+            logger.error(emsg.as_str())
+            return 1
+    let url = format_listen_url(cfg.host.as_str(), actual_port)
+    print(url)
+    match io.flush():
+        case Ok(_):
+            pass
+        case Err(_):
+            pass
+    logger.startup(cfg.host.as_str(), actual_port, cfg.db.as_str())
+    let router = api.build_router()
+    let limits = http.Limits(
+        max_header_bytes=65536,
+        max_headers=100,
+        max_body_bytes=cfg.max_body,
+        timeout_ms=cfg.timeout_ms,
+    )
+    var handled: u64 = 0
+    while cfg.max_requests == 0 or handled < cfg.max_requests:
+        match listener.accept():
+            case Err(err):
+                let emsg = f"accept error: {err}"
+                logger.warn(emsg.as_str())
+                continue
+            case Ok(conn):
+                var stream = conn
+                handle_connection(&mut stream, &router, db, &limits, logger)
+                handled += 1
+    return 0
+
+fn run_with_config(cfg: &config.Config) -> i32:
+    let logger = log.Logger.new(cfg.log_threshold())
+    match sqlite.Database.open(cfg.db.as_str()):
+        case Err(err):
+            let emsg = f"failed to open database: {err.message}"
+            logger.error(emsg.as_str())
+            return 1
+        case Ok(db):
+            var code: i32 = 1
+            match net.TcpListener.bind(cfg.host.as_str(), cfg.port):
+                case Err(err):
+                    let emsg = f"failed to bind listener: {err}"
+                    logger.error(emsg.as_str())
+                    code = 1
+                case Ok(listener):
+                    code = serve(cfg, &logger, &db, &listener)
+                    match listener.close():
+                        case Ok(_):
+                            pass
+                        case Err(_):
+                            pass
+            match db.close():
+                case Ok(_):
+                    pass
+                case Err(err):
+                    let emsg = f"database close error: {err.message}"
+                    logger.warn(emsg.as_str())
+            if code == 0:
+                logger.info("server shutting down cleanly")
+            return code
+
+fn main() -> i32:
+    match env.args():
+        case Err(err):
+            eprint(f"failed to read arguments: {err}")
+            return 2
+        case Ok(args):
+            match config.load(&args):
+                case Err(msg):
+                    eprint(f"configuration error: {msg}")
+                    return 2
+                case Ok(cfg):
+                    return run_with_config(&cfg)
+
+test "sqlite CRUD round trip on temp file":
+    let path = fs.temp_file("taskapi-crud-").expect("temp db")
+    let db = sqlite.Database.open(path.as_str()).expect("open db")
+    db.health_check().expect("health")
+    let created = db.create_task(
+        "Write tep API",
+        "Use RAII Drop for sqlite3 handles",
+        "open",
+        "high",
+        Some("2026-12-31"),
+        "2026-12-25T00:00:00Z",
+    ).expect("create")
+    assert(created.id == 1)
+    assert(created.title.as_str() == "Write tep API")
+    assert(created.priority.as_str() == "high")
+    let fetched = db.get_task(created.id).expect("get").expect("exists")
+    assert(fetched.description.as_str() == "Use RAII Drop for sqlite3 handles")
+    assert(fetched.due_date.expect("due").as_str() == "2026-12-31")
+    let listed = db.list_tasks(Some("open"), Some("high"), 10, 0).expect("list")
+    assert(listed.len() == 1)
+    let updated = db.update_task(
+        created.id,
+        "Write tep API v2",
+        "",
+        "done",
+        "medium",
+        None,
+        "2026-12-25T01:00:00Z",
+    ).expect("update").expect("updated")
+    assert(updated.status.as_str() == "done")
+    assert(updated.due_date.is_none())
+    assert(db.list_tasks(Some("open"), None, 10, 0).expect("empty list").is_empty())
+    assert(db.delete_task(created.id).expect("delete"))
+    assert(not db.delete_task(created.id).expect("delete missing"))
+    assert(db.get_task(created.id).expect("get missing").is_none())
+    db.close().expect("close")
+    fs.remove_dir_all(path.as_str()).expect("cleanup temp db")
+
+test "sqlite parameterized query resists SQL injection":
+    let db = sqlite.Database.open(":memory:").expect("memory db")
+    let payload = "'; DROP TABLE tasks; --"
+    let created = db.create_task(payload, "desc \"quoted\"\nline", "open", "low", None, "2026-12-25T00:00:00Z").expect("create")
+    let fetched = db.get_task(created.id).expect("get").expect("row")
+    assert(fetched.title.as_str() == payload)
+    let filtered = db.list_tasks(Some("open"), Some("low"), 10, 0).expect("list")
+    assert(filtered.len() == 1)
+    assert(filtered[0].title.as_str() == payload)
+    let encoded = api.task_to_json(&fetched).expect("json")
+    let parsed = json.parse(encoded.as_str()).expect("parse json")
+    assert(parsed.get_str("title").expect("title") == payload)
+    assert(db.health_check().is_ok())
+
+test "config parsing and validation":
+    var kv = config.Config.defaults()
+    config.parse_config_text(&mut kv, "# comment\n\nhost = 0.0.0.0\nport = 9090\ndb = \"data.db\"\nlog_level = DEBUG\nmax_body = 4096\ntimeout_ms = 5000\n").expect("kv config")
+    config.validate(&kv).expect("valid kv")
+    assert(kv.host.as_str() == "0.0.0.0")
+    assert(kv.port == 9090)
+    assert(kv.db.as_str() == "data.db")
+    assert(kv.log_level.as_str() == "debug")
+    assert(kv.max_body == 4096)
+    assert(kv.timeout_ms == 5000)
+
+    var js = config.Config.defaults()
+    config.parse_config_text(&mut js, "{\"host\":\"127.0.0.1\",\"port\":0,\"log_level\":\"warn\",\"max_body\":2048,\"timeout_ms\":3000}").expect("json config")
+    config.validate(&js).expect("valid json")
+    assert(js.port == 0)
+    assert(js.log_level.as_str() == "warn")
+
+    var bad_port = config.Config.defaults()
+    bad_port.port = 65536
+    assert(config.validate(&bad_port).is_err())
+
+    var bad_level = config.Config.defaults()
+    bad_level.log_level = String.from("verbose")
+    assert(config.validate(&bad_level).is_err())
+
+    var bad_body = config.Config.defaults()
+    bad_body.max_body = 0
+    assert(config.validate(&bad_body).is_err())
+
+    var bad_key = config.Config.defaults()
+    assert(config.parse_config_text(&mut bad_key, "unknown_key=1").is_err())
+
+test "api validators and router matching":
+    assert(api.validate_title("  Hello  ").expect("title").as_str() == "Hello")
+    assert(api.validate_title("   ").is_err())
+    assert(api.validate_priority("low").is_ok())
+    assert(api.validate_priority("medium").is_ok())
+    assert(api.validate_priority("high").is_ok())
+    assert(api.validate_priority("urgent").is_err())
+    assert(api.validate_status("open").is_ok())
+    assert(api.validate_status("done").is_ok())
+    assert(api.validate_status("closed").is_err())
+    assert(api.validate_due_date("2024-02-29").is_ok())
+    assert(api.validate_due_date("2025-02-29").is_err())
+    assert(api.validate_due_date("12/25/2026").is_err())
+    assert(api.parse_task_id("42").expect("id") == 42)
+    assert(api.parse_task_id("0").is_none())
+    assert(api.parse_task_id("-1").is_none())
+    assert(api.parse_task_id("abc").is_none())
+
+    let db = sqlite.Database.open(":memory:").expect("db")
+    let router = api.build_router()
+    let req = http.parse_request(String.from("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")).expect("req")
+    let resp = api.handle_request(&router, &db, &req)
+    assert(resp.status == 200)
+    let body = resp.body_text().expect("body")
+    let doc = json.parse(body.as_str()).expect("json")
+    assert(doc.get_str("status").expect("status") == "ok")
+    assert(doc.get_str("db").expect("db") == "ok")
+    assert(time.DateTime.parse_iso(doc.get_str("timestamp").expect("ts")).is_some())

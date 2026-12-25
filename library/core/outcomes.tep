@@ -49,6 +49,46 @@ impl[T] Option[T]:
     pub fn replace(&mut self, value: T) -> Option[T]:
         return core.mem.replace(self, Some(value))
 
+    pub fn ok_or_else[E, F: FnOnce[E]](self, err: F) -> Result[T, E]:
+        match self:
+            case Some(value):
+                return Ok(value)
+            case None:
+                return Err(err())
+
+    pub fn or_option(self, fallback: Option[T]) -> Option[T]:
+        match self:
+            case Some(value):
+                return Some(value)
+            case None:
+                return fallback
+
+    pub fn or_else[F: FnOnce[Option[T]]](self, fallback: F) -> Option[T]:
+        match self:
+            case Some(value):
+                return Some(value)
+            case None:
+                return fallback()
+
+    pub fn zip[U](self, other: Option[U]) -> Option[(T, U)]:
+        match self:
+            case Some(a):
+                match other:
+                    case Some(b):
+                        return Some((a, b))
+                    case None:
+                        return None
+            case None:
+                return None
+
+impl[T] Option[Option[T]]:
+    pub fn flatten(self) -> Option[T]:
+        match self:
+            case Some(inner):
+                return inner
+            case None:
+                return None
+
 impl[T, E] Result[T, E]:
     pub fn map[U, F: FnOnce[T, U]](self, f: F) -> Result[U, E]:
         match self:
@@ -84,3 +124,52 @@ impl[T, E] Result[T, E]:
                 return Ok(value)
             case Err(error):
                 return Err(error)
+
+    pub fn as_mut(&mut self) -> Result[&mut T, &mut E]:
+        match self:
+            case Ok(value):
+                return Ok(value)
+            case Err(error):
+                return Err(error)
+
+    pub fn ok(self) -> Option[T]:
+        match self:
+            case Ok(value):
+                return Some(value)
+            case Err(_):
+                return None
+
+    pub fn err(self) -> Option[E]:
+        match self:
+            case Ok(_):
+                return None
+            case Err(error):
+                return Some(error)
+
+    pub fn or_result[F](self, fallback: Result[T, F]) -> Result[T, F]:
+        match self:
+            case Ok(value):
+                return Ok(value)
+            case Err(_):
+                return fallback
+
+    pub fn or_else[F, O: FnOnce[E, Result[T, F]]](self, op: O) -> Result[T, F]:
+        match self:
+            case Ok(value):
+                return Ok(value)
+            case Err(error):
+                return op(error)
+
+    pub fn unwrap_err(self) -> E:
+        match self:
+            case Ok(_):
+                panic("called unwrap_err on Ok")
+            case Err(error):
+                return error
+
+    pub fn expect_err(self, message: &str) -> E:
+        match self:
+            case Ok(_):
+                panic(message)
+            case Err(error):
+                return error

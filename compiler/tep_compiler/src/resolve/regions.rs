@@ -1,5 +1,16 @@
 use super::*;
 use std::collections::BTreeSet;
+use std::rc::Rc;
+
+/// Sentinel step in region/origin stored paths for dereferencing through a `Ty::Ref` or `Box`.
+/// Distinct from `usize::MAX` (sequence element) and `usize::MAX - 1` / `usize::MAX - 2` (split halves).
+pub(crate) const DEREF_STEP: usize = usize::MAX - 3;
+
+#[derive(Clone)]
+struct RegionScope {
+    lt_env: BTreeMap<String, String>,
+    ty_env: BTreeMap<String, (Type, Rc<RegionScope>)>,
+}
 
 fn collect(t: &Type, lives: &mut Vec<Option<String>>) {
     match &t.kind {
@@ -18,14 +29,17 @@ fn collect(t: &Type, lives: &mut Vec<Option<String>>) {
     }
 }
 impl World {
-    /// Resolve each explicit lifetime in the *declaring* type's scope.
-    /// Payloads use [variant, field], exactly as MIR aggregation does.
+    /// Resolve each explicit (or elided) lifetime in the *declaring* type's scope.
+    /// Payloads use `[variant, field]`, sequences use `[usize::MAX]`, and
+    /// nested references / `Box` payloads use `[DEREF_STEP]`.
+    #[allow(clippy::too_many_arguments)]
     fn named_regions(
         &self,
         t: &Type,
         ty: &Ty,
-        env: &BTreeMap<String, String>,
+        scope: &Rc<RegionScope>,
         path: Vec<usize>,
+        elision: Option<&str>,
         out: &mut Regions,
         budget: &mut usize,
     ) -> DResult<()> {
@@ -40,7 +54,7 @@ impl World {
             if l == "'static" {
                 Ok(l.clone())
             } else {
-                env.get(l).cloned().ok_or_else(|| {
+                scope.lt_env.get(l).cloned().ok_or_else(|| {
                     Diagnostic::new("E0411", t.span, format!("undeclared field lifetime {l}"))
                 })
             }
@@ -56,33 +70,140 @@ impl World {
                 "mixed lifetimes require explicit, independently stored references",
             )
         };
+        if let TypeKind::Path(p, args) = &t.kind
+            && args.is_empty()
+            && let Some((mapped_ty, mapped_scope)) = scope.ty_env.get(&dotted(p))
+        {
+            return self.named_regions(mapped_ty, ty, mapped_scope, path, elision, out, budget);
+        }
         match (&t.kind, ty) {
-            (TypeKind::Ref(Some(l), mutable, _), Ty::Ref(_, inner))
-                if !self.has_ref(inner) && (!mutable || path.len() == 1) =>
-            {
-                out.insert(path, lookup(l)?);
+            (TypeKind::Ref(life, _, inner_ast), Ty::Ref(_, inner_ty)) => {
+                let resolved = match life {
+                    Some(l) => lookup(l)?,
+                    None => elision.map(str::to_owned).ok_or_else(|| {
+                        Diagnostic::new(
+                            "E0411",
+                            t.span,
+                            "the returned borrow has more than one possible source",
+                        )
+                        .help("use a named lifetime to connect the return type to its inputs")
+                    })?,
+                };
+                out.insert(path.clone(), resolved);
+                if self.has_ref(inner_ty) {
+                    self.named_regions(
+                        inner_ast,
+                        inner_ty,
+                        scope,
+                        child(DEREF_STEP),
+                        elision,
+                        out,
+                        budget,
+                    )?;
+                }
             }
             (TypeKind::Tuple(ts), Ty::Tuple(types)) => {
                 for (i, (field, ft)) in ts.iter().zip(types).enumerate() {
-                    self.named_regions(field, ft, env, child(i), out, budget)?;
+                    self.named_regions(field, ft, scope, child(i), elision, out, budget)?;
                 }
             }
-            (TypeKind::Path(_, actual), Ty::Adt(name, _)) => {
-                let def = self.items.get(name).ok_or_else(unsupported)?;
-                if actual.len() != def.params.len() {
+            (TypeKind::Array(inner_ast, _), Ty::Array(inner_ty, _) | Ty::Slice(inner_ty)) => {
+                self.named_regions(
+                    inner_ast,
+                    inner_ty,
+                    scope,
+                    child(usize::MAX),
+                    elision,
+                    out,
+                    budget,
+                )?;
+            }
+            (TypeKind::Path(_, actual), Ty::Adt(name, actual_tys)) if name == "Box" => {
+                if actual.len() != 1 || actual_tys.len() != 1 {
                     return Err(unsupported());
                 }
-                let mut local = BTreeMap::new();
-                for (param, arg) in def.params.iter().zip(actual) {
-                    let TypeKind::Lifetime(l) = &arg.kind else {
-                        return Err(unsupported());
-                    };
-                    local.insert(param.name.kind.clone(), lookup(l)?);
+                self.named_regions(
+                    &actual[0],
+                    &actual_tys[0],
+                    scope,
+                    child(DEREF_STEP),
+                    elision,
+                    out,
+                    budget,
+                )?;
+            }
+            (TypeKind::Path(_, actual), Ty::Adt(name, actual_tys))
+                if name == "Vec" || name == "VecIntoIter" =>
+            {
+                if actual.len() != 1 || actual_tys.len() != 1 {
+                    return Err(unsupported());
                 }
-                match &def.kind {
+                self.named_regions(
+                    &actual[0],
+                    &actual_tys[0],
+                    scope,
+                    child(usize::MAX),
+                    elision,
+                    out,
+                    budget,
+                )?;
+            }
+            (TypeKind::Path(raw_path, actual), Ty::Adt(name, _)) => {
+                let canonical = self.canonical(&dotted(raw_path), t.span);
+                let def_item = self
+                    .items
+                    .get(&canonical)
+                    .or_else(|| self.items.get(name))
+                    .ok_or_else(unsupported)?;
+                let mut lt_actuals = vec![];
+                let mut ty_actuals = vec![];
+                for arg in actual {
+                    if let TypeKind::Lifetime(l) = &arg.kind {
+                        lt_actuals.push(l);
+                    } else {
+                        ty_actuals.push(arg);
+                    }
+                }
+                let lt_params: Vec<_> = def_item
+                    .params
+                    .iter()
+                    .filter(|p| p.name.kind.starts_with('\''))
+                    .collect();
+                let ty_params: Vec<_> = def_item
+                    .params
+                    .iter()
+                    .filter(|p| !p.name.kind.starts_with('\''))
+                    .collect();
+                if lt_actuals.len() != lt_params.len() || ty_actuals.len() != ty_params.len() {
+                    return Err(unsupported());
+                }
+                let mut local_lt = BTreeMap::new();
+                for (param, l) in lt_params.iter().zip(lt_actuals) {
+                    local_lt.insert(param.name.kind.clone(), lookup(l)?);
+                }
+                let mut local_ty = BTreeMap::new();
+                for (param, arg) in ty_params.iter().zip(ty_actuals) {
+                    local_ty.insert(param.name.kind.clone(), (arg.clone(), Rc::clone(scope)));
+                }
+                let child_scope = Rc::new(RegionScope {
+                    lt_env: local_lt,
+                    ty_env: local_ty,
+                });
+                match &def_item.kind {
+                    ItemKind::Alias(aliased) => {
+                        self.named_regions(aliased, ty, &child_scope, path, elision, out, budget)?;
+                    }
                     ItemKind::Struct(fields) => {
                         for (i, (field, ft)) in fields.iter().zip(self.fields(ty)).enumerate() {
-                            self.named_regions(&field.ty, &ft, &local, child(i), out, budget)?;
+                            self.named_regions(
+                                &field.ty,
+                                &ft,
+                                &child_scope,
+                                child(i),
+                                elision,
+                                out,
+                                budget,
+                            )?;
                         }
                     }
                     ItemKind::Enum(variants) => {
@@ -92,12 +213,65 @@ impl World {
                             {
                                 let mut p = child(v);
                                 p.push(i);
-                                self.named_regions(field, &ft, &local, p, out, budget)?;
+                                self.named_regions(
+                                    field,
+                                    &ft,
+                                    &child_scope,
+                                    p,
+                                    elision,
+                                    out,
+                                    budget,
+                                )?;
                             }
                         }
                     }
                     _ => return Err(unsupported()),
                 }
+            }
+            (TypeKind::Path(raw_path, actual), _) => {
+                // Handle type aliases expanding to tuples, references, arrays, etc.
+                let canonical = self.canonical(&dotted(raw_path), t.span);
+                let Some(def_item) = self.items.get(&canonical) else {
+                    return Err(unsupported());
+                };
+                let ItemKind::Alias(aliased) = &def_item.kind else {
+                    return Err(unsupported());
+                };
+                let mut lt_actuals = vec![];
+                let mut ty_actuals = vec![];
+                for arg in actual {
+                    if let TypeKind::Lifetime(l) = &arg.kind {
+                        lt_actuals.push(l);
+                    } else {
+                        ty_actuals.push(arg);
+                    }
+                }
+                let lt_params: Vec<_> = def_item
+                    .params
+                    .iter()
+                    .filter(|p| p.name.kind.starts_with('\''))
+                    .collect();
+                let ty_params: Vec<_> = def_item
+                    .params
+                    .iter()
+                    .filter(|p| !p.name.kind.starts_with('\''))
+                    .collect();
+                if lt_actuals.len() != lt_params.len() || ty_actuals.len() != ty_params.len() {
+                    return Err(unsupported());
+                }
+                let mut local_lt = BTreeMap::new();
+                for (param, l) in lt_params.iter().zip(lt_actuals) {
+                    local_lt.insert(param.name.kind.clone(), lookup(l)?);
+                }
+                let mut local_ty = BTreeMap::new();
+                for (param, arg) in ty_params.iter().zip(ty_actuals) {
+                    local_ty.insert(param.name.kind.clone(), (arg.clone(), Rc::clone(scope)));
+                }
+                let child_scope = Rc::new(RegionScope {
+                    lt_env: local_lt,
+                    ty_env: local_ty,
+                });
+                self.named_regions(aliased, ty, &child_scope, path, elision, out, budget)?;
             }
             _ => return Err(unsupported()),
         }
@@ -145,12 +319,23 @@ impl World {
                     lives.truncate(1);
                 }
                 if lives.len() > 1 {
-                    let names = declared
-                        .iter()
-                        .map(|l| (l.to_string(), l.to_string()))
-                        .collect();
+                    let scope = Rc::new(RegionScope {
+                        lt_env: declared
+                            .iter()
+                            .map(|l| (l.to_string(), l.to_string()))
+                            .collect(),
+                        ty_env: BTreeMap::new(),
+                    });
                     let mut paths = Regions::new();
-                    self.named_regions(t, ty, &names, vec![], &mut paths, &mut 8192)?;
+                    self.named_regions(
+                        t,
+                        ty,
+                        &scope,
+                        vec![],
+                        elision.as_deref(),
+                        &mut paths,
+                        &mut 8192,
+                    )?;
                     return Ok(paths);
                 }
                 let life = lives.pop().flatten().or(elision).ok_or_else(|| {
@@ -204,14 +389,8 @@ impl Signature {
             if !world.has_ref(actual) {
                 return Ok(());
             }
-            if let Ty::Closure(env) = actual {
-                for (i, t) in env.fields.iter().enumerate() {
-                    if world.has_ref(t) {
-                        regions.insert(vec![i], format!("'environment{i}"));
-                    }
-                }
-                return Ok(());
-            }
+            let explicit_root = regions.contains_key(&vec![]);
+            let mut inferred = BTreeSet::new();
             let mut todo = vec![(formal.clone(), vec![])];
             let mut budget = 8192;
             while let Some((t, path)) = todo.pop() {
@@ -219,23 +398,57 @@ impl Signature {
                     return Err(Diagnostic::unsupported(span, "large generic region map"));
                 }
                 budget -= 1;
-                if !world.has_ref(&t.substitute(subs)) {
+                let concrete = t.substitute(subs);
+                if !world.has_ref(&concrete) {
                     continue;
                 }
                 match &t {
                     Ty::Param(key) => {
-                        if regions
-                            .keys()
-                            .any(|k| path.starts_with(k) || k.starts_with(&path))
+                        let conflict = regions.keys().any(|k| {
+                            if k.is_empty() && !path.is_empty() && explicit_root {
+                                return false;
+                            }
+                            path.starts_with(k) || k.starts_with(&path)
+                        });
+                        if conflict
+                            || inferred
+                                .iter()
+                                .any(|k: &Vec<usize>| path.starts_with(k) || k.starts_with(&path))
                         {
                             return Err(Diagnostic::unsupported(
                                 span,
                                 "overlapping explicit and inferred regions",
                             ));
                         }
-                        regions.insert(path, format!("#{key}"));
+                        if let Ty::Closure(env) = &concrete {
+                            for (i, field) in env.fields.iter().enumerate() {
+                                if world.has_ref(field) {
+                                    let mut p = path.clone();
+                                    p.push(i);
+                                    inferred.insert(p.clone());
+                                    regions.insert(p, format!("'environment_{key}_{i}"));
+                                }
+                            }
+                        } else {
+                            inferred.insert(path.clone());
+                            regions.insert(path, format!("#{key}"));
+                        }
                     }
-                    Ty::Ref(..) => {}
+                    Ty::Closure(env) => {
+                        for (i, field) in env.fields.iter().enumerate() {
+                            if world.has_ref(field) {
+                                let mut p = path.clone();
+                                p.push(i);
+                                inferred.insert(p.clone());
+                                regions.insert(p, format!("'environment{i}"));
+                            }
+                        }
+                    }
+                    Ty::Ref(_, inner) => {
+                        let mut p = path;
+                        p.push(DEREF_STEP);
+                        todo.push((inner.as_ref().clone(), p));
+                    }
                     Ty::Adt(_, _) if world.def(&t).is_some_and(|(d, _)| d.is_enum()) => {
                         let def = world.def(&t).unwrap().0;
                         for i in 0..def.variants.len() {
@@ -244,11 +457,15 @@ impl Signature {
                             todo.push((Ty::tuple(world.payload(&t, i)), p));
                         }
                     }
-                    Ty::Adt(_, _) if t.is_adt("Box") => {
-                        return Err(Diagnostic::unsupported(
-                            span,
-                            "inferred lifetimes inside Box",
-                        ));
+                    Ty::Adt(_, args) if t.is_adt("Box") => {
+                        let mut p = path;
+                        p.push(DEREF_STEP);
+                        todo.push((args[0].clone(), p));
+                    }
+                    Ty::Adt(_, args) if t.is_adt("VecIntoIter") => {
+                        let mut p = path;
+                        p.push(usize::MAX);
+                        todo.push((args[0].clone(), p));
                     }
                     _ if t.sequence_item().is_some() => {
                         let mut p = path;

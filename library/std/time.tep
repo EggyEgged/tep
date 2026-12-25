@@ -1,51 +1,529 @@
+## Non-negative span of time stored in nanoseconds.
 pub struct Duration:
     nanos: u64
 
+impl Copy for Duration:
+    pass
+
 impl Duration:
+    ## Construct a duration from whole nanoseconds.
     pub fn from_nanos(n: u64) -> Duration:
         return Duration(nanos=n)
 
+    ## Construct a duration from whole microseconds.
     pub fn from_micros(n: u64) -> Duration:
         return Duration(nanos=n * 1000)
 
+    ## Construct a duration from whole milliseconds.
     pub fn from_millis(n: u64) -> Duration:
         return Duration(nanos=n * 1000000)
 
+    ## Construct a duration from whole seconds.
+    pub fn from_secs(secs: u64) -> Duration:
+        return Duration(nanos=secs * 1000000000)
+
+    ## Return the total duration in whole nanoseconds.
     pub fn as_nanos(&self) -> u64:
         return self.nanos
 
+    ## Return the total duration in whole microseconds.
     pub fn as_micros(&self) -> u64:
         return self.nanos / 1000
 
+    ## Return the total duration in whole milliseconds.
     pub fn as_millis(&self) -> u64:
         return self.nanos / 1000000
 
+    ## Return the whole seconds component of this duration.
+    pub fn as_secs(&self) -> u64:
+        return self.nanos / 1000000000
+
+    ## Return the fractional nanosecond component (0..1_000_000_000).
+    pub fn subsec_nanos(&self) -> u32:
+        return (self.nanos % 1000000000).truncate_u32()
+
+    ## Return the total duration as floating-point seconds.
+    pub fn as_secs_f64(&self) -> f64:
+        return self.nanos.to_f64() / 1000000000.0
+
+    ## Return the sum of two durations, trapping on overflow.
     pub fn add(&self, other: &Duration) -> Duration:
         return Duration(nanos=self.nanos + other.nanos)
 
+    ## Return the difference of two durations, trapping on underflow.
     pub fn sub(&self, other: &Duration) -> Duration:
         return Duration(nanos=self.nanos - other.nanos)
 
+    ## Add two durations, returning None on u64 overflow.
+    pub fn checked_add(&self, other: &Duration) -> Option[Duration]:
+        return self.nanos.checked_add(other.nanos).map(|n| Duration(nanos=n))
+
+    ## Subtract other from self, returning None on underflow.
+    pub fn checked_sub(&self, other: &Duration) -> Option[Duration]:
+        return self.nanos.checked_sub(other.nanos).map(|n| Duration(nanos=n))
+
+    ## Subtract other from self, clamping at zero on underflow.
+    pub fn saturating_sub(&self, other: &Duration) -> Duration:
+        return Duration(nanos=self.nanos.saturating_sub(other.nanos))
+
+## Monotonic clock reading for elapsed-time measurement.
 pub struct Instant:
     nanos: u64
 
+impl Copy for Instant:
+    pass
+
 impl Instant:
+    ## Read the current monotonic clock timestamp.
     pub fn now() -> Result[Instant, IoError]:
         return Ok(Instant(nanos=host.monotonic()?))
 
+    ## Return the elapsed duration since self was captured.
     pub fn elapsed(&self) -> Result[Duration, IoError]:
         let end = host.monotonic()?
         return Ok(Duration(nanos=end - self.nanos))
 
+## Wall-clock reading expressed as nanoseconds since the Unix epoch.
 pub struct SystemTime:
     nanos: u64
 
+impl Copy for SystemTime:
+    pass
+
 impl SystemTime:
+    ## Read the current wall-clock time.
     pub fn now() -> Result[SystemTime, IoError]:
         return Ok(SystemTime(nanos=host.realtime()?))
 
+    ## Return whole seconds since 1970-01-01T00:00:00Z.
     pub fn unix_seconds(&self) -> u64:
         return self.nanos / 1000000000
 
+## Suspend the current thread for at least delay.
 pub fn sleep(delay: &Duration) -> Result[(), IoError]:
     return host.sleep_ns(delay.nanos)
+
+## Signed Unix timestamp with nanosecond precision (0 <= nanos < 1_000_000_000).
+pub struct Timestamp:
+    pub secs: i64
+    pub nanos: u32
+
+impl Copy for Timestamp:
+    pass
+
+## Fixed offset from UTC in seconds (-86399..=86399).
+pub struct UtcOffset:
+    pub seconds: i32
+
+impl Copy for UtcOffset:
+    pass
+
+## Proleptic Gregorian calendar date.
+pub struct Date:
+    pub year: i32
+    pub month: u8
+    pub day: u8
+
+impl Copy for Date:
+    pass
+
+## Wall-clock time of day with nanosecond precision.
+pub struct Time:
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub nanosecond: u32
+
+impl Copy for Time:
+    pass
+
+## Calendar date, time of day, and fixed UTC offset.
+pub struct DateTime:
+    pub date: Date
+    pub time: Time
+    pub offset: UtcOffset
+
+impl Copy for DateTime:
+    pass
+
+fn is_ascii_digit(b: u8) -> bool:
+    return b >= 48 and b <= 57
+
+fn parse_digits_u32(bytes: &[u8], start: usize, count: usize) -> Option[u32]:
+    if start + count > bytes.len():
+        return None
+    var acc: u32 = 0
+    for i in start..start + count:
+        let b = bytes[i]
+        if not is_ascii_digit(b):
+            return None
+        acc = acc * 10 + (u32.from(b) - 48)
+    return Some(acc)
+
+fn push_padded_u64(out: &mut String, value: u64, width: usize):
+    var digits: Vec[u8] = []
+    var v = value
+    if v == 0:
+        digits.push(48)
+    else:
+        while v > 0:
+            digits.push((48 + (v % 10)).truncate_u8())
+            v /= 10
+    var pad = digits.len()
+    while pad < width:
+        out.push('0')
+        pad += 1
+    var i = digits.len()
+    while i > 0:
+        i -= 1
+        out.push(char.from_u32(u32.from(digits[i])).expect("ASCII digit"))
+
+impl Timestamp:
+    ## Read the current wall-clock timestamp from CLOCK_REALTIME.
+    pub fn now() -> Result[Timestamp, IoError]:
+        let (secs, nanos) = host.realtime_epoch()?
+        return Ok(Timestamp.from_unix(secs, nanos.truncate_u32()))
+
+    ## Construct a normalized timestamp from Unix seconds and subsecond nanoseconds.
+    pub fn from_unix(secs: i64, nanos: u32) -> Timestamp:
+        let extra = i64.from(nanos / 1000000000)
+        let rem = nanos % 1000000000
+        return Timestamp(secs=secs + extra, nanos=rem)
+
+    ## Return whole seconds since 1970-01-01T00:00:00Z (floored toward -infinity).
+    pub fn unix_seconds(&self) -> i64:
+        return self.secs
+
+    ## Return whole milliseconds since 1970-01-01T00:00:00Z.
+    pub fn unix_millis(&self) -> i64:
+        return self.secs * 1000 + i64.from(self.nanos / 1000000)
+
+    ## Return the fractional nanosecond component (0..1_000_000_000).
+    pub fn subsec_nanos(&self) -> u32:
+        return self.nanos
+
+    ## Return self advanced by d.
+    pub fn add_duration(&self, d: &Duration) -> Timestamp:
+        let extra_s = i64.try_from(d.as_secs()).expect("duration exceeds i64 seconds")
+        var s = self.secs + extra_s
+        var n = self.nanos + d.subsec_nanos()
+        if n >= 1000000000:
+            n -= 1000000000
+            s += 1
+        return Timestamp(secs=s, nanos=n)
+
+    ## Return self moved backward by d.
+    pub fn sub_duration(&self, d: &Duration) -> Timestamp:
+        let sub_s = i64.try_from(d.as_secs()).expect("duration exceeds i64 seconds")
+        var s = self.secs - sub_s
+        var n: u32 = 0
+        let dn = d.subsec_nanos()
+        if self.nanos >= dn:
+            n = self.nanos - dn
+        else:
+            n = self.nanos + 1000000000 - dn
+            s -= 1
+        return Timestamp(secs=s, nanos=n)
+
+    ## Convert this instant to a UTC DateTime.
+    pub fn to_utc_datetime(&self) -> DateTime:
+        return DateTime.from_timestamp(*self, UtcOffset.utc())
+
+    ## Convert this instant to a DateTime in the given fixed UTC offset.
+    pub fn to_datetime(&self, offset: UtcOffset) -> DateTime:
+        return DateTime.from_timestamp(*self, offset)
+
+impl UtcOffset:
+    ## Return the zero offset representing UTC (+00:00 / Z).
+    pub fn utc() -> UtcOffset:
+        return UtcOffset(seconds=0)
+
+    ## Construct an offset from hours (-23..=23) and minutes (0..=59).
+    pub fn from_hm(hours: i32, minutes: i32) -> Option[UtcOffset]:
+        if hours < -23 or hours > 23 or minutes < 0 or minutes > 59:
+            return None
+        if hours < 0:
+            return Some(UtcOffset(seconds=hours * 3600 - minutes * 60))
+        return Some(UtcOffset(seconds=hours * 3600 + minutes * 60))
+
+    ## Construct an offset from total signed seconds (-86399..=86399).
+    pub fn from_seconds(seconds: i32) -> Option[UtcOffset]:
+        if seconds <= -86400 or seconds >= 86400:
+            return None
+        return Some(UtcOffset(seconds=seconds))
+
+    ## Query the host system's local UTC offset at the given Unix timestamp.
+    pub fn local_for(unix_secs: i64) -> Result[UtcOffset, IoError]:
+        let secs = host.local_offset(unix_secs)?
+        return Ok(UtcOffset(seconds=secs.truncate_i32()))
+
+    ## Format as "Z" for zero or "+HH:MM"/"-HH:MM" otherwise.
+    pub fn format_iso(&self) -> String:
+        if self.seconds == 0:
+            return String.from("Z")
+        var out = String.new()
+        var mag: i64 = i64.from(self.seconds)
+        if mag < 0:
+            out.push('-')
+            mag = -mag
+        else:
+            out.push('+')
+        let total = mag.truncate_u64()
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
+        push_padded_u64(&mut out, hours, 2)
+        out.push(':')
+        push_padded_u64(&mut out, mins, 2)
+        return out
+
+    ## Parse a strict RFC 3339 offset ("Z", "z", or "+/-HH:MM").
+    pub fn parse_iso(text: &str) -> Option[UtcOffset]:
+        if text == "Z" or text == "z":
+            return Some(UtcOffset.utc())
+        let bytes = text.bytes()
+        if bytes.len() != 6 or bytes[3] != 58:
+            return None
+        let sign = bytes[0]
+        if sign != 43 and sign != 45:
+            return None
+        let hh = parse_digits_u32(bytes, 1, 2)?
+        let mm = parse_digits_u32(bytes, 4, 2)?
+        if hh > 23 or mm > 59:
+            return None
+        let mag = (hh * 3600 + mm * 60).truncate_i32()
+        if sign == 45:
+            return Some(UtcOffset(seconds=-mag))
+        return Some(UtcOffset(seconds=mag))
+
+impl Date:
+    ## Return whether the given proleptic Gregorian year is a leap year.
+    pub fn is_leap_year(year: i32) -> bool:
+        let y = i64.from(year)
+        return (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0)
+
+    ## Return the number of days in month (1..=12), or 0 for an invalid month.
+    pub fn days_in_month(year: i32, month: u8) -> u8:
+        if month == 1 or month == 3 or month == 5 or month == 7 or month == 8 or month == 10 or month == 12:
+            return 31
+        if month == 4 or month == 6 or month == 9 or month == 11:
+            return 30
+        if month == 2:
+            if Date.is_leap_year(year):
+                return 29
+            return 28
+        return 0
+
+    ## Construct a validated proleptic Gregorian date.
+    pub fn from_ymd(year: i32, month: u8, day: u8) -> Option[Date]:
+        let dim = Date.days_in_month(year, month)
+        if dim == 0 or day < 1 or day > dim:
+            return None
+        return Some(Date(year=year, month=month, day=day))
+
+    ## Convert to days since 1970-01-01 using Howard Hinnant's Gregorian formula.
+    pub fn days_since_epoch(&self) -> i64:
+        var y = i64.from(self.year)
+        let m = i64.from(self.month)
+        let d = i64.from(self.day)
+        if m <= 2:
+            y -= 1
+        var era: i64 = 0
+        if y >= 0:
+            era = y / 400
+        else:
+            era = (y - 399) / 400
+        let yoe = y - era * 400
+        var mp = m
+        if m > 2:
+            mp = m - 3
+        else:
+            mp = m + 9
+        let doy = (153 * mp + 2) / 5 + d - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146097 + doe - 719468
+
+    ## Convert days since 1970-01-01 to a Gregorian Date using Howard Hinnant's formula.
+    pub fn from_days_since_epoch(days: i64) -> Date:
+        let z = days + 719468
+        var era: i64 = 0
+        if z >= 0:
+            era = z / 146097
+        else:
+            era = (z - 146096) / 146097
+        let doe = z - era * 146097
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+        var y = yoe + era * 400
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let d = doy - (153 * mp + 2) / 5 + 1
+        var m = mp + 3
+        if mp >= 10:
+            m = mp - 9
+        if m <= 2:
+            y += 1
+        return Date(year=y.truncate_i32(), month=m.truncate_u8(), day=d.truncate_u8())
+
+    ## Return day of week with 0 = Sunday, 1 = Monday, ..., 6 = Saturday.
+    pub fn day_of_week(&self) -> u8:
+        var r = (self.days_since_epoch() + 4) % 7
+        if r < 0:
+            r += 7
+        return r.truncate_u8()
+
+    ## Return the 1-based ordinal day within the year (1..=366).
+    pub fn day_of_year(&self) -> u16:
+        let jan1 = Date(year=self.year, month=1, day=1).days_since_epoch()
+        return (self.days_since_epoch() - jan1 + 1).truncate_u16()
+
+    ## Format as ISO 8601 extended date (YYYY-MM-DD, with leading '-' for negative years).
+    pub fn format_iso(&self) -> String:
+        var out = String.new()
+        var y = i64.from(self.year)
+        if y < 0:
+            out.push('-')
+            y = -y
+        push_padded_u64(&mut out, y.truncate_u64(), 4)
+        out.push('-')
+        push_padded_u64(&mut out, u64.from(self.month), 2)
+        out.push('-')
+        push_padded_u64(&mut out, u64.from(self.day), 2)
+        return out
+
+    ## Parse a strict ISO 8601 calendar date (YYYY-MM-DD or -YYYY-MM-DD).
+    pub fn parse_iso(text: &str) -> Option[Date]:
+        let bytes = text.bytes()
+        var off: usize = 0
+        var negative = false
+        if bytes.len() == 11 and bytes[0] == 45:
+            negative = true
+            off = 1
+        elif bytes.len() != 10:
+            return None
+        if bytes[off + 4] != 45 or bytes[off + 7] != 45:
+            return None
+        let raw_year = parse_digits_u32(bytes, off, 4)?
+        let month = parse_digits_u32(bytes, off + 5, 2)?
+        let day = parse_digits_u32(bytes, off + 8, 2)?
+        var year = raw_year.truncate_i32()
+        if negative:
+            if raw_year == 0:
+                return None
+            year = -year
+        return Date.from_ymd(year, month.truncate_u8(), day.truncate_u8())
+
+impl Time:
+    ## Construct a validated time of day with zero nanoseconds.
+    pub fn from_hms(hour: u8, minute: u8, second: u8) -> Option[Time]:
+        return Time.from_hms_nanos(hour, minute, second, 0)
+
+    ## Construct a validated time of day with subsecond nanoseconds (0..1_000_000_000).
+    pub fn from_hms_nanos(hour: u8, minute: u8, second: u8, nanosecond: u32) -> Option[Time]:
+        if hour >= 24 or minute >= 60 or second >= 60 or nanosecond >= 1000000000:
+            return None
+        return Some(Time(hour=hour, minute=minute, second=second, nanosecond=nanosecond))
+
+    ## Format as HH:MM:SS or HH:MM:SS.fff... (trailing fractional zeros trimmed).
+    pub fn format_iso(&self) -> String:
+        var out = String.new()
+        push_padded_u64(&mut out, u64.from(self.hour), 2)
+        out.push(':')
+        push_padded_u64(&mut out, u64.from(self.minute), 2)
+        out.push(':')
+        push_padded_u64(&mut out, u64.from(self.second), 2)
+        if self.nanosecond > 0:
+            var frac = String.new()
+            push_padded_u64(&mut frac, u64.from(self.nanosecond), 9)
+            let trimmed = frac.trim_matches('0')
+            out.push('.')
+            out.push_str(trimmed)
+        return out
+
+    ## Parse a strict ISO 8601 time (HH:MM:SS or HH:MM:SS.f... with 1..=9 fraction digits).
+    pub fn parse_iso(text: &str) -> Option[Time]:
+        let bytes = text.bytes()
+        if bytes.len() < 8 or bytes[2] != 58 or bytes[5] != 58:
+            return None
+        let hour = parse_digits_u32(bytes, 0, 2)?
+        let minute = parse_digits_u32(bytes, 3, 2)?
+        let second = parse_digits_u32(bytes, 6, 2)?
+        var nanos: u32 = 0
+        if bytes.len() > 8:
+            if bytes[8] != 46:
+                return None
+            let frac_len = bytes.len() - 9
+            if frac_len == 0 or frac_len > 9:
+                return None
+            var mult: u32 = 100000000
+            for i in 9..bytes.len():
+                let b = bytes[i]
+                if not is_ascii_digit(b):
+                    return None
+                nanos += (u32.from(b) - 48) * mult
+                mult /= 10
+        return Time.from_hms_nanos(hour.truncate_u8(), minute.truncate_u8(), second.truncate_u8(), nanos)
+
+impl DateTime:
+    ## Read the current wall-clock time as a UTC DateTime.
+    pub fn now_utc() -> Result[DateTime, IoError]:
+        return Ok(Timestamp.now()?.to_utc_datetime())
+
+    ## Convert a Unix timestamp into a DateTime at the given fixed UTC offset.
+    pub fn from_timestamp(ts: Timestamp, offset: UtcOffset) -> DateTime:
+        let total = ts.secs + i64.from(offset.seconds)
+        var days = total / 86400
+        var sod = total % 86400
+        if sod < 0:
+            sod += 86400
+            days -= 1
+        let date = Date.from_days_since_epoch(days)
+        let hour = (sod / 3600).truncate_u8()
+        let minute = ((sod % 3600) / 60).truncate_u8()
+        let second = (sod % 60).truncate_u8()
+        return DateTime(
+            date=date,
+            time=Time(hour=hour, minute=minute, second=second, nanosecond=ts.nanos),
+            offset=offset,
+        )
+
+    ## Convert this DateTime back into a Unix Timestamp.
+    pub fn to_timestamp(&self) -> Timestamp:
+        let days = self.date.days_since_epoch()
+        let secs = days * 86400 + i64.from(self.time.hour) * 3600 + i64.from(self.time.minute) * 60 + i64.from(self.time.second) - i64.from(self.offset.seconds)
+        return Timestamp(secs=secs, nanos=self.time.nanosecond)
+
+    ## Normalize this DateTime to UTC offset Z.
+    pub fn to_utc(&self) -> DateTime:
+        return self.to_timestamp().to_utc_datetime()
+
+    ## Format as strict RFC 3339 (YYYY-MM-DDTHH:MM:SS[.fff...](Z|±HH:MM)).
+    pub fn format_iso(&self) -> String:
+        var out = self.date.format_iso()
+        out.push('T')
+        out.push_str(&self.time.format_iso())
+        out.push_str(&self.offset.format_iso())
+        return out
+
+    ## Parse a strict RFC 3339 timestamp, rejecting invalid calendar dates and trailing input.
+    pub fn parse_iso(text: &str) -> Option[DateTime]:
+        let bytes = text.bytes()
+        if bytes.len() < 20 or bytes[10] != 84:
+            return None
+        let date_part = text.get_range(0..10)?
+        let date = Date.parse_iso(date_part)?
+        if bytes[0] == 45:
+            return None
+        var off_idx: usize = 0
+        var i: usize = 19
+        while i < bytes.len():
+            let b = bytes[i]
+            if b == 90 or b == 122 or b == 43 or b == 45:
+                off_idx = i
+                break
+            i += 1
+        if off_idx == 0:
+            return None
+        let time_part = text.get_range(11..off_idx)?
+        let off_part = text.get_range(off_idx..bytes.len())?
+        let time = Time.parse_iso(time_part)?
+        let offset = UtcOffset.parse_iso(off_part)?
+        return Some(DateTime(date=date, time=time, offset=offset))

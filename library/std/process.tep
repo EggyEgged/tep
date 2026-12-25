@@ -1,36 +1,224 @@
-## Build an argument vector and synchronously run a program without a shell.
+## Build an argument vector, environment, stdin policy, and limits to run a program without a shell.
 pub struct Command:
     program: String
     args: Vec[String]
     directory: String
+    clear_env: bool
+    env_removed: Vec[String]
+    env_set: Vec[String]
+    stdin_mode: u32
+    stdin_data: Vec[u8]
+    max_bytes: usize
+    timeout_limit_ms: u64
 
+## Captured output and exit status from a completed child process.
 pub struct Output:
     pub status: u64
     pub stdout: Vec[u8]
     pub stderr: Vec[u8]
 
-impl Command:
-    pub fn new(program: &str) -> Command:
-        return Command(program=String.from(program), args=[], directory=String.new())
+## Handle to a spawned child process. Drop terminates and reaps if not yet waited.
+pub struct Child:
+    pid: u64
+    waited: bool
+    exit_status: u64
 
+fn env_key_of(entry: &str) -> &str:
+    match entry.split_once("="):
+        case Some(parts):
+            return parts.0
+        case None:
+            return entry
+
+fn remove_by_key(list: &mut Vec[String], key: &str):
+    var i: usize = 0
+    while i < list.len():
+        if env_key_of(&list[i]) == key:
+            let _ = list.swap_remove(i)
+        else:
+            i += 1
+
+impl Command:
+    ## Create a command targeting program with inherited stdio and a 64 MiB capture cap.
+    pub fn new(program: &str) -> Command:
+        return Command(
+            program=String.from(program),
+            args=[],
+            directory=String.new(),
+            clear_env=false,
+            env_removed=[],
+            env_set=[],
+            stdin_mode=0,
+            stdin_data=[],
+            max_bytes=67108864,
+            timeout_limit_ms=0,
+        )
+
+    ## Append a single positional argument to the child argv.
     pub fn arg(&mut self, value: &str):
         self.args.push(String.from(value))
 
+    ## Set the working directory for the spawned child process.
     pub fn current_dir(&mut self, directory: &str):
         self.directory = String.from(directory)
 
-    ## Inherit all three streams. A nonzero child status is still a successful wait.
-    pub fn status(&self) -> Result[u64, IoError]:
-        return host.status(&self.program, &self.args, &self.directory)
+    ## Set or override an environment variable for the child process.
+    pub fn env(&mut self, key: &str, value: &str):
+        remove_by_key(&mut self.env_removed, key)
+        remove_by_key(&mut self.env_set, key)
+        var pair = String.from(key)
+        pair.push('=')
+        pair.push_str(value)
+        self.env_set.push(pair)
 
-    ## Capture raw stdout and stderr independently. Standard input is inherited.
+    ## Remove an environment variable from the child process environment.
+    pub fn env_remove(&mut self, key: &str):
+        remove_by_key(&mut self.env_set, key)
+        remove_by_key(&mut self.env_removed, key)
+        self.env_removed.push(String.from(key))
+
+    ## Clear the inherited environment before applying subsequent env calls.
+    pub fn env_clear(&mut self):
+        self.clear_env = true
+        self.env_removed.clear()
+        self.env_set.clear()
+
+    ## Feed the provided bytes to child standard input.
+    pub fn stdin_bytes(&mut self, data: &[u8]):
+        self.stdin_mode = 2
+        self.stdin_data.clear()
+        self.stdin_data.reserve(data.len())
+        for i in 0..data.len():
+            self.stdin_data.push(data[i])
+
+    ## Redirect child standard input from /dev/null.
+    pub fn stdin_null(&mut self):
+        self.stdin_mode = 1
+        self.stdin_data.clear()
+
+    ## Set the maximum number of bytes captured from each of stdout and stderr.
+    pub fn max_output_bytes(&mut self, limit: usize):
+        self.max_bytes = limit
+
+    ## Set a monotonic timeout in milliseconds for status() and output() (0 disables timeout).
+    pub fn timeout_ms(&mut self, millis: u64):
+        self.timeout_limit_ms = millis
+
+    ## Run synchronously and return exit status (128 + signal if terminated by signal).
+    pub fn status(&self) -> Result[u64, IoError]:
+        var clear: u32 = 0
+        if self.clear_env:
+            clear = 1
+        return host.status_ex(
+            &self.program,
+            &self.args,
+            &self.directory,
+            clear,
+            &self.env_removed,
+            &self.env_set,
+            self.stdin_mode,
+            &self.stdin_data,
+            self.timeout_limit_ms,
+        )
+
+    ## Capture raw stdout and stderr concurrently using nonblocking pipes and poll(2).
     pub fn output(&self) -> Result[Output, IoError]:
-        let (code, out, err) = host.output(&self.program, &self.args, &self.directory)?
+        var clear: u32 = 0
+        if self.clear_env:
+            clear = 1
+        let (code, out, err) = host.output_ex(
+            &self.program,
+            &self.args,
+            &self.directory,
+            clear,
+            &self.env_removed,
+            &self.env_set,
+            self.stdin_mode,
+            &self.stdin_data,
+            self.max_bytes,
+            self.timeout_limit_ms,
+        )?
         return Ok(Output(status=code, stdout=out, stderr=err))
 
+    ## Spawn the child process and return a managed handle without waiting.
+    pub fn spawn(&self) -> Result[Child, IoError]:
+        var clear: u32 = 0
+        if self.clear_env:
+            clear = 1
+        let pid = host.spawn(
+            &self.program,
+            &self.args,
+            &self.directory,
+            clear,
+            &self.env_removed,
+            &self.env_set,
+            self.stdin_mode,
+            &self.stdin_data,
+        )?
+        return Ok(Child(pid=pid, waited=false, exit_status=0))
+
 impl Output:
+    ## Decode captured standard output as strict UTF-8.
     pub fn stdout_text(&self) -> Result[String, IoError]:
         return host.decode(&self.stdout)
 
+    ## Decode captured standard error as strict UTF-8.
     pub fn stderr_text(&self) -> Result[String, IoError]:
         return host.decode(&self.stderr)
+
+impl Child:
+    ## Return the OS process identifier of the spawned child.
+    pub fn id(&self) -> u64:
+        return self.pid
+
+    ## Non-blocking poll for child exit. Returns Some(status) once exited.
+    pub fn try_wait(&mut self) -> Result[Option[u64], IoError]:
+        if self.waited:
+            return Ok(Some(self.exit_status))
+        let (done, code) = host.child_try_wait(self.pid)?
+        if done != 0:
+            self.waited = true
+            self.exit_status = code
+            return Ok(Some(code))
+        return Ok(None)
+
+    ## Block until the child exits and return its decoded exit status.
+    pub fn wait(&mut self) -> Result[u64, IoError]:
+        if self.waited:
+            return Ok(self.exit_status)
+        let code = host.child_wait(self.pid)?
+        self.waited = true
+        self.exit_status = code
+        return Ok(code)
+
+    ## Wait up to millis milliseconds for the child to exit, returning None on timeout.
+    pub fn wait_timeout(&mut self, millis: u64) -> Result[Option[u64], IoError]:
+        if self.waited:
+            return Ok(Some(self.exit_status))
+        let (done, code) = host.child_wait_timeout(self.pid, millis)?
+        if done != 0:
+            self.waited = true
+            self.exit_status = code
+            return Ok(Some(code))
+        return Ok(None)
+
+    ## Send SIGKILL to the child if it has not already been waited on.
+    pub fn kill(&mut self) -> Result[(), IoError]:
+        if self.waited:
+            return Ok(())
+        return host.child_kill(self.pid)
+
+impl Drop for Child:
+    fn drop(&mut self):
+        if not self.waited:
+            match host.child_kill(self.pid):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+            match host.child_wait(self.pid):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+            self.waited = true

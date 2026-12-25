@@ -4,19 +4,24 @@ pub const E: f64 = 2.718281828459045
 pub const INFINITY: f64 = 1.0 / 0.0
 pub const NAN: f64 = 0.0 / 0.0
 
+## Return whether x is IEEE 754 NaN.
 pub fn is_nan(x: f64) -> bool:
     return x != x
 
+## Return whether x is positive or negative infinity.
 pub fn is_infinite(x: f64) -> bool:
     return x == INFINITY or x == -INFINITY
 
+## Return whether x is neither NaN nor infinite.
 pub fn is_finite(x: f64) -> bool:
     return x > -INFINITY and x < INFINITY
 
+## Return whether x is a normal (non-zero, non-subnormal, finite) f64 value.
 pub fn is_normal(x: f64) -> bool:
     let exponent = (x.to_bits() >> 52) & 2047
     return exponent != 0 and exponent != 2047
 
+## Return -1.0, 1.0, or x (preserving signed zero and NaN).
 pub fn sign(x: f64) -> f64:
     if x < 0.0:
         return -1.0
@@ -24,6 +29,7 @@ pub fn sign(x: f64) -> f64:
         return 1.0
     return x
 
+## Clamp x into the inclusive interval [lo, hi].
 pub fn clamp(x: f64, lo: f64, hi: f64) -> f64:
     core.mem.assert(lo <= hi)
     if x < lo:
@@ -32,12 +38,15 @@ pub fn clamp(x: f64, lo: f64, hi: f64) -> f64:
         return hi
     return x
 
+## Convert degrees to radians.
 pub fn radians(deg: f64) -> f64:
     return deg * (PI / 180.0)
 
+## Convert radians to degrees.
 pub fn degrees(rad: f64) -> f64:
     return rad * (180.0 / PI)
 
+## Compute the greatest common divisor of two unsigned integers.
 pub fn gcd(a: u64, b: u64) -> u64:
     var x = a
     var y = b
@@ -47,7 +56,104 @@ pub fn gcd(a: u64, b: u64) -> u64:
         y = r
     return x
 
+## Compute the least common multiple of two unsigned integers (0 if either is 0).
 pub fn lcm(a: u64, b: u64) -> u64:
     if a == 0 or b == 0:
         return 0
     return a / gcd(a, b) * b
+
+fn abs_val(x: f64) -> f64:
+    if x == 0.0:
+        return 0.0
+    if x < 0.0:
+        return -x
+    return x
+
+## Compute fused multiply-add (x * y + z) using error-free Dekker/TwoSum splitting for normal ranges.
+pub fn fma(x: f64, y: f64, z: f64) -> f64:
+    if is_nan(x) or is_nan(y) or is_nan(z):
+        return NAN
+    if is_infinite(x) or is_infinite(y):
+        return x * y + z
+    if is_infinite(z):
+        return z
+    if x == 0.0 or y == 0.0:
+        return x * y + z
+    let ax = abs_val(x)
+    let ay = abs_val(y)
+    if ax < 1e140 and ay < 1e140 and ax > 1e-140 and ay > 1e-140:
+        let splitter = 134217729.0
+        let cx = splitter * x
+        let xh = cx - (cx - x)
+        let xl = x - xh
+        let cy = splitter * y
+        let yh = cy - (cy - y)
+        let yl = y - yh
+        let p = x * y
+        let err = ((xh * yh - p) + xh * yl + xl * yh) + xl * yl
+        let s = p + z
+        let v = s - p
+        let t = (p - (s - v)) + (z - v)
+        return s + (t + err)
+    return x * y + z
+
+## Compute the least non-negative Euclidean remainder of a divided by b.
+pub fn rem_euclid(a: f64, b: f64) -> f64:
+    if is_nan(a) or is_nan(b) or is_infinite(a) or b == 0.0:
+        return NAN
+    let d = abs_val(b)
+    if is_infinite(b):
+        if a >= 0.0:
+            return a
+        return INFINITY
+    var r = abs_val(a)
+    if r >= d:
+        var scaled = d
+        let half = r * 0.5
+        var steps: u32 = 0
+        while scaled <= half:
+            scaled = scaled * 2.0
+            steps += 1
+        var i: u32 = 0
+        while i <= steps:
+            if r >= scaled:
+                r = r - scaled
+            if i < steps:
+                scaled = scaled * 0.5
+            i += 1
+    if a < 0.0 and r > 0.0:
+        r = d - r
+        if r == d:
+            return 0.0
+    return r
+
+## Linearly interpolate between a and b at parameter t.
+pub fn lerp(a: f64, b: f64, t: f64) -> f64:
+    if t == 1.0:
+        return b
+    return a + t * (b - a)
+
+## Return whether a and b differ by at most eps.
+pub fn approx_eq(a: f64, b: f64, eps: f64) -> bool:
+    if a == b:
+        return true
+    return abs_val(a - b) <= eps
+
+## Compute the exact integer floor square root of n without floating-point rounding.
+pub fn isqrt(n: u64) -> u64:
+    if n == 0:
+        return 0
+    if n < 4:
+        return 1
+    var x = n
+    var y = x / 2 + 1
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    return x
+
+## Compute the absolute difference |a - b| without overflow.
+pub fn abs_diff(a: u64, b: u64) -> u64:
+    if a >= b:
+        return a - b
+    return b - a

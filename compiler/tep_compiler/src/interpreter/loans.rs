@@ -1,15 +1,16 @@
-//! Dynamic permissions are minted on execution, including every trip around a
-//! loop. Only the locations of future uses are shared with the static analysis.
+//! Dynamic permissions are minted strictly forward during execution, including
+//! every trip around a loop. The interpreter has no dependence on static liveness.
 use super::*;
 use memory::Part;
 use std::{collections::BTreeSet, ops::Range};
 
 #[derive(Debug)]
 pub(super) struct Loan {
+    id: u64,
     at: Address,
     generation: usize,
     field_generation: usize,
-    exclusive: bool,
+    pub(super) exclusive: bool,
     range: Option<Range<usize>>,
     span: Span,
 }
@@ -56,8 +57,28 @@ impl Loan {
         false
     }
 }
-// Walk ownership edges, including buffers inside records and active enum
-// payloads. A corrupted graph may repeat an allocation ID or form a cycle.
+
+pub(super) fn addresses_overlap(a: &Address, b: &Address, b_range: Option<&Range<usize>>) -> bool {
+    if a.root != b.root {
+        return false;
+    }
+    if a.path == b.path {
+        return true;
+    }
+    if b.path.starts_with(a.path.as_slice()) {
+        return true;
+    }
+    if let Some(tail) = a.path.strip_prefix(b.path.as_slice()) {
+        return !matches!(
+            (b_range, tail.first()),
+            (Some(bounds), Some(Part::Field(i))) if !bounds.contains(i)
+        );
+    }
+    false
+}
+
+// Walk ownership edges, including buffers inside records, boxed trait objects,
+// consuming vector cursors, and active enum payloads.
 fn visit<'a>(
     v: &'a Value,
     memory: &'a BTreeMap<usize, Value>,
@@ -71,63 +92,145 @@ fn visit<'a>(
             }
         }
         Value::Enum(_, v) => visit(v, memory, seen, f),
-        Value::Owner(id) if seen.insert(*id) => {
+        Value::Owner(id) | Value::BoxObject(id, ..) if seen.insert(*id) => {
             if let Some(contents) = memory.get(id) {
                 visit(contents, memory, seen, f)
+            }
+        }
+        Value::VecIntoIter(id, start, end, _) if seen.insert(*id) => {
+            if let Some(Value::Fields(xs)) = memory.get(id) {
+                let lo = (*start).min(xs.len());
+                let hi = (*end).min(xs.len());
+                for x in &xs[lo..hi] {
+                    visit(x, memory, seen, f);
+                }
             }
         }
         Value::Object(a, _) | Value::Slice(a, ..) | Value::Ref(a) => f(a),
         _ => {}
     }
 }
+
+fn collect_owners(v: &Value, out: &mut Vec<usize>) {
+    match v {
+        Value::Fields(xs) => {
+            for x in xs {
+                collect_owners(x, out);
+            }
+        }
+        Value::Enum(_, inner) => collect_owners(inner, out),
+        Value::Owner(id) | Value::BoxObject(id, ..) | Value::VecIntoIter(id, ..) => out.push(*id),
+        _ => {}
+    }
+}
+
+fn in_ancestor_chain(mut parent: Option<&Rc<Loan>>, target: &Rc<Loan>) -> bool {
+    let mut depth = 0;
+    while let Some(p) = parent {
+        depth += 1;
+        if depth > 256 {
+            return false;
+        }
+        if Rc::ptr_eq(p, target) {
+            return true;
+        }
+        parent = p.at.permission.as_ref();
+    }
+    false
+}
+
 impl Machine<'_> {
-    pub(super) fn collect_live(&mut self, frame: Frame<'_>, pc: usize, index: usize) {
+    pub(super) fn protect(&mut self, args: &[Value]) {
+        let mut ids = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut visited = BTreeSet::new();
+        let mut visited_addrs = BTreeSet::new();
         let mut pending = Vec::new();
-        for (id, path) in self.liveness[&frame.body.name][pc][index].keys() {
-            let Some(mut v) = self.memory.get(&(frame.base + id)) else {
-                continue;
-            };
-            let ty = frame.body.ty(*id);
-            if matches!(v, Value::Owner(_)) && !self.program.world.has_ref(ty) {
-                continue;
-            }
-            // Skip inactive variants and uninitialized siblings. If the
-            // representation is indirect, conservatively visit its owner.
-            for &i in path {
-                v = match v {
-                    Value::Fields(xs) if i < xs.len() => &xs[i],
-                    Value::Enum(tag, payload) if *tag == i => payload,
-                    _ => break,
-                };
-            }
-            let follow = !matches!(ty, Ty::Ref(_, inner) if !self.program.world.has_ref(inner));
-            visit(v, &self.memory, &mut seen, &mut |a| {
-                pending.push((a.clone(), follow))
+        for arg in args {
+            visit(arg, &self.memory, &mut seen, &mut |a| {
+                pending.push(a.clone())
             });
         }
-        // A live &&T keeps the inner permission alive even when its slot
-        // has no direct uses. Traverse addresses rather than static origins.
-        while let Some((addr, follow)) = pending.pop() {
-            if let Some(source) = self.snapshots.get(&addr.root)
-                && let Some(p) = &source.permission
-            {
-                self.active.push(p.clone())
+        while let Some(addr) = pending.pop() {
+            let mut cur = addr.permission.as_ref();
+            let mut depth = 0;
+            while let Some(p) = cur {
+                depth += 1;
+                if depth > 256 {
+                    break;
+                }
+                ids.push(p.id);
+                if let Some(shared) = &p.at.outer_shared {
+                    ids.push(shared.id);
+                }
+                cur = p.at.permission.as_ref();
             }
-            if let Some(p) = &addr.permission {
-                self.active.push(p.clone())
+            if let Some(shared) = &addr.outer_shared {
+                ids.push(shared.id);
             }
-            if follow
-                && visited.insert((addr.root, addr.path.clone()))
+            let mut snap_root = addr.root;
+            let mut snap_depth = 0;
+            while let Some(source) = self.snapshots.get(&snap_root) {
+                snap_depth += 1;
+                if snap_depth > 96 {
+                    break;
+                }
+                let mut scur = source.permission.as_ref();
+                let mut d = 0;
+                while let Some(p) = scur {
+                    d += 1;
+                    if d > 256 {
+                        break;
+                    }
+                    ids.push(p.id);
+                    scur = p.at.permission.as_ref();
+                }
+                if let Some(shared) = &source.outer_shared {
+                    ids.push(shared.id);
+                }
+                snap_root = source.root;
+            }
+            if visited_addrs.insert((addr.root, addr.path.clone()))
                 && let Ok(v) = self.get(&addr, Span::default())
             {
-                visit(v, &self.memory, &mut seen, &mut |a| {
-                    pending.push((a.clone(), true))
-                });
+                visit(v, &self.memory, &mut seen, &mut |a| pending.push(a.clone()));
             }
         }
+        self.protected.push(ids);
     }
+
+    pub(super) fn is_protected(&self, id: u64) -> bool {
+        self.protected.iter().any(|frame| frame.contains(&id))
+    }
+
+    pub(super) fn revoke_root_loans(&mut self, root: usize, span: Span) -> DResult<()> {
+        let Some(existing) = self.loans.remove(&root) else {
+            return Ok(());
+        };
+        for loan in &existing {
+            if self.is_protected(loan.id) {
+                let id = loan.id;
+                let loan_span = loan.span;
+                self.loans.insert(root, existing);
+                let _ = id;
+                return Err(failure(span, "access conflicts with an active loan")
+                    .label(loan_span, "loan created here"));
+            }
+        }
+        for loan in existing {
+            self.revoked.insert(loan.id, span);
+        }
+        Ok(())
+    }
+
+    pub(super) fn revoke_moved_owners(&mut self, v: &Value, span: Span) -> DResult<()> {
+        let mut owners = Vec::new();
+        collect_owners(v, &mut owners);
+        for id in owners {
+            self.revoke_root_loans(id, span)?;
+        }
+        Ok(())
+    }
+
     // Scratch images of literal text have no dynamic owner. For owned
     // strings carry the original permission across repeated slicing and trim.
     pub(super) fn remember(&mut self, id: usize, source: Address) {
@@ -137,7 +240,10 @@ impl Machine<'_> {
     pub(super) fn text_view(&mut self, at: Address, text: String, span: Span) -> DResult<Value> {
         let source = self.follow(at, span)?;
         let value = Value::Scalar(Constant::Text(text));
-        if source.permission.is_none() && !self.snapshots.contains_key(&source.root) {
+        if source.permission.is_none()
+            && source.outer_shared.is_none()
+            && !self.snapshots.contains_key(&source.root)
+        {
             return Ok(value);
         }
         let id = self.allocate(value);
@@ -172,24 +278,80 @@ impl Machine<'_> {
         self.moved_fields.remove(&id);
         *self.generations.entry(id).or_default() += 1;
     }
-    pub(super) fn validate(&self, at: &Address, span: Span) -> DResult<()> {
-        if let Some(source) = self.snapshots.get(&at.root)
-            && let Some(p) = &source.permission
-            && (!self.memory.contains_key(&source.root)
+
+    fn validate_chain(&self, start: &Rc<Loan>, span: Span, text: bool) -> DResult<()> {
+        let mut stack = vec![Rc::clone(start)];
+        let mut seen = BTreeSet::new();
+        let mut steps = 0;
+        while let Some(p) = stack.pop() {
+            if !seen.insert(p.id) {
+                continue;
+            }
+            steps += 1;
+            if steps > 256 {
+                return Err(failure(span, "stale view: permission chain too deep")
+                    .label(p.span, "view created here"));
+            }
+            if let Some(&rev_span) = self.revoked.get(&p.id) {
+                let msg = if text {
+                    "stale text view invalidated by active loan conflict"
+                } else {
+                    "active loan was invalidated by a conflicting access"
+                };
+                return Err(failure(span, msg)
+                    .label(p.span, "loan created here")
+                    .label(rev_span, "invalidated here"));
+            }
+            if !self.memory.contains_key(&p.at.root)
                 || p.field_generation != self.field_generation(&p.at)
-                || p.generation != *self.generations.get(&source.root).unwrap_or(&0))
-        {
-            return Err(failure(span, "stale text view").label(p.span, "borrowed here"));
+                || p.generation != *self.generations.get(&p.at.root).unwrap_or(&0)
+            {
+                let msg = if text {
+                    "stale text view"
+                } else {
+                    "stale view of destroyed or reallocated storage"
+                };
+                let label = if text {
+                    "borrowed here"
+                } else {
+                    "view created here"
+                };
+                return Err(failure(span, msg).label(p.span, label));
+            }
+            if let Some(parent) = &p.at.permission {
+                stack.push(Rc::clone(parent));
+            }
+            if let Some(shared) = &p.at.outer_shared {
+                stack.push(Rc::clone(shared));
+            }
         }
-        if let Some(p) = &at.permission
-            && (!self.memory.contains_key(&at.root)
-                || p.field_generation != self.field_generation(&p.at)
-                || p.generation != *self.generations.get(&at.root).unwrap_or(&0))
-        {
-            return Err(
-                failure(span, "stale view of destroyed or reallocated storage")
-                    .label(p.span, "view created here"),
-            );
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, at: &Address, span: Span) -> DResult<()> {
+        let mut cur_root = at.root;
+        let mut depth = 0;
+        while let Some(source) = self.snapshots.get(&cur_root) {
+            depth += 1;
+            if depth > 96 {
+                return Err(failure(span, "stale text view: snapshot cycle"));
+            }
+            if let Some(shared) = &source.outer_shared {
+                self.validate_chain(shared, span, true)?;
+            }
+            if let Some(p) = &source.permission {
+                self.validate_chain(p, span, true)?;
+            }
+            if !self.memory.contains_key(&source.root) {
+                return Err(failure(span, "stale text view"));
+            }
+            cur_root = source.root;
+        }
+        if let Some(shared) = &at.outer_shared {
+            self.validate_chain(shared, span, false)?;
+        }
+        if let Some(p) = &at.permission {
+            self.validate_chain(p, span, false)?;
         }
         Ok(())
     }
@@ -203,7 +365,7 @@ impl Machine<'_> {
         check
     }
     pub(super) fn access(
-        &self,
+        &mut self,
         at: &Address,
         write: bool,
         range: Option<&Range<usize>>,
@@ -216,27 +378,57 @@ impl Machine<'_> {
             return Err(failure(span, "access outside the borrowed region")
                 .label(parent.span, "parent borrow created here"));
         }
-        if write && at.permission.as_ref().is_some_and(|p| !p.exclusive) {
-            return Err(failure(span, "write through a shared loan"));
-        }
-        'loans: for loan in &self.active {
-            if !(write || loan.exclusive) || !loan.overlaps(at, range) {
-                continue;
+        if write {
+            if let Some(outer) = &at.outer_shared {
+                return Err(failure(span, "write through a shared loan")
+                    .label(outer.span, "shared borrow created here"));
             }
-            let mut parent = &at.permission;
-            while let Some(p) = parent {
-                if Rc::ptr_eq(p, loan) {
-                    continue 'loans;
+            if let Some(p) = &at.permission
+                && !p.exclusive
+            {
+                return Err(failure(span, "write through a shared loan")
+                    .label(p.span, "shared borrow created here"));
+            }
+            for frame in &self.reserved {
+                for (_, _, res_addr, res_span) in frame {
+                    if addresses_overlap(res_addr, at, range) {
+                        return Err(failure(
+                            span,
+                            "write to reserved destination conflicts with an active loan",
+                        )
+                        .label(*res_span, "destination reserved here"));
+                    }
                 }
-                parent = &p.at.permission;
             }
-            return Err(failure(span, "access conflicts with an active loan")
-                .label(loan.span, "loan created here"));
+        }
+        let mut to_revoke = Vec::new();
+        if let Some(loans) = self.loans.get(&at.root) {
+            for loan in loans {
+                if !(write || loan.exclusive) || !loan.overlaps(at, range) {
+                    continue;
+                }
+                if in_ancestor_chain(at.permission.as_ref(), loan) {
+                    continue;
+                }
+                if self.is_protected(loan.id) {
+                    return Err(failure(span, "access conflicts with an active loan")
+                        .label(loan.span, "loan created here"));
+                }
+                to_revoke.push(loan.id);
+            }
+        }
+        if !to_revoke.is_empty() {
+            if let Some(loans) = self.loans.get_mut(&at.root) {
+                loans.retain(|l| !to_revoke.contains(&l.id));
+            }
+            for id in to_revoke {
+                self.revoked.insert(id, span);
+            }
         }
         Ok(())
     }
     pub(super) fn loan(
-        &self,
+        &mut self,
         mut at: Address,
         exclusive: bool,
         range: Option<Range<usize>>,
@@ -246,14 +438,20 @@ impl Machine<'_> {
         if !self.get(&at, span)?.initialized() {
             return Err(failure(span, "borrow of uninitialized storage"));
         }
-        at.permission = Some(Rc::new(Loan {
+        let id = self.next_loan;
+        self.next_loan += 1;
+        let root = at.root;
+        let rc = Rc::new(Loan {
+            id,
             at: at.clone(),
             field_generation: self.field_generation(&at),
             generation: *self.generations.get(&at.root).unwrap_or(&0),
             exclusive,
             range,
             span,
-        }));
+        });
+        self.loans.entry(root).or_default().push(Rc::clone(&rc));
+        at.permission = Some(rc);
         Ok(at)
     }
     pub(super) fn grow(
@@ -284,6 +482,7 @@ impl Machine<'_> {
         } else {
             cap.saturating_mul(2).min(limit).max(need)
         };
+        self.revoke_root_loans(at.root, span)?;
         self.capacity.insert(at.root, next);
         self.invalidate(at.root);
         Ok(true)
@@ -359,15 +558,11 @@ mod tests {
         let root = Address::new(id);
         let stale = vm.loan(root.clone(), false, Some(0..1), span).unwrap();
         assert!(vm.grow(&root, 1, 4, span).unwrap());
-        assert!(
-            vm.get(&stale.field(0), span)
-                .unwrap_err()
-                .message
-                .contains("stale")
-        );
+        assert!(vm.get(&stale.field(0), span).is_err());
         let fresh = vm.loan(root, false, None, span).unwrap();
         assert!(vm.get(&fresh, span).is_ok());
         vm.memory.remove(&id);
+        vm.loans.remove(&id);
         assert!(
             vm.validate(&fresh, span)
                 .unwrap_err()

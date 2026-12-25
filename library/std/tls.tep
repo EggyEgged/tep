@@ -1,0 +1,108 @@
+## TLS 1.2+ client streams and server acceptors backed by lazily loaded OpenSSL.
+## Client connections always verify peer certificates and hostnames or IP literals.
+pub struct TlsStream:
+    handle: u64
+
+pub struct TlsAcceptor:
+    handle: u64
+
+fn release(handle: u64):
+    if handle == u64.MAX:
+        return
+    match host.close(handle):
+        case Err(error):
+            eprint(error)
+        case Ok(_):
+            pass
+
+impl Drop for TlsStream:
+    fn drop(&mut self):
+        release(self.handle)
+
+impl Drop for TlsAcceptor:
+    fn drop(&mut self):
+        release(self.handle)
+
+impl TlsStream:
+    ## Connect to a TLS server using system trust roots and strict hostname/IP verification.
+    pub fn connect(address: &str, port: u64) -> Result[TlsStream, IoError]:
+        return Ok(TlsStream(handle=host.connect(address, port, 0, "", 0)?))
+
+    ## Connect to a TLS server verifying against a custom PEM CA bundle at `ca_path`.
+    pub fn connect_with_ca(address: &str, port: u64, ca_path: &str) -> Result[TlsStream, IoError]:
+        return Ok(TlsStream(handle=host.connect(address, port, 1, ca_path, 0)?))
+
+    ## Connect to a TLS server with system trust roots and a monotonic deadline in milliseconds.
+    pub fn connect_timeout(address: &str, port: u64, millis: u64) -> Result[TlsStream, IoError]:
+        return Ok(TlsStream(handle=host.connect(address, port, 0, "", millis)?))
+
+    ## Connect to a TLS server with a custom CA bundle and monotonic deadline in milliseconds.
+    pub fn connect_with_ca_timeout(address: &str, port: u64, ca_path: &str, millis: u64) -> Result[TlsStream, IoError]:
+        return Ok(TlsStream(handle=host.connect(address, port, 1, ca_path, millis)?))
+
+    ## Read up to `limit` decrypted bytes; an empty Vec indicates a clean TLS close_notify EOF.
+    pub fn read(&mut self, limit: usize) -> Result[Vec[u8], IoError]:
+        return host.read(self.handle, limit)
+
+    ## Write all bytes in `data` over the TLS session.
+    pub fn write_all(&mut self, data: &[u8]) -> Result[(), IoError]:
+        return host.write(self.handle, data)
+
+    ## Set read, write, and shutdown timeouts in milliseconds (0 disables timeouts).
+    pub fn set_timeout(&mut self, millis: u64) -> Result[(), IoError]:
+        return host.timeout(self.handle, millis)
+
+    ## Return the local TCP port.
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return host.port(self.handle)
+
+    ## Return the local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return host.local_addr(self.handle)
+
+    ## Return the remote peer socket address as `ip:port` or `[ipv6]:port`.
+    pub fn peer_addr(&self) -> Result[String, IoError]:
+        return host.peer_addr(self.handle)
+
+    ## Send a TLS close_notify alert.
+    pub fn shutdown(&mut self) -> Result[(), IoError]:
+        return host.shutdown(self.handle)
+
+    ## Close the TLS stream explicitly and free all associated OpenSSL state and fd.
+    pub fn close(self) -> Result[(), IoError]:
+        var stream = self
+        let handle = stream.handle
+        stream.handle = u64.MAX
+        if handle == u64.MAX:
+            return Ok(())
+        return host.close(handle)
+
+impl TlsAcceptor:
+    ## Bind a TLS 1.2+ server listener using a PEM certificate chain and private key file.
+    pub fn bind(addr: &str, port: u64, cert_pem: &str, key_pem: &str) -> Result[TlsAcceptor, IoError]:
+        return Ok(TlsAcceptor(handle=host.bind(addr, port, cert_pem, key_pem)?))
+
+    ## Return the bound local TCP port.
+    pub fn local_port(&self) -> Result[u64, IoError]:
+        return host.port(self.handle)
+
+    ## Return the bound local socket address as `ip:port` or `[ipv6]:port`.
+    pub fn local_addr(&self) -> Result[String, IoError]:
+        return host.local_addr(self.handle)
+
+    ## Accept an incoming TCP connection and complete the server-side TLS handshake.
+    pub fn accept(&self) -> Result[TlsStream, IoError]:
+        return Ok(TlsStream(handle=host.accept(self.handle)?))
+
+    ## Set accept and accepted-handshake timeouts in milliseconds (0 disables timeouts).
+    pub fn set_timeout(&mut self, millis: u64) -> Result[(), IoError]:
+        return host.timeout(self.handle, millis)
+
+    ## Close the TLS acceptor explicitly and free its SSL_CTX and listening socket.
+    pub fn close(self) -> Result[(), IoError]:
+        var acceptor = self
+        let handle = acceptor.handle
+        acceptor.handle = u64.MAX
+        if handle == u64.MAX:
+            return Ok(())
+        return host.close(handle)

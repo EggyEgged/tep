@@ -282,7 +282,7 @@ impl World {
             Ty::Array(t, _) => self.copy(t),
             Ty::Adt(n, _) => self.defs.get(n).is_some_and(|d| d.copy),
             Ty::Param(_) => self.satisfies(t, "Copy"),
-            Ty::Slice(_) | Ty::Str | Ty::Closure(_) => false,
+            Ty::Slice(_) | Ty::Str | Ty::Closure(_) | Ty::Dyn(_) => false,
             _ => true,
         }
     }
@@ -320,7 +320,7 @@ impl World {
             return false;
         }
         match t {
-            Ty::Adt(name, args) if name == "Box" || name == "Vec" => {
+            Ty::Adt(name, args) if name == "Box" || name == "Vec" || name == "VecIntoIter" => {
                 args.iter().any(|t| self.observes_borrows(t))
             }
             Ty::Adt(_, _) => self.def(t).is_some_and(|(d, params)| {

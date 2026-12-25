@@ -1,0 +1,627 @@
+import std.http
+import std.json
+import std.time
+import package.sqlite
+import package.log
+
+const ROUTE_HEALTH: u64 = 1
+const ROUTE_LIST_TASKS: u64 = 2
+const ROUTE_CREATE_TASK: u64 = 3
+const ROUTE_GET_TASK: u64 = 4
+const ROUTE_PUT_TASK: u64 = 5
+const ROUTE_PATCH_TASK: u64 = 6
+const ROUTE_DELETE_TASK: u64 = 7
+
+const MAX_TITLE_CHARS: usize = 200
+const MAX_DESC_CHARS: usize = 2000
+const DEFAULT_LIST_LIMIT: i64 = 100
+const MAX_LIST_LIMIT: i64 = 1000
+const MAX_LIST_OFFSET: i64 = 1000000000
+
+## Build the HTTP router for all taskapi endpoints.
+pub fn build_router() -> http.Router:
+    var router = http.Router.new()
+    router.add("GET", "/health", ROUTE_HEALTH)
+    router.add("GET", "/tasks", ROUTE_LIST_TASKS)
+    router.add("POST", "/tasks", ROUTE_CREATE_TASK)
+    router.add("GET", "/tasks/:id", ROUTE_GET_TASK)
+    router.add("PUT", "/tasks/:id", ROUTE_PUT_TASK)
+    router.add("PATCH", "/tasks/:id", ROUTE_PATCH_TASK)
+    router.add("DELETE", "/tasks/:id", ROUTE_DELETE_TASK)
+    return router
+
+## Construct a JSON error response `{"error":"...","code":<status>}`.
+pub fn error_response(status: u32, message: &str) -> http.Response:
+    let escaped = json.escape_string(message)
+    let body = f"{{\"error\":{escaped},\"code\":{status}}}"
+    return http.Response.json(status, body.as_str())
+
+fn char_count(text: &str) -> usize:
+    var count: usize = 0
+    for b in text.bytes():
+        let c = *b
+        if c < 128 or c >= 192:
+            count += 1
+    return count
+
+## Validate a task title (non-empty after trim, no NUL, <= 200 Unicode scalar values).
+pub fn validate_title(raw: &str) -> Result[String, String]:
+    if raw.contains("\0"):
+        return Err(String.from("title must not contain NUL bytes"))
+    let trimmed = raw.trim()
+    if trimmed.is_empty():
+        return Err(String.from("title must not be empty"))
+    if char_count(trimmed) > MAX_TITLE_CHARS:
+        return Err(String.from("title must be at most 200 characters"))
+    return Ok(String.from(trimmed))
+
+## Validate a task description (no NUL, <= 2000 Unicode scalar values).
+pub fn validate_description(raw: &str) -> Result[String, String]:
+    if raw.contains("\0"):
+        return Err(String.from("description must not contain NUL bytes"))
+    if char_count(raw) > MAX_DESC_CHARS:
+        return Err(String.from("description must be at most 2000 characters"))
+    return Ok(String.from(raw))
+
+## Validate a task status (`open` or `done`).
+pub fn validate_status(raw: &str) -> Result[String, String]:
+    if raw == "open" or raw == "done":
+        return Ok(String.from(raw))
+    return Err(String.from("status must be 'open' or 'done'"))
+
+## Validate a task priority (`low`, `medium`, or `high`).
+pub fn validate_priority(raw: &str) -> Result[String, String]:
+    if raw == "low" or raw == "medium" or raw == "high":
+        return Ok(String.from(raw))
+    return Err(String.from("priority must be 'low', 'medium', or 'high'"))
+
+## Validate an optional ISO 8601 calendar due date (`YYYY-MM-DD`).
+pub fn validate_due_date(raw: &str) -> Result[String, String]:
+    match time.Date.parse_iso(raw):
+        case Some(date):
+            return Ok(date.format_iso())
+        case None:
+            return Err(String.from("due_date must be a valid YYYY-MM-DD date"))
+
+## Parse a strict positive decimal task ID (`1..=i64.MAX`).
+pub fn parse_task_id(raw: &str) -> Option[i64]:
+    if raw.is_empty():
+        return None
+    var acc: u64 = 0
+    for b in raw.bytes():
+        let c = *b
+        if c < 48 or c > 57:
+            return None
+        let digit = u64.from(c - 48)
+        if acc > (9223372036854775807 - digit) / 10:
+            return None
+        acc = acc * 10 + digit
+    if acc == 0:
+        return None
+    return Some(acc.truncate_i64())
+
+fn parse_nonneg_i64(raw: &str) -> Option[i64]:
+    if raw.is_empty():
+        return None
+    var acc: u64 = 0
+    for b in raw.bytes():
+        let c = *b
+        if c < 48 or c > 57:
+            return None
+        let digit = u64.from(c - 48)
+        if acc > (9223372036854775807 - digit) / 10:
+            return None
+        acc = acc * 10 + digit
+    return Some(acc.truncate_i64())
+
+fn task_value(task: &sqlite.Task) -> Result[json.Value, json.Error]:
+    var due = json.null()
+    match &task.due_date:
+        case Some(d):
+            due = json.string(d.as_str())?
+        case None:
+            pass
+    let entries = [
+        (String.from("id"), json.int(task.id)),
+        (String.from("title"), json.string(task.title.as_str())?),
+        (String.from("description"), json.string(task.description.as_str())?),
+        (String.from("status"), json.string(task.status.as_str())?),
+        (String.from("priority"), json.string(task.priority.as_str())?),
+        (String.from("due_date"), due),
+        (String.from("created_at"), json.string(task.created_at.as_str())?),
+        (String.from("updated_at"), json.string(task.updated_at.as_str())?),
+    ]
+    return json.object(&entries)
+
+## Serialize a single `Task` to compact JSON.
+pub fn task_to_json(task: &sqlite.Task) -> Result[String, json.Error]:
+    return Ok(task_value(task)?.format(false))
+
+## Serialize a slice of `Task` items to a compact JSON array.
+pub fn tasks_to_json(tasks: &[sqlite.Task]) -> Result[String, json.Error]:
+    var items: Vec[json.Value] = Vec.with_capacity(tasks.len())
+    for i in 0..tasks.len():
+        items.push(task_value(&tasks[i])?)
+    return Ok(json.array(&items)?.format(false))
+
+fn is_json_content_type(req: &http.Request) -> bool:
+    match req.header("Content-Type"):
+        case None:
+            return false
+        case Some(raw):
+            var media = raw
+            match raw.split_once(";"):
+                case Some(parts):
+                    media = parts.0
+                case None:
+                    pass
+            let norm = media.trim().to_ascii_lowercase()
+            return norm.as_str() == "application/json"
+
+fn parse_json_object(req: &http.Request) -> Result[json.Value, http.Response]:
+    if not is_json_content_type(req):
+        return Err(error_response(415, "Content-Type must be application/json"))
+    match req.body_text():
+        case Err(_):
+            return Err(error_response(400, "request body must be valid UTF-8"))
+        case Ok(text):
+            if text.trim().is_empty():
+                return Err(error_response(400, "request body must be a JSON object"))
+            match json.parse(text.as_str()):
+                case Err(err):
+                    return Err(error_response(400, f"invalid JSON at {err.line}:{err.column}: {err.message}".as_str()))
+                case Ok(doc):
+                    if not doc.is_object():
+                        return Err(error_response(400, "JSON body must be an object"))
+                    return Ok(doc)
+
+fn require_string_field(doc: &json.Value, key: &str) -> Result[Option[String], String]:
+    match doc.get_value(key):
+        case None:
+            return Ok(None)
+        case Some(val):
+            match val.as_str():
+                case Some(s):
+                    return Ok(Some(String.from(s)))
+                case None:
+                    return Err(f"field '{key}' must be a string")
+
+fn read_due_date_field(doc: &json.Value) -> Result[(bool, Option[String]), String]:
+    match doc.get_value("due_date"):
+        case None:
+            return Ok((false, None))
+        case Some(val):
+            if val.is_null():
+                return Ok((true, None))
+            match val.as_str():
+                case Some(s):
+                    let date = validate_due_date(s)?
+                    return Ok((true, Some(date)))
+                case None:
+                    return Err(String.from("field 'due_date' must be a YYYY-MM-DD string or null"))
+
+fn opt_as_str['a](opt: &'a Option[String]) -> Option[&'a str]:
+    match opt:
+        case Some(s):
+            return Some(s.as_str())
+        case None:
+            return None
+
+fn handle_health(db: &sqlite.Database) -> http.Response:
+    match db.health_check():
+        case Err(_):
+            return error_response(500, "database health check failed")
+        case Ok(_):
+            let ts = log.utc_timestamp()
+            let ts_esc = json.escape_string(ts.as_str())
+            let body = f"{{\"status\":\"ok\",\"db\":\"ok\",\"timestamp\":{ts_esc}}}"
+            return http.Response.json(200, body.as_str())
+
+fn handle_list_tasks(db: &sqlite.Database, req: &http.Request) -> http.Response:
+    var status_filter: Option[String] = None
+    match req.query_param("status"):
+        case Err(_):
+            return error_response(400, "malformed query string")
+        case Ok(Some(raw)):
+            match validate_status(raw.as_str()):
+                case Ok(s):
+                    status_filter = Some(s)
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+    var priority_filter: Option[String] = None
+    match req.query_param("priority"):
+        case Err(_):
+            return error_response(400, "malformed query string")
+        case Ok(Some(raw)):
+            match validate_priority(raw.as_str()):
+                case Ok(p):
+                    priority_filter = Some(p)
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+    var limit = DEFAULT_LIST_LIMIT
+    match req.query_param("limit"):
+        case Err(_):
+            return error_response(400, "malformed query string")
+        case Ok(Some(raw)):
+            match parse_nonneg_i64(raw.as_str()):
+                case Some(n):
+                    if n < 1 or n > MAX_LIST_LIMIT:
+                        return error_response(400, "limit must be in range 1..=1000")
+                    limit = n
+                case None:
+                    return error_response(400, "limit must be a positive integer")
+        case Ok(None):
+            pass
+    var offset: i64 = 0
+    match req.query_param("offset"):
+        case Err(_):
+            return error_response(400, "malformed query string")
+        case Ok(Some(raw)):
+            match parse_nonneg_i64(raw.as_str()):
+                case Some(n):
+                    if n > MAX_LIST_OFFSET:
+                        return error_response(400, "offset exceeds maximum allowed value")
+                    offset = n
+                case None:
+                    return error_response(400, "offset must be a non-negative integer")
+        case Ok(None):
+            pass
+    match db.list_tasks(opt_as_str(&status_filter), opt_as_str(&priority_filter), limit, offset):
+        case Err(_):
+            return error_response(500, "failed to list tasks")
+        case Ok(tasks):
+            match tasks_to_json(&tasks):
+                case Ok(body):
+                    return http.Response.json(200, body.as_str())
+                case Err(_):
+                    return error_response(500, "failed to encode tasks")
+
+fn handle_create_task(db: &sqlite.Database, req: &http.Request) -> http.Response:
+    var doc = json.null()
+    match parse_json_object(req):
+        case Err(resp):
+            return resp
+        case Ok(parsed):
+            doc = parsed
+    var title = String.new()
+    match require_string_field(&doc, "title"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            return error_response(400, "field 'title' is required")
+        case Ok(Some(raw)):
+            match validate_title(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(t):
+                    title = t
+    var description = String.new()
+    match require_string_field(&doc, "description"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+        case Ok(Some(raw)):
+            match validate_description(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(d):
+                    description = d
+    var status = String.from("open")
+    match require_string_field(&doc, "status"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+        case Ok(Some(raw)):
+            match validate_status(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(s):
+                    status = s
+    var priority = String.from("medium")
+    match require_string_field(&doc, "priority"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+        case Ok(Some(raw)):
+            match validate_priority(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(p):
+                    priority = p
+    var due_date: Option[String] = None
+    match read_due_date_field(&doc):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(pair):
+            due_date = pair.1
+    let ts = log.utc_timestamp()
+    match db.create_task(
+        title.as_str(),
+        description.as_str(),
+        status.as_str(),
+        priority.as_str(),
+        opt_as_str(&due_date),
+        ts.as_str(),
+    ):
+        case Err(_):
+            return error_response(500, "failed to create task")
+        case Ok(task):
+            match task_to_json(&task):
+                case Err(_):
+                    return error_response(500, "failed to encode task")
+                case Ok(body):
+                    let tid = task.id
+                    let location = f"/tasks/{tid}"
+                    match http.Response.json(201, body.as_str()).with_header("Location", location.as_str()):
+                        case Ok(resp):
+                            return resp
+                        case Err(_):
+                            return error_response(500, "failed to build response headers")
+
+fn parse_id_param(params: &[(String, String)]) -> Result[i64, http.Response]:
+    match http.param(params, "id"):
+        case None:
+            return Err(error_response(400, "missing task id"))
+        case Some(raw):
+            match parse_task_id(raw):
+                case Some(id):
+                    return Ok(id)
+                case None:
+                    return Err(error_response(400, "task id must be a positive integer"))
+
+fn handle_get_task(db: &sqlite.Database, params: &[(String, String)]) -> http.Response:
+    var id: i64 = 0
+    match parse_id_param(params):
+        case Err(resp):
+            return resp
+        case Ok(parsed):
+            id = parsed
+    match db.get_task(id):
+        case Err(_):
+            return error_response(500, "failed to fetch task")
+        case Ok(None):
+            return error_response(404, "task not found")
+        case Ok(Some(task)):
+            match task_to_json(&task):
+                case Ok(body):
+                    return http.Response.json(200, body.as_str())
+                case Err(_):
+                    return error_response(500, "failed to encode task")
+
+fn handle_put_task(db: &sqlite.Database, params: &[(String, String)], req: &http.Request) -> http.Response:
+    var id: i64 = 0
+    match parse_id_param(params):
+        case Err(resp):
+            return resp
+        case Ok(parsed):
+            id = parsed
+    var doc = json.null()
+    match parse_json_object(req):
+        case Err(resp):
+            return resp
+        case Ok(parsed):
+            doc = parsed
+    var title = String.new()
+    match require_string_field(&doc, "title"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            return error_response(400, "field 'title' is required")
+        case Ok(Some(raw)):
+            match validate_title(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(t):
+                    title = t
+    var description = String.new()
+    match require_string_field(&doc, "description"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+        case Ok(Some(raw)):
+            match validate_description(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(d):
+                    description = d
+    var status = String.from("open")
+    match require_string_field(&doc, "status"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+        case Ok(Some(raw)):
+            match validate_status(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(s):
+                    status = s
+    var priority = String.from("medium")
+    match require_string_field(&doc, "priority"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+        case Ok(Some(raw)):
+            match validate_priority(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(p):
+                    priority = p
+    var due_date: Option[String] = None
+    match read_due_date_field(&doc):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(pair):
+            due_date = pair.1
+    let ts = log.utc_timestamp()
+    match db.update_task(
+        id,
+        title.as_str(),
+        description.as_str(),
+        status.as_str(),
+        priority.as_str(),
+        opt_as_str(&due_date),
+        ts.as_str(),
+    ):
+        case Err(_):
+            return error_response(500, "failed to update task")
+        case Ok(None):
+            return error_response(404, "task not found")
+        case Ok(Some(task)):
+            match task_to_json(&task):
+                case Ok(body):
+                    return http.Response.json(200, body.as_str())
+                case Err(_):
+                    return error_response(500, "failed to encode task")
+
+fn handle_patch_task(db: &sqlite.Database, params: &[(String, String)], req: &http.Request) -> http.Response:
+    var id: i64 = 0
+    match parse_id_param(params):
+        case Err(resp):
+            return resp
+        case Ok(parsed):
+            id = parsed
+    var doc = json.null()
+    match parse_json_object(req):
+        case Err(resp):
+            return resp
+        case Ok(parsed):
+            doc = parsed
+    var title = String.new()
+    var description = String.new()
+    var status = String.new()
+    var priority = String.new()
+    var due_date: Option[String] = None
+    match db.get_task(id):
+        case Err(_):
+            return error_response(500, "failed to fetch task")
+        case Ok(None):
+            return error_response(404, "task not found")
+        case Ok(Some(existing)):
+            title = existing.title
+            description = existing.description
+            status = existing.status
+            priority = existing.priority
+            due_date = existing.due_date
+    match require_string_field(&doc, "title"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+        case Ok(Some(raw)):
+            match validate_title(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(t):
+                    title = t
+    match require_string_field(&doc, "description"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+        case Ok(Some(raw)):
+            match validate_description(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(d):
+                    description = d
+    match require_string_field(&doc, "status"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+        case Ok(Some(raw)):
+            match validate_status(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(s):
+                    status = s
+    match require_string_field(&doc, "priority"):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(None):
+            pass
+        case Ok(Some(raw)):
+            match validate_priority(raw.as_str()):
+                case Err(msg):
+                    return error_response(400, msg.as_str())
+                case Ok(p):
+                    priority = p
+    match read_due_date_field(&doc):
+        case Err(msg):
+            return error_response(400, msg.as_str())
+        case Ok(pair):
+            if pair.0:
+                due_date = pair.1
+    let ts = log.utc_timestamp()
+    match db.update_task(
+        id,
+        title.as_str(),
+        description.as_str(),
+        status.as_str(),
+        priority.as_str(),
+        opt_as_str(&due_date),
+        ts.as_str(),
+    ):
+        case Err(_):
+            return error_response(500, "failed to update task")
+        case Ok(None):
+            return error_response(404, "task not found")
+        case Ok(Some(task)):
+            match task_to_json(&task):
+                case Ok(body):
+                    return http.Response.json(200, body.as_str())
+                case Err(_):
+                    return error_response(500, "failed to encode task")
+
+fn handle_delete_task(db: &sqlite.Database, params: &[(String, String)]) -> http.Response:
+    var id: i64 = 0
+    match parse_id_param(params):
+        case Err(resp):
+            return resp
+        case Ok(parsed):
+            id = parsed
+    match db.delete_task(id):
+        case Err(_):
+            return error_response(500, "failed to delete task")
+        case Ok(deleted):
+            if not deleted:
+                return error_response(404, "task not found")
+            return http.Response.empty(204)
+
+## Dispatch a parsed HTTP request through `router` against `db`.
+pub fn handle_request(router: &http.Router, db: &sqlite.Database, req: &http.Request) -> http.Response:
+    match router.match_route(req.method.as_str(), req.path.as_str()):
+        case http.RouteMatch.NotFound:
+            return error_response(404, "route not found")
+        case http.RouteMatch.MethodNotAllowed(allow):
+            match error_response(405, "method not allowed").with_header("Allow", allow.as_str()):
+                case Ok(resp):
+                    return resp
+                case Err(_):
+                    return error_response(500, "failed to build Allow header")
+        case http.RouteMatch.Matched(id, params):
+            if id == ROUTE_HEALTH:
+                return handle_health(db)
+            if id == ROUTE_LIST_TASKS:
+                return handle_list_tasks(db, req)
+            if id == ROUTE_CREATE_TASK:
+                return handle_create_task(db, req)
+            if id == ROUTE_GET_TASK:
+                return handle_get_task(db, &params)
+            if id == ROUTE_PUT_TASK:
+                return handle_put_task(db, &params, req)
+            if id == ROUTE_PATCH_TASK:
+                return handle_patch_task(db, &params, req)
+            if id == ROUTE_DELETE_TASK:
+                return handle_delete_task(db, &params)
+            return error_response(404, "route not found")

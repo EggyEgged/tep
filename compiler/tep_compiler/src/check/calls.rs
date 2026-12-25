@@ -3,6 +3,19 @@ use super::place::Storage;
 use super::*;
 
 impl Checker<'_> {
+    pub(super) fn resolve_method_for_ty(
+        &self,
+        ty: &Ty,
+        method: &str,
+        explicit: Option<&str>,
+        span: Span,
+    ) -> DResult<String> {
+        self.world
+            .resolve_method_for_ty(ty, method, explicit, span)?
+            .ok_or_else(|| {
+                Diagnostic::new("E0501", span, format!("'{ty}' has no method '{method}'"))
+            })
+    }
     pub(super) fn resolve_method(
         &self,
         owner: &str,
@@ -10,40 +23,22 @@ impl Checker<'_> {
         explicit: Option<&str>,
         span: Span,
     ) -> DResult<String> {
-        let key = format!("{owner}.{method}");
-        if explicit.is_none() && self.world.methods.contains_key(&key) {
-            return Ok(key);
-        }
-        let methods = self
-            .world
-            .traits
-            .methods
-            .get(&(owner.into(), method.into()));
-        if let Some(name) = explicit {
-            return methods.and_then(|m| m.get(name)).cloned().ok_or_else(|| {
-                Diagnostic::new(
-                    "E0501",
-                    span,
-                    format!("'{owner}' does not implement '{name}.{method}'"),
-                )
-            });
-        }
-        let Some(methods) = methods else {
-            return Ok(key);
+        let ty = if let Some(def) = self.world.defs.get(owner) {
+            Ty::adt(owner, def.params.iter().cloned().map(Ty::Param).collect())
+        } else if owner.contains("::") || owner.starts_with("__trait_") {
+            Ty::Param(owner.into())
+        } else if let Some(p) = Ty::primitive(owner) {
+            p
+        } else {
+            Ty::adt(owner, vec![])
         };
-        if methods.len() > 1 {
-            let mut error = Diagnostic::new(
-                "E0503",
-                span,
-                format!("more than one trait supplies '{method}'"),
-            )
-            .help("select a trait explicitly with Trait.method(receiver, ...)");
-            for (name, key) in methods {
-                error = error.label(self.world.items[key].span, format!("candidate from {name}"))
-            }
-            return Err(error);
+        if let Some(key) = self
+            .world
+            .resolve_method_for_ty(&ty, method, explicit, span)?
+        {
+            return Ok(key);
         }
-        Ok(methods.values().next().unwrap().clone())
+        Ok(format!("{owner}.{method}"))
     }
     pub(super) fn call(
         &mut self,
@@ -61,6 +56,9 @@ impl Checker<'_> {
         }
         if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__net.")) {
             return self.host_call("std.net", method, args, span);
+        }
+        if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__tls.")) {
+            return self.host_call("std.tls", method, args, span);
         }
         if let Some(symbol) = path.as_deref().and_then(|p| p.strip_prefix("__libm."))
             && let Some((_, _, count)) = MATH.iter().find(|(_, sym, _)| *sym == symbol)
@@ -80,10 +78,114 @@ impl Checker<'_> {
             return self.host_call("std.time", method, args, span);
         }
         if let Some((alias, method)) = path.as_deref().and_then(|n| n.split_once('.'))
+            && self.lookup(alias).is_none()
             && let Some(module) = self.world.intrinsics.get(&(span.file, alias.into()))
         {
-            if module.starts_with("std.") && self.lookup(alias).is_none() {
+            if module.starts_with("std.") {
                 return self.host_call(module, method, args, span);
+            }
+            if module == "core.ptr" {
+                match method {
+                    "null" | "null_mut" => {
+                        arity(args.len(), 0, span)?;
+                        let mutable = method == "null_mut";
+                        let inner =
+                            if let Some(Ty::Raw(_, t)) = expected.map(|t| self.inf.resolve(t)) {
+                                (*t).clone()
+                            } else {
+                                self.inf.fresh(Class::Any, span)
+                            };
+                        return Ok(self.value(
+                            Ty::Raw(mutable, Box::new(inner)),
+                            Rvalue::Builtin(Builtin::PtrNull, vec![]),
+                            span,
+                        ));
+                    }
+                    "from_ref" | "from_mut" => {
+                        arity(args.len(), 1, span)?;
+                        let mutable = method == "from_mut";
+                        let r = self.expr(&args[0].1, None)?;
+                        let Ty::Ref(orig, inner) = self.ty(r) else {
+                            return Err(Diagnostic::new("E0301", span, "expected a reference"));
+                        };
+                        if mutable && !orig {
+                            return Err(Diagnostic::new(
+                                "E0402",
+                                span,
+                                "from_mut requires a mutable reference",
+                            ));
+                        }
+                        self.world.ensure_sized(&inner, span)?;
+                        return Ok(self.value(
+                            Ty::Raw(mutable, inner),
+                            Rvalue::Builtin(Builtin::PtrFromRef, vec![r]),
+                            span,
+                        ));
+                    }
+                    "from_addr" | "from_addr_mut" => {
+                        arity(args.len(), 1, span)?;
+                        let mutable = method == "from_addr_mut";
+                        let addr = self.expr(&args[0].1, Some(&Ty::USIZE))?;
+                        let inner =
+                            if let Some(Ty::Raw(_, t)) = expected.map(|t| self.inf.resolve(t)) {
+                                (*t).clone()
+                            } else {
+                                self.inf.fresh(Class::Any, span)
+                            };
+                        return Ok(self.value(
+                            Ty::Raw(mutable, Box::new(inner)),
+                            Rvalue::Builtin(Builtin::PtrFromAddr, vec![addr]),
+                            span,
+                        ));
+                    }
+                    "read" => {
+                        if self.unsafe_depth == 0 {
+                            return Err(Diagnostic::new(
+                                "E0601",
+                                span,
+                                "raw operation requires an unsafe block",
+                            ));
+                        }
+                        arity(args.len(), 1, span)?;
+                        let ptr = self.expr(&args[0].1, None)?;
+                        let Ty::Raw(_, t) = self.ty(ptr) else {
+                            return Err(Diagnostic::new("E0301", span, "expected a raw pointer"));
+                        };
+                        if !self.world.copy(&t) || self.world.has_ref(&t) {
+                            return Err(Diagnostic::unsupported(
+                                span,
+                                "reading a non-Copy or borrowed value via raw pointer",
+                            ));
+                        }
+                        return Ok(self.value(
+                            (*t).clone(),
+                            Rvalue::Builtin(Builtin::RawRead, vec![ptr]),
+                            span,
+                        ));
+                    }
+                    "add" => {
+                        if self.unsafe_depth == 0 {
+                            return Err(Diagnostic::new(
+                                "E0601",
+                                span,
+                                "raw operation requires an unsafe block",
+                            ));
+                        }
+                        arity(args.len(), 2, span)?;
+                        let ptr = self.expr(&args[0].1, None)?;
+                        let raw_ty = self.ty(ptr);
+                        if !matches!(&raw_ty, Ty::Raw(..)) {
+                            return Err(Diagnostic::new("E0301", span, "expected a raw pointer"));
+                        }
+                        let count = self.expr(&args[1].1, Some(&Ty::USIZE))?;
+                        return Ok(self.value(
+                            raw_ty,
+                            Rvalue::Builtin(Builtin::PtrAdd, vec![ptr, count]),
+                            span,
+                        ));
+                    }
+                    _ => {}
+                }
             }
             if self.unsafe_depth == 0 {
                 return Err(Diagnostic::new(
@@ -144,7 +246,13 @@ impl Checker<'_> {
             }
             if matches!(
                 name.as_str(),
-                "String.new" | "String.from" | "Vec.new" | "Vec.with_capacity" | "Box.new"
+                "String.new"
+                    | "String.from"
+                    | "String.from_utf8"
+                    | "Vec.new"
+                    | "Vec.with_capacity"
+                    | "Box.new"
+                    | "VecIntoIter.new"
             ) {
                 return self.alloc_fn(name, args, expected, span);
             }
@@ -158,16 +266,62 @@ impl Checker<'_> {
             if self.world.functions.contains_key(name) {
                 return self.invoke(name, None, args, span);
             }
-            if let Some((owner, method)) = name.rsplit_once('.')
-                && self.world.defs.contains_key(owner)
-                && self
-                    .world
-                    .traits
-                    .methods
-                    .contains_key(&(owner.into(), method.into()))
-            {
-                let key = self.resolve_method(owner, method, None, span)?;
-                if matches!(&self.world.items[&key].kind, ItemKind::Function(f) if f.args.first().is_none_or(|a|a.0.kind!="self"))
+            if let Some((owner, method)) = name.rsplit_once('.') {
+                let resolved_key = if let Some(ty) = self
+                    .sig
+                    .params
+                    .get(owner)
+                    .cloned()
+                    .or_else(|| Ty::primitive(owner))
+                {
+                    self.world.resolve_method_for_ty(&ty, method, None, span)?
+                } else if self.world.defs.contains_key(owner) {
+                    let mut inherent = vec![];
+                    let mut traits = vec![];
+                    for imp in &self.world.traits.impls {
+                        if let Ty::Adt(n, _) = &imp.target
+                            && n == owner
+                            && let Some(k) = imp.methods.get(method)
+                        {
+                            if imp.trait_name.is_none() {
+                                inherent.push((imp, k.clone()));
+                            } else {
+                                traits.push((imp, k.clone()));
+                            }
+                        }
+                    }
+                    let hits = if !inherent.is_empty() {
+                        inherent
+                    } else {
+                        traits
+                    };
+                    if hits.len() > 1 {
+                        let mut error = Diagnostic::new(
+                            "E0503",
+                            span,
+                            format!(
+                                "more than one implementation supplies '{method}' for '{owner}'"
+                            ),
+                        );
+                        for (imp, k) in hits {
+                            let label = imp
+                                .trait_name
+                                .as_deref()
+                                .map(|t| format!("candidate from {t}"))
+                                .unwrap_or_else(|| format!("candidate on {}", imp.target));
+                            error = error.label(
+                                self.world.items.get(&k).map(|i| i.span).unwrap_or(imp.span),
+                                label,
+                            );
+                        }
+                        return Err(error);
+                    }
+                    hits.into_iter().next().map(|(_, k)| k)
+                } else {
+                    None
+                };
+                if let Some(key) = resolved_key
+                    && matches!(&self.world.items[&key].kind, ItemKind::Function(f) if f.args.first().is_none_or(|a|a.0.kind!="self"))
                 {
                     return self.invoke(&key, None, args, span);
                 }
@@ -187,16 +341,13 @@ impl Checker<'_> {
                 ));
             };
             let receiver = self.expr(first, None)?;
-            let recv_ty = self.ty(receiver);
+            let recv_ty = self.inf.defaulted(&self.ty(receiver));
             let inner = if let Ty::Ref(_, t) = &recv_ty {
                 t.as_ref()
             } else {
                 &recv_ty
             };
-            let (Ty::Param(owner) | Ty::Adt(owner, _)) = inner else {
-                return Err(Diagnostic::new("E0501", span, "invalid trait receiver"));
-            };
-            let key = self.resolve_method(owner, method, Some(name), span)?;
+            let key = self.resolve_method_for_ty(inner, method, Some(name), span)?;
             let sig = &self.world.functions[&key];
             if sig.args.is_empty()
                 || !matches!(&self.world.items[&key].kind,ItemKind::Function(f) if f.args[0].0.kind=="self")
@@ -389,11 +540,22 @@ impl Checker<'_> {
                 && let Ty::Param(id) = t
             {
                 substitutions.insert(id.clone(), self.inf.fresh(Class::Any, span));
-                if let Some(fields) = self.world.traits.projections.get(id) {
-                    for (name, t) in fields {
-                        let field = format!("{id}.{name}");
-                        if *t == Ty::Param(field.clone()) {
-                            substitutions.insert(field, self.inf.fresh(Class::Any, span));
+                if let Some(bounds) = self.world.traits.bounds.get(id) {
+                    for bound in bounds {
+                        if let Some(fields) = self
+                            .world
+                            .traits
+                            .projection_by_trait
+                            .get(&(id.clone(), bound.clone()))
+                        {
+                            for (name, t) in fields {
+                                let field = format!("{id}.{name}");
+                                if *t == Ty::Param(field.clone()) {
+                                    substitutions
+                                        .entry(field)
+                                        .or_insert_with(|| self.inf.fresh(Class::Any, span));
+                                }
+                            }
                         }
                     }
                 }
@@ -549,6 +711,58 @@ impl Checker<'_> {
             };
             return Ok(self.value(Ty::option(item), call, span));
         }
+        if ty.is_adt("IoError") {
+            let (builtin, output) = match name {
+                "code" => (Builtin::IoErrorCode, Ty::I32),
+                "is_not_found" => (Builtin::IoErrorIs("not_found"), Ty::Bool),
+                "is_timed_out" => (Builtin::IoErrorIs("timed_out"), Ty::Bool),
+                "is_would_block" => (Builtin::IoErrorIs("would_block"), Ty::Bool),
+                "is_permission_denied" => (Builtin::IoErrorIs("permission_denied"), Ty::Bool),
+                "is_already_exists" => (Builtin::IoErrorIs("already_exists"), Ty::Bool),
+                _ => {
+                    return Err(Diagnostic::new(
+                        "E0201",
+                        field.span,
+                        format!("'IoError' has no method '{name}'"),
+                    ));
+                }
+            };
+            arity(args.len(), 0, span)?;
+            let recv = self.borrow_storage(obj, false, None, span)?;
+            return Ok(self.value(output, Rvalue::Builtin(builtin, vec![recv]), span));
+        }
+        if let Ty::Adt(adt, elems) = &ty
+            && adt == "VecIntoIter"
+        {
+            let elem = elems[0].clone();
+            match name {
+                "next" | "next_back" => {
+                    arity(args.len(), 0, span)?;
+                    let recv = self.borrow_storage(obj, true, None, span)?;
+                    let op = if name == "next" {
+                        Builtin::VecIntoIterNext
+                    } else {
+                        Builtin::VecIntoIterNextBack
+                    };
+                    return Ok(self.value(Ty::option(elem), Rvalue::Builtin(op, vec![recv]), span));
+                }
+                "len" | "is_empty" => {
+                    arity(args.len(), 0, span)?;
+                    let recv = self.borrow_storage(obj, false, None, span)?;
+                    let len = self.value(
+                        Ty::USIZE,
+                        Rvalue::Builtin(Builtin::VecIntoIterLen, vec![recv]),
+                        span,
+                    );
+                    if name == "len" {
+                        return Ok(len);
+                    }
+                    let zero = self.constant(Ty::USIZE, Constant::Int(0), span);
+                    return Ok(self.value(Ty::Bool, Rvalue::Binary("==".into(), len, zero), span));
+                }
+                _ => {}
+            }
+        }
         if name == "as_ptr"
             && let Some(elem) = ty.sequence_item()
         {
@@ -564,13 +778,26 @@ impl Checker<'_> {
                 span,
             ));
         }
-        let owner = match &ty {
-            Ty::Adt(n, _) | Ty::Param(n) => Some(n.clone()),
-            Ty::Int(_) => Some(ty.to_string()),
-            _ => None,
-        };
-        if let Some(n) = owner.as_ref() {
-            let key = self.resolve_method(n, name, None, field.span)?;
+        if name == "as_mut_ptr"
+            && let Some(elem) = ty.sequence_item()
+        {
+            arity(args.len(), 0, span)?;
+            obj.writable(&self.body, span)?;
+            let slice = self.value(
+                Ty::Slice(Box::new(elem.clone())).reference(true),
+                Rvalue::Slice(true, obj.place, None),
+                span,
+            );
+            return Ok(self.value(
+                Ty::Raw(true, Box::new(elem.clone())),
+                Rvalue::Builtin(Builtin::PointerMut, vec![slice]),
+                span,
+            ));
+        }
+        if let Some(key) = self
+            .world
+            .resolve_method_for_ty(&ty, name, None, field.span)?
+        {
             if let Some(item) = self.world.items.get(&key)
                 && item.span.file != span.file
                 && !item.public

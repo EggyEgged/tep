@@ -161,3 +161,92 @@ fn parse_i64(text: &str) -> Result[i64, ParseIntError]:
             return Ok(n)
         case Err(_):
             return Err(ParseIntError.Overflow)
+
+fn eq_ignore_ascii_case(text: &str, other: &str) -> bool:
+    let a = text.bytes()
+    let b = other.bytes()
+    if a.len() != b.len():
+        return false
+    for i in 0..a.len():
+        var ca = a[i]
+        var cb = b[i]
+        if ca >= 65 and ca <= 90:
+            ca += 32
+        if cb >= 65 and cb <= 90:
+            cb += 32
+        if ca != cb:
+            return false
+    return true
+
+fn rsplit_once['a](text: &'a str, delim: &str) -> Option[(&'a str, &'a str)]:
+    match text.rfind(delim):
+        case Some(i):
+            let left = text.get_range(0..i).expect("match start")
+            let right = text.get_range(i + delim.len()..text.len()).expect("match end")
+            return Some((left, right))
+        case None:
+            return None
+
+fn trim_matches['a](text: &'a str, ch: char) -> &'a str:
+    let bytes = text.bytes()
+    var start: usize = 0
+    for c in text.chars():
+        if c != ch:
+            break
+        let lead = bytes[start]
+        if lead < 128:
+            start += 1
+        elif lead < 224:
+            start += 2
+        elif lead < 240:
+            start += 3
+        else:
+            start += 4
+    let rest = text.get_range(start..text.len()).expect("char boundary")
+    var cur = start
+    var end = start
+    for c in rest.chars():
+        let lead = bytes[cur]
+        if lead < 128:
+            cur += 1
+        elif lead < 224:
+            cur += 2
+        elif lead < 240:
+            cur += 3
+        else:
+            cur += 4
+        if c != ch:
+            end = cur
+    return text.get_range(start..end).expect("char boundary")
+
+fn parse_i32(text: &str) -> Result[i32, ParseIntError]:
+    let n = text.parse_i64()?
+    match i32.try_from(n):
+        case Ok(v):
+            return Ok(v)
+        case Err(_):
+            return Err(ParseIntError.Overflow)
+
+fn parse_u16(text: &str) -> Result[u16, ParseIntError]:
+    let n = text.parse_u64()?
+    match u16.try_from(n):
+        case Ok(v):
+            return Ok(v)
+        case Err(_):
+            return Err(ParseIntError.Overflow)
+
+fn parse_u8(text: &str) -> Result[u8, ParseIntError]:
+    let n = text.parse_u64()?
+    match u8.try_from(n):
+        case Ok(v):
+            return Ok(v)
+        case Err(_):
+            return Err(ParseIntError.Overflow)
+
+fn parse_usize(text: &str) -> Result[usize, ParseIntError]:
+    let n = text.parse_u64()?
+    match usize.try_from(n):
+        case Ok(v):
+            return Ok(v)
+        case Err(_):
+            return Err(ParseIntError.Overflow)

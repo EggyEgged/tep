@@ -129,6 +129,9 @@ The initial validator rejects direct boundary use of `bool`, `char`, 128-bit int
 
 Never free memory with an unrelated allocator. Avoid sharing vector internals. Opaque handles must specify which functions consume them, how double use is prevented in safe wrappers and whether calls may occur concurrently. A safe callback abstraction must survive forgotten guards. If a library cannot guarantee that no callback will occur after release, it cannot safely lend stack references to that library.
 
+`*const T` and `*mut T` may nest up to depth 16 in 0.3.0-dev.2 (for example
+`*mut *mut sqlite3` in [taskapi](../../examples/apps/taskapi/src/sqlite.tep)),
+and generated headers emit `const`-correct pointer-to-pointer spellings.
 Variadic functions, callbacks with foreign function-pointer types, unions, inline assembly, C macros and C++ exceptions require shims or a later extension. No exceptions, panics or nonlocal jumps may unwind across tep frames. A panic terminates the process under this draft.
 
 ## Verification matrix

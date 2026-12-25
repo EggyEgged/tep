@@ -266,8 +266,75 @@ These are private runtime contracts and can change.
 
 ### Packages and validation
 
-A virtual workspace fans commands out to sorted members. Each has its own
-graph and lock. A shared build directory separates outputs by member name.
-Artifact keys include graph metadata. The LSP uses a read-only graph traversal
-and overlays open source snapshots by canonical path. It never calls native
-builds or updates dependency locks. See [validation](docs/project/validation.md).
+Workspace locks are per member. Native reuse requires a matching
+artifact receipt including graph identity, IR, profile and toolchain.
+See [validation](docs/project/validation.md).
+
+## 0.3.0-dev.2 development changes
+
+### Independent oracle, coherence, regions, and `Box[dyn Trait]`
+
+`compiler/tep_compiler/src/interpreter/loans.rs` now mints and checks dynamic
+permissions strictly forward during execution (including every loop trip),
+removing the interpreter's dependence on static backward liveness. Twenty
+tests in `compiler/tep_compiler/tests/oracle.rs` corrupt checked MIR to verify
+that the oracle catches invalid drops, permissions, virtual signatures, and
+aliasing writes independently.
+
+`compiler/tep_compiler/src/traits.rs` tracks implementations through `ImplDef`
+records with overlap/coherence checks and projection resolution.
+`compiler/tep_compiler/src/resolve/regions.rs` extends named-region
+substitution through nested records, enums, and `impl` blocks. Owned trait
+objects (`Box[dyn Trait]`) share the immutable vtable format with borrowed
+`&dyn Trait` objects; `compiler/tep_llvm/src/emit/mod.rs` places the concrete
+drop glue pointer at vtable slot 0 (`ptr {drop_fn}`) so dropping a boxed trait
+object dispatches cleanly without knowing the erased concrete type.
+`compiler/tep_compiler/src/ffi.rs` permits nested raw pointers up to depth 16
+and emits `const`-correct pointer-to-pointer spellings in generated C headers
+(used by `taskapi` for `sqlite3 **` handles).
+
+### Collections, iterators, and pure-tep calendar time
+
+`library/alloc/vec.tep` exposes nominal `VecIntoIter[T]` and escaping adapter
+types (`Map`, `Filter`, `FilterMap`, `Take`, `Skip`, `SkipWhile`, `TakeWhile`,
+`Enumerate`, `Inspect`, `Chain`, `Zip`, `Rev`, `StepBy`, `Flatten`, `FlatMap`,
+`Copied`), plus iterative bottom-up stable merge sort (SymMerge), introsort
+(insertion sort <= 16 with iterative heapsort fallback), `binary_search`,
+`partition_point`, `dedup`, `drain`, and `extend_from_slice`.
+
+`library/alloc/collections.tep` replaces separate-chaining buckets with a flat
+open-addressing `HashMap[K, V]` / `HashSet[T]` using `Slot[K, V]`, SplitMix64
+`mix_hash`, 0.75 load factor, and backward-shift deletion, plus an `Entry` API
+and single-allocation preflight on rehash (`FAIL_AT=2` in `scripts/sanitize.sh`).
+`library/std/time.tep` implements pure-tep Gregorian calendar arithmetic using
+Howard Hinnant's formulas (`Date`, `Time`, `DateTime`, `Timestamp`, `UtcOffset`)
+with strict ISO 8601 parsing and formatting.
+
+### Runtime I/O, bounded capture, HTTP/1.1, and lazy OpenSSL TLS
+
+`runtime/process.inc` captures child stdout and stderr using nonblocking
+`pipe2(O_CLOEXEC | O_NONBLOCK)` and `poll(2)` with configurable byte limits and
+deadlines instead of unbounded temporary files, and exposes `Child` handles
+(`spawn`, `try_wait`, `wait`, `wait_timeout`, `kill`). `library/std/http.tep`
+adds strict header validation, smuggling checks, `Limits`, `Url`, `Router`,
+`Response`, and `Client`, while keeping `parse_request` and `respond`.
+
+`runtime/tls.inc` and `library/std/tls.tep` provide TLS 1.2+ by lazily loading
+OpenSSL 4.1.1-compatible `libssl` and `libcrypto` via `dlopen`/`dlsym` (no
+`-lssl`/`-lcrypto` link dependency on binaries that do not use TLS). It never
+calls `dlclose` so ASan/LSan symbolization remains intact, and client contexts
+always enforce `SSL_VERIFY_PEER` with hostname or IP verification.
+
+### Incremental caching, cross-package LSP, docs, and `taskapi`
+
+`tools/tep/src/cache.rs` stores receipted pre-frontend BLAKE3 fingerprints
+keyed by compiler version, host object digest, Clang version, dependency graph,
+profile, emit kind, target paths, and source file digests, allowing unchanged
+project builds to skip parsing, checking, IR emission, and Clang entirely.
+`tools/tep/src/lsp/index.rs` builds a read-only checked workspace index
+powering cross-file and cross-package `definition`, `hover`, `references`,
+`workspace/symbol`, `prepareRename`, and dot completion. `tools/tep/src/doc.rs`
+adds submodule docs, source links, trait impl listings, virtual workspace index
+pages, and executable `tep test --doc` examples. The ninth application package,
+`examples/apps/taskapi`, links `libsqlite3` via `@link("sqlite3")` and runs
+through `scripts/apps.py` in both `--release` and `--sanitize` (with `-lsqlite3`).

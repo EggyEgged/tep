@@ -54,3 +54,39 @@ sum of simultaneous process sizes.
 These measurements characterize a single target. Equivalent C and Rust
 application kernels, finer incremental invalidation and cross-host replication
 are open work. See also [owned vector iteration](../owned/README.md).
+
+## 0.3.0-dev.2 rerun (against 0.3.0-dev.1 baseline)
+
+The committed [linux-x86_64.json](linux-x86_64.json) preserves the 0.3.0-dev.1
+baseline (95,912-byte object, 96,952-byte harness binary). Re-running
+`python3 benchmarks/library/run.py` on 0.3.0-dev.2
+(`target/library-bench/results.json`, 172,712-byte object, 177,752-byte
+harness binary):
+
+| Workload | 0.3.0-dev.1 µs (allocs) | 0.3.0-dev.2 µs (allocs) |
+| --- | ---: | ---: |
+| `hash_map` (4,096 keys) | 526.08 ± 182.64 (8,213) | 633.22 ± 107.10 (11) |
+| `hash_set` (4,096 keys) | 583.55 ± 110.05 (8,213) | 558.77 ± 40.13 (11) |
+| `tree_map` (4,096 keys) | 867.93 ± 195.10 (31) | 927.72 ± 282.71 (15) |
+| `grow` (16,384 items) | 153.02 ± 3.99 (15) | 119.42 ± 52.75 (15) |
+| `sort` (512 reverse items) | 339.65 ± 17.86 (10) | 16.75 ± 2.21 (10) |
+| `text` (4,096 UTF-8 fields) | 222.88 ± 11.35 (27) | 206.43 ± 82.46 (27) |
+| `parse` (512 JSON arrays) | 218.20 ± 8.00 (3,591) | 214.72 ± 58.39 (3,591) |
+| `format` (512 JSON arrays) | 119.16 ± 4.99 (3,079) | 126.35 ± 34.68 (3,079) |
+| `read` (139,264 bytes) | 177.11 ± 10.51 (7) | 208.29 ± 20.67 (7) |
+| `buffered` (8,192 lines) | 2,705.21 ± 106.32 (8,218) | 3,573.83 ± 1,016.84 (8,218) |
+
+| Driver command | 0.3.0-dev.1 ms (peak KiB) | 0.3.0-dev.2 ms (peak KiB) |
+| --- | ---: | ---: |
+| `startup` (`version`) | 1.558 ± 0.038 (15,856) | 1.680 ± 0.102 (16,580) |
+| `fresh_output` (new object) | 379.223 ± 2.279 (94,614) | 729.713 ± 5.120 (100,996) |
+| `cached_output` (repeated file-mode object) | 72.313 ± 1.809 (53,168) | 173.754 ± 1.458 (53,402) |
+
+Flat open-addressing reduced `hash_map` and `hash_set` allocation calls from
+8,213 to 11 (746x fewer), and iterative bottom-up merge sort with SymMerge
+sped up 512 reverse-ordered items 20.3x (339.65 to 16.75 µs). The larger
+0.3.0-dev.2 standard library nearly doubled single-file object compile time
+and file-mode repeated build time (which runs the frontend before artifact
+reuse); project-mode incremental builds bypass the frontend via the new
+fingerprint cache (15.97 ms warm on `examples/apps/jsonfmt`, see
+[v03_compare](../v03_compare/README.md)).

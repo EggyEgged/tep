@@ -1,11 +1,27 @@
-## SplitMix64 for reproducible simulation and testing. Not for secrets.
+import std.io
+
+## SplitMix64 for reproducible simulation and testing. Not for cryptographic secrets.
 pub struct Random:
     state: u64
 
+## Seed a SplitMix64 generator with an explicit 64-bit state.
 pub fn seeded(seed: u64) -> Random:
     return Random(state=seed)
 
+## Obtain len cryptographically strong random bytes from the OS (getrandom(2)).
+pub fn fill_bytes(len: usize) -> Result[Vec[u8], IoError]:
+    return io.random_bytes(len)
+
+## Seed a SplitMix64 generator from OS entropy (getrandom(2)).
+pub fn from_entropy() -> Result[Random, IoError]:
+    let bytes = fill_bytes(8)?
+    var seed: u64 = 0
+    for i in 0..8:
+        seed = seed | (u64.from(bytes[i]) << (i * 8).truncate_u32())
+    return Ok(Random(state=seed))
+
 impl Random:
+    ## Generate the next uniformly distributed 64-bit integer.
     pub fn next_u64(&mut self) -> u64:
         self.state = self.state.wrapping_add(0x9e3779b97f4a7c15)
         var z = self.state
@@ -13,12 +29,19 @@ impl Random:
         z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
         return z ^ (z >> 31)
 
+    ## Generate the next uniformly distributed 32-bit integer.
+    pub fn next_u32(&mut self) -> u32:
+        return (self.next_u64() >> 32).truncate_u32()
+
+    ## Generate a uniformly distributed boolean.
     pub fn boolean(&mut self) -> bool:
         return self.next_u64() >> 63 != 0
 
+    ## Generate a uniformly distributed float in [0.0, 1.0).
     pub fn fraction(&mut self) -> f64:
         return (self.next_u64() >> 11).to_f64() / 9007199254740992.0
 
+    ## Generate a uniformly distributed u64 in [low, high).
     pub fn range(&mut self, low: u64, high: u64) -> u64:
         core.mem.assert(low < high)
         let width = high - low
@@ -28,6 +51,28 @@ impl Random:
             x = self.next_u64()
         return low + x % width
 
+    ## Generate a uniformly distributed i64 in [low, high) without signed overflow.
+    pub fn range_i64(&mut self, low: i64, high: i64) -> i64:
+        core.mem.assert(low < high)
+        let lo = low.truncate_u64()
+        let hi = high.truncate_u64()
+        let width = hi.wrapping_sub(lo)
+        let threshold = (u64.MAX - width + 1) % width
+        var x = self.next_u64()
+        while x < threshold:
+            x = self.next_u64()
+        return lo.wrapping_add(x % width).truncate_i64()
+
+    ## Generate a uniformly distributed f64 in [low, high).
+    pub fn range_f64(&mut self, low: f64, high: f64) -> f64:
+        core.mem.assert(low < high)
+        let f = self.fraction()
+        let span = high - low
+        if span > -1.0 / 0.0 and span < 1.0 / 0.0:
+            return low + f * span
+        return low * (1.0 - f) + high * f
+
+    ## Shuffle items in place using Fisher-Yates.
     pub fn shuffle[T](&mut self, items: &mut Vec[T]):
         var end = items.len()
         while end > 1:
@@ -35,6 +80,7 @@ impl Random:
             end -= 1
             items.swap_at(i, end)
 
+    ## Choose a uniformly random element reference from a slice, or None if empty.
     pub fn choose['a, T](&mut self, items: &'a [T]) -> Option[&'a T]:
         if items.is_empty():
             return None

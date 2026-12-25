@@ -1,6 +1,8 @@
 // Hosted Linux/POSIX operations. All inputs are borrowed for this call.
 // Success transfers out to tep. On error, release partial results here.
 #include <dirent.h>
+#include <limits.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -374,26 +376,43 @@ int tep_rt_open_file(const unsigned char *p, size_t n, uint64_t *out) {
 int tep_rt_create_file(const unsigned char *p, size_t n, uint64_t *out) {
     return file_descriptor(p, n, O_WRONLY | O_CREAT | O_TRUNC, out);
 }
+static int check_fd(uint64_t fd, int *out) {
+    if (fd == UINT64_MAX || fd > (uint64_t)INT_MAX) return EBADF;
+    *out = (int)fd;
+    return 0;
+}
+
 int tep_rt_read_chunk(uint64_t fd, size_t limit, TepBuffer *out) {
+    tep_rt_buffer(out, 0, 1);
+    int real_fd;
+    int error = check_fd(fd, &real_fd);
+    if (error) return error;
     if (!limit || limit > 16777216) return EINVAL;
-    if (!tep_rt_buffer(out, limit, 1)) return ENOMEM;
+    if (!grow(out, limit, 1)) return ENOMEM;
     ssize_t n;
-    do { n = read((int)fd, out->data, limit); } while (n < 0 && errno == EINTR);
+    do { n = read(real_fd, out->data, limit); } while (n < 0 && errno == EINTR);
     if (n < 0) return finish_bytes(out, 0, io_failure());
     out->len = (size_t)n;
     return 0;
 }
 int tep_rt_write_chunk(uint64_t fd, const unsigned char *data, size_t n, size_t *out) {
+    *out = 0;
+    int real_fd;
+    int error = check_fd(fd, &real_fd);
+    if (error) return error;
     ssize_t wrote;
-    do { wrote = write((int)fd, data, n); } while (wrote < 0 && errno == EINTR);
+    do { wrote = write(real_fd, data, n); } while (wrote < 0 && errno == EINTR);
     if (wrote < 0) return io_failure();
     if (n && !wrote) return EIO;
     *out = (size_t)wrote;
     return 0;
 }
 int tep_rt_seek(uint64_t fd, uint64_t offset) {
+    int real_fd;
+    int error = check_fd(fd, &real_fd);
+    if (error) return error;
     if (offset > INT64_MAX) return EOVERFLOW;
-    return lseek((int)fd, (off_t)offset, SEEK_SET) < 0 ? io_failure() : 0;
+    return lseek(real_fd, (off_t)offset, SEEK_SET) < 0 ? io_failure() : 0;
 }
 
 int tep_rt_canonicalize(const unsigned char *p, size_t n, TepBuffer *out) {
@@ -424,4 +443,403 @@ int tep_rt_vars(TepBuffer *out) {
 int tep_rt_read_all(TepBuffer *out) {
     tep_rt_buffer(out, 0, 1);
     return finish_bytes(out, 0, read_stream(stdin, out));
+}
+
+int tep_rt_io_err(int32_t kind) {
+    switch (kind) {
+        case 0: return EMSGSIZE;
+        case 1: return EINVAL;
+        case 2: return EOVERFLOW;
+        case 3: return EBADF;
+        case 4: return EILSEQ;
+        case 5: return EPIPE;
+        default: return EIO;
+    }
+}
+
+int tep_rt_open_opts(const unsigned char *p, size_t n, uint32_t opts, uint64_t *out) {
+    *out = 0;
+    unsigned want_read = (opts & 1u) != 0;
+    unsigned want_write = (opts & 2u) != 0;
+    unsigned want_append = (opts & 4u) != 0;
+    unsigned want_create = (opts & 8u) != 0;
+    unsigned want_create_new = (opts & 16u) != 0;
+    unsigned want_truncate = (opts & 32u) != 0;
+    if (opts & ~63u) return EINVAL;
+    if (!want_read && !want_write && !want_append) return EINVAL;
+    if (want_create_new && !want_write && !want_append) return EINVAL;
+    if (want_truncate && !want_write) return EINVAL;
+    int flags = 0;
+    if (want_read && (want_write || want_append)) flags = O_RDWR;
+    else if (want_write || want_append) flags = O_WRONLY;
+    else flags = O_RDONLY;
+    if (want_append) flags |= O_APPEND;
+    if (want_create || want_create_new) flags |= O_CREAT;
+    if (want_create_new) flags |= O_EXCL;
+    if (want_truncate && !want_create_new) flags |= O_TRUNC;
+    return file_descriptor(p, n, flags, out);
+}
+
+int tep_rt_sync_all(uint64_t fd) {
+    int real_fd;
+    int error = check_fd(fd, &real_fd);
+    if (error) return error;
+    while (fsync(real_fd) != 0) {
+        if (errno != EINTR) return io_failure();
+    }
+    return 0;
+}
+
+int tep_rt_sync_data(uint64_t fd) {
+    int real_fd;
+    int error = check_fd(fd, &real_fd);
+    if (error) return error;
+    while (fdatasync(real_fd) != 0) {
+        if (errno != EINTR) return io_failure();
+    }
+    return 0;
+}
+
+int tep_rt_set_len(uint64_t fd, uint64_t size) {
+    int real_fd;
+    int error = check_fd(fd, &real_fd);
+    if (error) return error;
+    if (size > (uint64_t)INT64_MAX) return EOVERFLOW;
+    while (ftruncate(real_fd, (off_t)size) != 0) {
+        if (errno != EINTR) return io_failure();
+    }
+    return 0;
+}
+
+int tep_rt_seek_pos(uint64_t fd, uint64_t uoff, int64_t ioff, int32_t whence, uint64_t *out) {
+    *out = 0;
+    int real_fd;
+    int error = check_fd(fd, &real_fd);
+    if (error) return error;
+    int w;
+    off_t off;
+    if (whence == 0) {
+        if (uoff > (uint64_t)INT64_MAX) return EOVERFLOW;
+        w = SEEK_SET;
+        off = (off_t)uoff;
+    } else if (whence == 1) {
+        w = SEEK_CUR;
+        off = (off_t)ioff;
+    } else if (whence == 2) {
+        w = SEEK_END;
+        off = (off_t)ioff;
+    } else {
+        return EINVAL;
+    }
+    off_t pos = lseek(real_fd, off, w);
+    if (pos < 0) return io_failure();
+    *out = (uint64_t)pos;
+    return 0;
+}
+
+int tep_rt_write_stderr(const unsigned char *s, size_t n) {
+    return write_all(stderr, s, n);
+}
+
+int tep_rt_flush_stderr(void) {
+    return fflush(stderr) ? io_failure() : 0;
+}
+
+static int read_stream_limited(FILE *stream, size_t max_bytes, TepBuffer *out) {
+    unsigned char chunk[8192];
+    for (;;) {
+        size_t rem = max_bytes - out->len;
+        size_t want = rem == 0 ? 1 : (rem < sizeof chunk ? rem : sizeof chunk);
+        errno = 0;
+        size_t n = fread(chunk, 1, want, stream);
+        int error = ferror(stream) ? io_failure() : 0;
+        if (n) {
+            if (n > rem) return EMSGSIZE;
+            if (!tep_rt_append(out, chunk, n, 1)) return ENOMEM;
+        }
+        if (error == EINTR) { clearerr(stream); continue; }
+        if (error || feof(stream)) return error;
+        if (!n) return EIO;
+    }
+}
+
+static int read_file_limited(const unsigned char *path, size_t len, size_t max_bytes,
+                             TepBuffer *out, int text) {
+    tep_rt_buffer(out, 0, 1);
+    char *name;
+    int error = terminated(path, len, &name);
+    if (error) return error;
+    FILE *stream = fopen(name, "rb");
+    if (!stream) error = io_failure();
+    free(name);
+    if (!stream) return error;
+    error = read_stream_limited(stream, max_bytes, out);
+    if (fclose(stream) && !error) error = io_failure();
+    return finish_bytes(out, text, error);
+}
+
+int tep_rt_read_text_limited(const unsigned char *p, size_t n, size_t max_bytes, TepBuffer *out) {
+    return read_file_limited(p, n, max_bytes, out, 1);
+}
+
+int tep_rt_read_bytes_limited(const unsigned char *p, size_t n, size_t max_bytes, TepBuffer *out) {
+    return read_file_limited(p, n, max_bytes, out, 0);
+}
+
+int tep_rt_read_all_limited(size_t max_bytes, TepBuffer *out) {
+    tep_rt_buffer(out, 0, 1);
+    return finish_bytes(out, 0, read_stream_limited(stdin, max_bytes, out));
+}
+
+int tep_rt_read_line_limited(size_t max_bytes, TepBuffer *out) {
+    tep_rt_buffer(out, 0, 1);
+    int error = 0;
+    for (;;) {
+        errno = 0;
+        int c = fgetc(stdin);
+        if (c == EOF) {
+            if (ferror(stdin)) {
+                if (errno == EINTR) { clearerr(stdin); continue; }
+                error = io_failure();
+            } else if (!out->len) {
+                error = ENODATA;
+            }
+            break;
+        }
+        if (c == '\n') {
+            if (out->len && out->data[out->len - 1] == '\r') --out->len;
+            break;
+        }
+        if (out->len >= max_bytes) {
+            if (c == '\r') {
+                errno = 0;
+                int next = fgetc(stdin);
+                if (next == '\n') break;
+                if (next != EOF) ungetc(next, stdin);
+            }
+            error = EMSGSIZE;
+            break;
+        }
+        unsigned char b = (unsigned char)c;
+        if (!tep_rt_append(out, &b, 1, 1)) { error = ENOMEM; break; }
+    }
+    return finish_bytes(out, 1, error);
+}
+
+// Matches LLVM tuple (u64, i64, u32, u32, u32) in check/host.rs.
+typedef struct {
+    uint64_t size;
+    int64_t modified_secs;
+    uint32_t mode;
+    uint32_t modified_nanos;
+    uint32_t kind;
+} TepMetadata;
+
+int tep_rt_metadata(const unsigned char *p, size_t n, int32_t follow, TepMetadata *out) {
+    *out = (TepMetadata){0};
+    char *name;
+    int error = terminated(p, n, &name);
+    if (error) return error;
+    struct stat info;
+    int rc = follow ? stat(name, &info) : lstat(name, &info);
+    if (rc) error = io_failure();
+    else if (info.st_size < 0) error = EOVERFLOW;
+    else {
+        out->size = (uint64_t)info.st_size;
+        out->modified_secs = (int64_t)info.st_mtim.tv_sec;
+        out->modified_nanos = info.st_mtim.tv_nsec >= 0 && info.st_mtim.tv_nsec < 1000000000L
+            ? (uint32_t)info.st_mtim.tv_nsec : 0u;
+        out->mode = (uint32_t)(info.st_mode & 07777u);
+        uint32_t kind = 0;
+        if (S_ISREG(info.st_mode)) kind |= 1u;
+        if (S_ISDIR(info.st_mode)) kind |= 2u;
+        if (S_ISLNK(info.st_mode)) kind |= 4u;
+        out->kind = kind;
+    }
+    free(name);
+    return error;
+}
+
+int tep_rt_set_permissions(const unsigned char *p, size_t n, uint64_t mode) {
+    if (mode > 07777u) return EINVAL;
+    char *name;
+    int error = terminated(p, n, &name);
+    if (error) return error;
+    if (chmod(name, (mode_t)mode)) error = io_failure();
+    free(name);
+    return error;
+}
+
+int tep_rt_is_symlink(const unsigned char *p, size_t n, unsigned char *out) {
+    *out = 0;
+    char *name;
+    int error = terminated(p, n, &name);
+    if (error) return error;
+    struct stat info;
+    if (lstat(name, &info)) error = io_failure();
+    else *out = S_ISLNK(info.st_mode) ? 1u : 0u;
+    free(name);
+    return error;
+}
+
+int tep_rt_read_link(const unsigned char *p, size_t n, TepBuffer *out) {
+    tep_rt_buffer(out, 0, 1);
+    char *name;
+    int error = terminated(p, n, &name);
+    if (error) return error;
+    for (size_t cap = 256; cap <= (size_t)PTRDIFF_MAX / 2; cap *= 2) {
+        if (!grow(out, cap - out->cap, 1)) { error = ENOMEM; break; }
+        ssize_t got = readlink(name, (char *)out->data, out->cap);
+        if (got < 0) { error = io_failure(); break; }
+        if ((size_t)got < out->cap) {
+            out->len = (size_t)got;
+            free(name);
+            return finish_bytes(out, 1, 0);
+        }
+    }
+    free(name);
+    return finish_bytes(out, 1, error ? error : EOVERFLOW);
+}
+
+static int link_op(const unsigned char *a, size_t n, const unsigned char *b, size_t m,
+                   int (*action)(const char *, const char *)) {
+    char *from, *to;
+    int error = terminated(a, n, &from);
+    if (error) return error;
+    error = terminated(b, m, &to);
+    if (!error) {
+        if (action(from, to)) error = io_failure();
+        free(to);
+    }
+    free(from);
+    return error;
+}
+
+int tep_rt_symlink(const unsigned char *target, size_t tn,
+                   const unsigned char *linkpath, size_t ln) {
+    return link_op(target, tn, linkpath, ln, symlink);
+}
+
+int tep_rt_hard_link(const unsigned char *target, size_t tn,
+                     const unsigned char *linkpath, size_t ln) {
+    return link_op(target, tn, linkpath, ln, link);
+}
+
+int tep_rt_set_current_dir(const unsigned char *p, size_t n) {
+    return path_op(p, n, chdir);
+}
+
+static int temp_template(const unsigned char *prefix, size_t pn, char **out) {
+    if (pn && (memchr(prefix, 0, pn) || memchr(prefix, '/', pn))) return EINVAL;
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    size_t dn = strlen(dir);
+    int need_slash = dn > 0 && dir[dn - 1] != '/';
+    if (pn > SIZE_MAX - 7 || dn > SIZE_MAX - pn - 7 - (size_t)need_slash) return ENAMETOOLONG;
+    size_t total = dn + (size_t)need_slash + pn + 7;
+    char *tmpl = malloc(total);
+    if (!tmpl) return ENOMEM;
+    memcpy(tmpl, dir, dn);
+    size_t pos = dn;
+    if (need_slash) tmpl[pos++] = '/';
+    if (pn) memcpy(tmpl + pos, prefix, pn);
+    pos += pn;
+    memcpy(tmpl + pos, "XXXXXX", 7);
+    *out = tmpl;
+    return 0;
+}
+
+int tep_rt_temp_file(const unsigned char *prefix, size_t pn, TepBuffer *out) {
+    tep_rt_buffer(out, 0, 1);
+    char *tmpl;
+    int error = temp_template(prefix, pn, &tmpl);
+    if (error) return error;
+    int fd = mkstemp(tmpl);
+    if (fd < 0) error = io_failure();
+    else {
+        if (close(fd)) error = io_failure();
+        if (!error) error = copy_text(tmpl, out);
+        if (error) unlink(tmpl);
+    }
+    free(tmpl);
+    return error ? finish_bytes(out, 1, error) : 0;
+}
+
+int tep_rt_temp_dir_create(const unsigned char *prefix, size_t pn, TepBuffer *out) {
+    tep_rt_buffer(out, 0, 1);
+    char *tmpl;
+    int error = temp_template(prefix, pn, &tmpl);
+    if (error) return error;
+    if (!mkdtemp(tmpl)) error = io_failure();
+    else error = copy_text(tmpl, out);
+    free(tmpl);
+    return error ? finish_bytes(out, 1, error) : 0;
+}
+
+// Matches LLVM tuple (i64, u64) in check/host.rs.
+typedef struct {
+    int64_t secs;
+    uint64_t nanos;
+} TepEpoch;
+
+int tep_rt_realtime_epoch(TepEpoch *out) {
+    *out = (TepEpoch){0, 0};
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts)) return io_failure();
+    out->secs = (int64_t)ts.tv_sec;
+    out->nanos = ts.tv_nsec >= 0 ? (uint64_t)ts.tv_nsec : 0u;
+    return 0;
+}
+
+int tep_rt_local_offset(int64_t secs, int64_t *out) {
+    *out = 0;
+    time_t t = (time_t)secs;
+    if ((int64_t)t != secs) return EOVERFLOW;
+    struct tm local_tm;
+    if (!localtime_r(&t, &local_tm)) return io_failure();
+    *out = (int64_t)local_tm.tm_gmtoff;
+    return 0;
+}
+
+static int urandom_fill(unsigned char *buf, size_t len) {
+    int fd;
+    do { fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return io_failure();
+    size_t filled = 0;
+    int error = 0;
+    while (filled < len) {
+        ssize_t got = read(fd, buf + filled, len - filled);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            error = io_failure();
+            break;
+        }
+        if (got == 0) { error = EIO; break; }
+        filled += (size_t)got;
+    }
+    if (close(fd) && !error) error = io_failure();
+    return error;
+}
+
+int tep_rt_random_bytes(size_t len, TepBuffer *out) {
+    if (!tep_rt_buffer(out, len, 1)) return ENOMEM;
+    size_t filled = 0;
+    int error = 0;
+    while (filled < len) {
+        ssize_t got = getrandom(out->data + filled, len - filled, 0);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            if (errno == ENOSYS) {
+                error = urandom_fill(out->data + filled, len - filled);
+                if (!error) filled = len;
+                break;
+            }
+            error = io_failure();
+            break;
+        }
+        if (got == 0) { error = EIO; break; }
+        filled += (size_t)got;
+    }
+    if (!error) out->len = len;
+    return finish_bytes(out, 0, error);
 }

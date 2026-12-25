@@ -251,3 +251,122 @@ fn virtual_workspace_members_selection_and_coherence() {
     fs::write(root.join("tep.toml"), "[workspace]\nmembers=['app','app']").unwrap();
     run(root, &["build"], 3);
 }
+
+#[test]
+fn doc_submodules_source_links_trait_impl_and_doc_tests() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("docs_pkg");
+    run(temp.path(), &["new", "docs_pkg", "--lib"], 0);
+    fs::write(
+        root.join("src/helper.tep"),
+        "## Double a number.\n## ```tep\n## assert(docs_pkg.twice(3) == 6)\n## ```\npub fn twice(n: i32) -> i32:\n    return n * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.tep"),
+        "import package.helper\n## Printable contract.\npub trait Val:\n    ## Return integer value.\n    fn val(&self) -> i32\n## Wrapper type.\npub struct Num:\n    ## Inner integer.\n    pub n: i32\nimpl Val for Num:\n    ## Return inner value.\n    fn val(&self) -> i32:\n        return self.n\n## Re-export helper.\npub fn twice(x: i32) -> i32:\n    return helper.twice(x)\n",
+    )
+    .unwrap();
+    run(&root, &["fetch"], 0);
+    run(&root, &["doc", "--frozen"], 0);
+    let doc_dir = root.join("build/doc");
+    let index = fs::read_to_string(doc_dir.join("index.html")).unwrap();
+    assert!(index.contains("impl Val for Num"), "{index}");
+    assert!(index.contains("src/lib.html#L"), "{index}");
+    assert!(index.contains("helper.html"), "{index}");
+    assert!(!index.contains("private") && !index.contains("hidden"));
+    assert!(doc_dir.join("helper.html").is_file());
+    let src_html = fs::read_to_string(doc_dir.join("src/lib.html")).unwrap();
+    assert!(src_html.contains("id=\"L1\"") && src_html.contains("import package.helper"));
+
+    let doc_test = run(&root, &["test", "--doc", "--frozen"], 0);
+    assert_eq!(doc_test.stdout, b"1 passed, 0 failed\n");
+
+    // Stale lockfile must be rejected by both `test --frozen` and `doc --frozen`.
+    fs::write(
+        root.join("tep.toml"),
+        "[package]\nname = 'docs_pkg'\nversion = '0.2.0'\nedition = '1'\n",
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&run(&root, &["test", "--frozen"], 3).stderr).contains("P0102")
+    );
+    assert!(String::from_utf8_lossy(&run(&root, &["doc", "--frozen"], 3).stderr).contains("P0102"));
+}
+
+#[test]
+fn workspace_fmt_add_remove_and_doc_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("tep.toml"),
+        "[workspace]\nmembers = ['shared', 'app']\n",
+    )
+    .unwrap();
+    for name in ["shared", "app"] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("tep.toml"),
+            format!("[package]\nname = '{name}'\nversion = '1.0.0'\nedition = '1'\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("shared/src/lib.tep"),
+        "## Return answer.\npub fn answer()->i32:\n    return 42\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/src/main.tep"),
+        "fn main():\n    print(1+2)\n",
+    )
+    .unwrap();
+
+    // `fmt` works across the workspace without creating `tep.lock`.
+    run(root, &["fmt"], 0);
+    assert!(
+        fs::read_to_string(root.join("app/src/main.tep"))
+            .unwrap()
+            .contains("1 + 2")
+    );
+    assert!(!root.join("tep.lock").exists());
+    assert!(!root.join("shared/tep.lock").exists());
+    assert!(!root.join("app/tep.lock").exists());
+
+    // `add` without `-p` fails with exit code 3 in a workspace.
+    run(root, &["add", "common", "--path", "shared"], 3);
+    run(root, &["add", "common", "--path", "shared", "-p", "app"], 0);
+    run(root, &["remove", "common", "-p", "app"], 0);
+
+    // Workspace `doc` produces a top-level index linking member docs.
+    run(root, &["doc"], 0);
+    let ws_index = fs::read_to_string(root.join("build/doc/index.html")).unwrap();
+    assert!(ws_index.contains("../app/doc/index.html"), "{ws_index}");
+    assert!(ws_index.contains("../shared/doc/index.html"), "{ws_index}");
+}
+
+#[test]
+fn incremental_cache_hits_and_cleans_preserving_user_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    run(d, &["new", "cached"], 0);
+    let app = d.join("cached");
+    run(&app, &["build", "--verbose"], 0);
+    let inc = app
+        .join("build")
+        .join(tep_llvm::HOST)
+        .join("dev/incremental");
+    assert!(inc.is_dir());
+    let json_files: Vec<_> = fs::read_dir(&inc)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|s| s == "json"))
+        .collect();
+    assert_eq!(json_files.len(), 1);
+    let repeat = run(&app, &["build", "--verbose"], 0);
+    assert!(String::from_utf8_lossy(&repeat.stderr).contains("Fresh"));
+    fs::write(app.join("build/user-file"), "keep").unwrap();
+    run(&app, &["clean"], 0);
+    assert!(!json_files[0].exists());
+    assert!(app.join("build/user-file").is_file());
+}

@@ -43,23 +43,136 @@ impl Machine<'_> {
                 format!("interpreting hosted operation {symbol}"),
             ));
         }
+        let need_arg = |i: usize| -> DResult<Local> {
+            args.get(i)
+                .copied()
+                .ok_or_else(|| failure(span, "invalid builtin argument count"))
+        };
         let arg = |i: usize| f.at(args[i]);
-        let ty = f.body.ty(args[0]);
-        let value = |i| self.scalar(arg(i), span);
-        let number = |i| self.get(&arg(i), span)?.number(span);
+        let ty = if let Some(&first) = args.first() {
+            &f.body
+                .locals
+                .get(first)
+                .ok_or_else(|| failure(span, "invalid local index"))?
+                .ty
+        } else {
+            &Ty::Unit
+        };
+        let value = |vm: &Machine<'_>, i: usize| -> DResult<Constant> {
+            Ok(vm.scalar(arg(i), span)?.clone())
+        };
+        let number = |vm: &Machine<'_>, i: usize| vm.get(&arg(i), span)?.number(span);
         let unsupported = || Diagnostic::unsupported(span, format!("interpreting {op:?}"));
         let unit = V::Scalar(C::Unit);
         Ok(match op {
+            Builtin::PtrNull => V::Scalar(C::Int(0)),
+            Builtin::IsNull => {
+                need_arg(0)?;
+                match self.get(&arg(0), span)? {
+                    V::Scalar(C::Int(0)) => V::Scalar(C::Bool(true)),
+                    V::Scalar(C::Int(_)) => V::Scalar(C::Bool(false)),
+                    _ => return Err(unsupported()),
+                }
+            }
+            Builtin::IoErrorCode => {
+                need_arg(0)?;
+                match value(self, 0)? {
+                    C::Int(n) => V::Scalar(C::Int(n as i32 as u32 as u128)),
+                    _ => return Err(failure(span, "expected IoError")),
+                }
+            }
+            Builtin::IoErrorIs(kind) => {
+                need_arg(0)?;
+                let C::Int(n) = value(self, 0)? else {
+                    return Err(failure(span, "expected IoError"));
+                };
+                let code = n as i32;
+                let matched = match *kind {
+                    "not_found" => code == 2,
+                    "timed_out" => code == 110,
+                    "would_block" => code == 11,
+                    "permission_denied" => code == 13 || code == 1,
+                    "already_exists" => code == 17,
+                    _ => false,
+                };
+                V::Scalar(C::Bool(matched))
+            }
+            Builtin::DecodeUtf8 => {
+                need_arg(0)?;
+                let V::Owner(id) = self.read(&arg(0), ty, span)? else {
+                    return Err(failure(span, "expected byte vector owner"));
+                };
+                let mut bytes = Vec::new();
+                if let Some(V::Fields(xs)) = self.memory.get(&id) {
+                    for x in xs {
+                        bytes.push(x.number(span)? as u8);
+                    }
+                } else {
+                    return Err(failure(span, "invalid byte vector"));
+                }
+                self.revoke_root_loans(id, span)?;
+                self.free_root(id);
+                self.output.frees += 1;
+                match String::from_utf8(bytes) {
+                    Ok(s) => V::variant(0, vec![self.owned(V::Scalar(C::Text(s)))]),
+                    Err(_) => V::variant(
+                        1,
+                        vec![self.owned(V::Scalar(C::Text("invalid UTF-8".into())))],
+                    ),
+                }
+            }
+            Builtin::VecIntoIterNew => {
+                need_arg(0)?;
+                let V::Owner(id) = self.read(&arg(0), ty, span)? else {
+                    return Err(failure(span, "expected vector owner"));
+                };
+                let len = match self.memory.get(&id) {
+                    Some(V::Fields(xs)) => xs.len(),
+                    _ => return Err(failure(span, "invalid vector")),
+                };
+                let cap = *self.capacity.get(&id).unwrap_or(&len);
+                V::VecIntoIter(id, 0, len, cap)
+            }
+            Builtin::VecIntoIterNext | Builtin::VecIntoIterNextBack => {
+                need_arg(0)?;
+                let at = self.follow(arg(0), span)?;
+                self.access(&at, true, None, span)?;
+                let V::VecIntoIter(id, start, end, cap) = *self.get(&at, span)? else {
+                    return Err(failure(span, "expected VecIntoIter"));
+                };
+                if start >= end {
+                    return Ok(V::variant(0, vec![]));
+                }
+                let (item_idx, next_start, next_end) = if *op == Builtin::VecIntoIterNext {
+                    (start, start + 1, end)
+                } else {
+                    (end - 1, start, end - 1)
+                };
+                let Ty::Adt(_, elems) = out else {
+                    return Err(failure(span, "expected Option output"));
+                };
+                let item = self.take_element(&Address::new(id).field(item_idx), &elems[0], span)?;
+                *self.slot(&at, span)? = V::VecIntoIter(id, next_start, next_end, cap);
+                V::variant(1, vec![item])
+            }
+            Builtin::VecIntoIterLen => {
+                need_arg(0)?;
+                let at = self.follow(arg(0), span)?;
+                let V::VecIntoIter(_, start, end, _) = *self.get(&at, span)? else {
+                    return Err(failure(span, "expected VecIntoIter"));
+                };
+                V::Scalar(C::Int(end.saturating_sub(start) as u128))
+            }
             Builtin::ParseFloat => match self.text(arg(0), span)?.parse::<f64>() {
                 Ok(n) if n.is_finite() => V::variant(1, vec![V::Scalar(C::Float(n))]),
                 _ => V::variant(0, vec![]),
             },
             Builtin::Math(op) => {
-                let C::Float(x) = *value(0)? else {
+                let C::Float(x) = value(self, 0)? else {
                     return Err(unsupported());
                 };
-                let y = || match value(1)? {
-                    C::Float(y) => Ok(*y),
+                let y = || match value(self, 1)? {
+                    C::Float(y) => Ok(y),
                     _ => Err(unsupported()),
                 };
                 V::Scalar(C::Float(match op.as_str() {
@@ -85,12 +198,22 @@ impl Machine<'_> {
                     "asin" => x.asin(),
                     "acos" => x.acos(),
                     "atan" => x.atan(),
+                    "sinh" => x.sinh(),
+                    "cosh" => x.cosh(),
+                    "tanh" => x.tanh(),
+                    "asinh" => x.asinh(),
+                    "acosh" => x.acosh(),
+                    "atanh" => x.atanh(),
+                    "exp2" => x.exp2(),
+                    "expm1" => x.exp_m1(),
+                    "log1p" => x.ln_1p(),
+                    "copysign" => x.copysign(y()?),
                     _ => return Err(unsupported()),
                 }))
             }
             Builtin::Drop => unit, // drop elaboration emitted the Destroy first
             Builtin::Assert => {
-                if value(0)? != &C::Bool(true) {
+                if value(self, 0)? != C::Bool(true) {
                     return Err(failure(span, "assertion failed"));
                 }
                 unit
@@ -113,15 +236,29 @@ impl Machine<'_> {
                 unit
             }
             Builtin::Replace | Builtin::Swap => {
+                need_arg(0)?;
+                need_arg(1)?;
                 let V::Ref(at) = self.get(&arg(0), span)?.clone() else {
                     return Err(failure(span, "expected a reference"));
                 };
                 self.access(&at, true, None, span)?;
+                if !self.get(&at, span)?.initialized() {
+                    return Err(failure(span, "read of moved or uninitialized storage"));
+                }
                 let (source, other) = if *op == Builtin::Swap {
                     let V::Ref(b) = self.get(&arg(1), span)?.clone() else {
                         return Err(failure(span, "expected a reference"));
                     };
                     self.access(&b, true, None, span)?;
+                    if !self.get(&b, span)?.initialized() {
+                        return Err(failure(span, "read of moved or uninitialized storage"));
+                    }
+                    if at.root == b.root
+                        && (at.path.starts_with(&b.path) || b.path.starts_with(&at.path))
+                    {
+                        return Err(failure(span, "access conflicts with an active loan")
+                            .label(span, "swap operands alias"));
+                    }
                     (std::mem::replace(self.slot(&b, span)?, V::Empty), Some(b))
                 } else {
                     (self.read(&arg(1), f.body.ty(args[1]), span)?, None)
@@ -144,7 +281,7 @@ impl Machine<'_> {
                 } else {
                     V::Fields(vec![])
                 };
-                let cap = number(0)?;
+                let cap = number(self, 0)?;
                 let stride = self
                     .program
                     .world
@@ -176,7 +313,7 @@ impl Machine<'_> {
                     .world
                     .layout(buffer.sequence_item().unwrap_or(&Ty::U8), span)?
                     .size as usize;
-                let ok = self.grow(&at, number(1)?, stride, span)?;
+                let ok = self.grow(&at, number(self, 1)?, stride, span)?;
                 if !*fallible && !ok {
                     return Err(failure(span, "allocation failed"));
                 }
@@ -207,7 +344,7 @@ impl Machine<'_> {
                 self.access(&at, true, None, span)?;
                 let len = self.sequence(at.clone(), span)?.2;
                 let index = if *op == Builtin::Insert {
-                    number(1)?
+                    number(self, 1)?
                 } else {
                     len
                 };
@@ -266,14 +403,14 @@ impl Machine<'_> {
                     .cursors
                     .get(&at.root)
                     .ok_or_else(|| failure(span, "expected vector cursor"))?;
-                let item = self.read(&at.clone().field(index), out, span)?;
+                let item = self.take_element(&at.clone().field(index), out, span)?;
                 self.cursors.insert(at.root, index + 1);
                 item
             }
             Builtin::Remove(_) | Builtin::Pop => {
                 let at = self.follow(arg(0), span)?;
                 self.access(&at, true, None, span)?;
-                let index = if args.len() > 1 { number(1)? } else { 0 };
+                let index = if args.len() > 1 { number(self, 1)? } else { 0 };
                 let V::Fields(values) = self.slot(&at, span)? else {
                     return Err(failure(span, "invalid vector"));
                 };
@@ -291,26 +428,20 @@ impl Machine<'_> {
                 }
             }
             Builtin::Split => {
-                let pivot = number(1)?;
+                let pivot = number(self, 1)?;
                 let (base, start, len) = self.sequence(arg(0), span)?;
                 if pivot > len {
                     return Err(failure(span, "slice split out of bounds"));
                 }
+                let left = self.loan(base.clone(), true, Some(start..start + pivot), span)?;
+                let right = self.loan(base, true, Some(start + pivot..start + len), span)?;
                 V::Fields(vec![
-                    V::Slice(
-                        self.loan(base.clone(), true, Some(start..start + pivot), span)?,
-                        start,
-                        pivot,
-                    ),
-                    V::Slice(
-                        self.loan(base, true, Some(start + pivot..start + len), span)?,
-                        start + pivot,
-                        len - pivot,
-                    ),
+                    V::Slice(left, start, pivot),
+                    V::Slice(right, start + pivot, len - pivot),
                 ])
             }
             Builtin::Get | Builtin::GetRange => {
-                let lo = number(1)?;
+                let lo = number(self, 1)?;
                 let (base, start, n) = self.sequence(arg(0), span)?;
                 let exclusive = matches!(ty, Ty::Ref(true, _));
                 let result = if *op == Builtin::Get {
@@ -328,7 +459,7 @@ impl Machine<'_> {
                         None
                     }
                 } else {
-                    let hi = number(2)?;
+                    let hi = number(self, 2)?;
                     if *ty == Ty::text() {
                         let text = self.text(arg(0), span)?.get(lo..hi).map(str::to_owned);
                         text.map(|s| self.text_view(arg(0), s, span)).transpose()?
@@ -355,20 +486,23 @@ impl Machine<'_> {
                     "rem" => "%",
                     _ => return Err(unsupported()),
                 };
-                match eval::binary(ty, 64, operator, value(0)?, value(1)?) {
+                let lhs = value(self, 0)?;
+                let rhs = value(self, 1)?;
+                match eval::binary(ty, 64, operator, &lhs, &rhs) {
                     Ok(v) => V::variant(1, vec![V::Scalar(v)]),
                     Err("integer overflow" | "division by zero") => V::variant(0, vec![]),
                     Err(msg) => return Err(failure(span, msg)),
                 }
             }
             Builtin::Wrapping(operation) | Builtin::Saturating(operation) => {
-                let (Ty::Int(n), C::Int(a), C::Int(b)) = (ty, value(0)?, value(1)?) else {
+                let (Ty::Int(n), C::Int(a), C::Int(b)) = (ty, value(self, 0)?, value(self, 1)?)
+                else {
                     return Err(unsupported());
                 };
                 let (sign, raw) = match operation.as_str() {
-                    "add" => ("+", a.wrapping_add(*b)),
-                    "sub" => ("-", a.wrapping_sub(*b)),
-                    "mul" => ("*", a.wrapping_mul(*b)),
+                    "add" => ("+", a.wrapping_add(b)),
+                    "sub" => ("-", a.wrapping_sub(b)),
+                    "mul" => ("*", a.wrapping_mul(b)),
                     _ => return Err(unsupported()),
                 };
                 let bits = raw & n.mask(64);
@@ -385,7 +519,7 @@ impl Machine<'_> {
                     (*n).max(64)
                 };
                 let saturate = matches!(op, Builtin::Saturating(_))
-                    && eval::integer(*n, 64, sign, *a, *b).is_err();
+                    && eval::integer(*n, 64, sign, a, b).is_err();
                 V::Scalar(C::Int(if saturate { limit } else { bits }))
             }
             Builtin::Trim => {
@@ -397,7 +531,7 @@ impl Machine<'_> {
             }
             Builtin::NextChar | Builtin::NextLine => {
                 let text = self.text(arg(0), span)?;
-                let pos = number(1)?;
+                let pos = number(self, 1)?;
                 let rest = text
                     .get(pos..)
                     .ok_or_else(|| failure(span, "invalid UTF-8 position"))?;
@@ -423,17 +557,17 @@ impl Machine<'_> {
                 }
             }
             Builtin::TryFrom => {
-                let (Ty::Int(a), Ty::Adt(_, ts), C::Int(x)) = (ty, out, value(0)?) else {
+                let (Ty::Int(a), Ty::Adt(_, ts), C::Int(x)) = (ty, out, value(self, 0)?) else {
                     return Err(unsupported());
                 };
                 let Ty::Int(b) = ts[0] else {
                     return Err(unsupported());
                 };
-                let negative = a.signed && a.as_signed(*x, 64) < 0;
+                let negative = a.signed && a.as_signed(x, 64) < 0;
                 let bits = if negative {
-                    a.as_signed(*x, 64) as u128
+                    a.as_signed(x, 64) as u128
                 } else {
-                    *x
+                    x
                 };
                 let fits = if negative {
                     b.signed && (bits as i128).unsigned_abs() <= b.min_bits(64)
@@ -447,7 +581,7 @@ impl Machine<'_> {
                 }
             }
             Builtin::TruncI32 | Builtin::ScalarFromU32 => {
-                let converted = match *value(0)? {
+                let converted = match value(self, 0)? {
                     C::Float(n) if n.trunc() >= i32::MIN as f64 && n.trunc() <= i32::MAX as f64 => {
                         Some(C::Int(n as i32 as u32 as u128))
                     }
@@ -460,28 +594,28 @@ impl Machine<'_> {
                     None => V::variant(0, vec![]),
                 }
             }
-            Builtin::Bits => V::Scalar(match (ty, out, value(0)?.clone()) {
+            Builtin::Bits => V::Scalar(match (ty, out, value(self, 0)?) {
                 (Ty::Float(32), _, C::Float(x)) => C::Int((x as f32).to_bits() as u128),
                 (Ty::Float(64), _, C::Float(x)) => C::Int(x.to_bits() as u128),
                 (_, Ty::Float(32), C::Int(x)) => C::Float(f32::from_bits(x as u32) as f64),
                 (_, Ty::Float(64), C::Int(x)) => C::Float(f64::from_bits(x as u64)),
                 _ => return Err(unsupported()),
             }),
-            Builtin::Convert => match (ty, out, value(0)?) {
+            Builtin::Convert => match (ty, out, value(self, 0)?) {
                 (Ty::Int(a), Ty::Int(b), C::Int(n)) => {
                     let x = if a.signed {
-                        a.as_signed(*n, 64) as u128
+                        a.as_signed(n, 64) as u128
                     } else {
-                        *n
+                        n
                     };
                     V::Scalar(C::Int(x & b.mask(64)))
                 }
                 (Ty::Int(a), Ty::Float(64), C::Int(n)) => V::Scalar(C::Float(if a.signed {
-                    a.as_signed(*n, 64) as f64
+                    a.as_signed(n, 64) as f64
                 } else {
-                    *n as f64
+                    n as f64
                 })),
-                (Ty::Float(_), Ty::Float(64), C::Float(n)) => V::Scalar(C::Float(*n)),
+                (Ty::Float(_), Ty::Float(64), C::Float(n)) => V::Scalar(C::Float(n)),
                 _ => return Err(unsupported()),
             },
             _ => return Err(unsupported()),

@@ -66,7 +66,18 @@ impl World {
             .is_some_and(|(d, _)| d.repr.as_deref() == Some("C"))
     }
     fn compatible(&self, t: &Ty) -> bool {
-        scalar(t) || matches!(t,Ty::Raw(_,inner) if scalar(inner) || self.c_record(inner))
+        scalar(t) || self.compatible_ptr(t, 16)
+    }
+    fn compatible_ptr(&self, t: &Ty, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match t {
+            Ty::Raw(_, inner) => {
+                scalar(inner) || self.c_record(inner) || self.compatible_ptr(inner, depth - 1)
+            }
+            _ => false,
+        }
     }
     pub(crate) fn validate_records(&self) -> DResult<()> {
         for (name, d) in &self.defs {
@@ -236,14 +247,12 @@ impl World {
             }
             for m in &self.defs[&name].fields {
                 let mut ty = &m.ty;
-                while let Ty::Array(t, _) = ty {
+                while let Ty::Array(t, _) | Ty::Raw(_, t) = ty {
                     ty = t
                 }
-                if let Ty::Raw(_, inner) = ty
-                    && self.c_record(inner)
-                {
+                if self.c_record(ty) {
                     let before = seen.len();
-                    self.emit_record(inner, &mut seen, &mut text);
+                    self.emit_record(ty, &mut seen, &mut text);
                     if seen.len() > before {
                         pending.extend(seen.difference(&expanded).cloned());
                     }
@@ -300,7 +309,16 @@ fn spelling(ty: &Ty) -> String {
                 format!("struct {n}")
             }
         }
-        Ty::Raw(m, t) => format!("{}{} *", if *m { "" } else { "const " }, spelling(t)),
+        Ty::Raw(m, t) => match t.as_ref() {
+            Ty::Raw(..) => {
+                if *m {
+                    format!("{}*", spelling(t))
+                } else {
+                    format!("{} const *", spelling(t))
+                }
+            }
+            _ => format!("{}{} *", if *m { "" } else { "const " }, spelling(t)),
+        },
         _ => unreachable!("validated C header type"),
     }
 }

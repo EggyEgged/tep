@@ -1,5 +1,5 @@
 error[E0320] missing case 'None' for Option[u16]
-  --> M01.tep:3:5
+    --> M01.tep:3:5
   3 |     match port:
     |     ^^^^^
  help: add 'case None:' and handle this value

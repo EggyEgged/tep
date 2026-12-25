@@ -1,9 +1,9 @@
 //! Forward, path-sensitive initialization and loan provenance over the same CFG as codegen.
 //! Each join unions *missing* paths (intersection of definite initialization), and unions
 //! possible origins. Backward liveness limits conflicts to loans with a possible future use.
-pub(crate) mod live;
+mod live;
 mod state;
-use crate::{World, mir::*, types::Ty};
+use crate::{World, mir::*, resolve::DEREF_STEP, types::Ty};
 use live::Live;
 use state::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -70,11 +70,8 @@ pub(crate) fn verify_signature(
                 let valid = match &origin.target.root {
                     Root::Static => true,
                     Root::Input(_, life) => {
-                        !sig.result_life.is_empty()
-                            && sig.result_life.iter().all(|(path, expected)| {
-                                !related(path, &origin.stored) || life == expected
-                            })
-                            && sig.result_life.keys().any(|p| related(p, &origin.stored))
+                        let matches = match_regions(&sig.result_life, &origin.stored);
+                        !matches.is_empty() && matches.iter().all(|(_, expected)| life == *expected)
                     }
                     Root::Owner(_) | Root::Raw => false,
                 };
@@ -107,20 +104,76 @@ pub(crate) fn verify_signature(
 fn related(a: &[usize], b: &[usize]) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
-fn fields(p: &Place) -> Vec<usize> {
-    p.path
+/// Longest-prefix region match; falls back to covered descendants when `stored` is coarser.
+fn match_regions<'a>(
+    regions: &'a crate::resolve::Regions,
+    stored: &[usize],
+) -> Vec<(&'a Vec<usize>, &'a String)> {
+    if let Some(best) = regions
         .iter()
-        .take_while(|p| !matches!(p, Projection::Deref))
-        .map(|p| match p {
-            Projection::Field(i) | Projection::Variant(i) => *i,
-            _ => usize::MAX,
-        })
+        .filter(|(k, _)| stored.starts_with(k))
+        .max_by_key(|(k, _)| k.len())
+    {
+        return vec![best];
+    }
+    regions
+        .iter()
+        .filter(|(k, _)| k.starts_with(stored))
         .collect()
+}
+fn has_non_box_deref(world: &World, body: &Body, p: &Place) -> bool {
+    let mut ty = body.ty(p.base).clone();
+    for proj in &p.path {
+        if matches!(proj, Projection::Deref) && !ty.is_adt("Box") {
+            return true;
+        }
+        ty = world.projection_ty(&ty, proj);
+    }
+    false
+}
+fn non_box_deref_count(world: &World, body: &Body, p: &Place) -> usize {
+    let mut ty = body.ty(p.base).clone();
+    let mut count = 0;
+    for proj in &p.path {
+        if matches!(proj, Projection::Deref) && !ty.is_adt("Box") {
+            count += 1;
+        }
+        ty = world.projection_ty(&ty, proj);
+    }
+    count
+}
+fn origin_path(world: &World, body: &Body, p: &Place) -> Vec<usize> {
+    let mut ty = body.ty(p.base).clone();
+    let mut out = vec![];
+    for proj in &p.path {
+        match proj {
+            Projection::Deref if ty.is_adt("Box") => out.push(DEREF_STEP),
+            Projection::Deref => break,
+            Projection::Field(i) | Projection::Variant(i) => out.push(*i),
+            Projection::Index(_) => out.push(usize::MAX),
+        }
+        ty = world.projection_ty(&ty, proj);
+    }
+    out
 }
 fn project(origins: &Origins, path: &[usize]) -> Origins {
     origins
         .iter()
         .filter(|o| related(&o.stored, path))
+        .cloned()
+        .map(|mut o| {
+            o.stored.drain(..path.len().min(o.stored.len()));
+            o
+        })
+        .collect()
+}
+/// Select the origin(s) of the reference itself at `path`, excluding nested
+/// references stored behind a further `DEREF_STEP`.
+fn project_deref(origins: &Origins, path: &[usize]) -> Origins {
+    origins
+        .iter()
+        .filter(|o| related(&o.stored, path))
+        .filter(|o| o.stored.get(path.len()) != Some(&DEREF_STEP))
         .cloned()
         .map(|mut o| {
             o.stored.drain(..path.len().min(o.stored.len()));
@@ -150,27 +203,25 @@ impl Point<'_> {
                 Projection::Deref if matches!(ty, Ty::Ref(..)) => {
                     derefs += 1;
                     if derefs > 1 {
-                        // Anchor a shared chain at the outer slot. Reachability
+                        // Anchor a nested chain at the outer slot. Reachability
                         // keeps all of its transitive referents live. Never
-                        // manufacture exclusive authority from the outer loan.
-                        if matches!(ty, Ty::Ref(true, _)) {
-                            return Err(Diagnostic::unsupported(
-                                self.span,
-                                "nested exclusive dereference",
-                            ));
-                        }
+                        // manufacture exclusive authority from a shared outer loan.
+                        let inner_mut = matches!(ty, Ty::Ref(true, _));
                         for (_, origin) in &mut paths {
                             if let Some(o) = origin {
-                                o.mutable = false;
+                                o.mutable = o.mutable && inner_mut;
                             }
                         }
                         ty = self.world.projection_ty(&ty, proj);
                         continue;
                     }
-                    paths = project(&self.state.origins[p.base], &fields(p))
-                        .iter()
-                        .map(|o| (o.target.clone(), Some(o.clone())))
-                        .collect();
+                    paths = project_deref(
+                        &self.state.origins[p.base],
+                        &origin_path(self.world, self.body, p),
+                    )
+                    .iter()
+                    .map(|o| (o.target.clone(), Some(o.clone())))
+                    .collect();
                     if paths.is_empty() {
                         return Err(Diagnostic::new(
                             "E0411",
@@ -396,19 +447,22 @@ impl Point<'_> {
         let take = consume && !self.world.copy(&ty);
         self.access(p, if take { Access::Move } else { Access::Read })?;
         let origins = if self.world.has_ref(&ty) {
-            if p.path.contains(&Projection::Deref) {
+            if has_non_box_deref(self.world, self.body, p) {
                 return Err(Diagnostic::unsupported(
                     self.span,
                     "loading a stored reference through another reference",
                 ));
             }
-            project(&self.state.origins[p.base], &fields(p))
+            project(
+                &self.state.origins[p.base],
+                &origin_path(self.world, self.body, p),
+            )
         } else {
             Origins::new()
         };
         if take {
             self.state.missing.insert(p.clone(), self.span);
-            let path = fields(p);
+            let path = origin_path(self.world, self.body, p);
             self.state.origins[p.base].retain(|o| !o.stored.starts_with(&path));
         }
         Ok(origins)
@@ -434,18 +488,59 @@ impl Point<'_> {
                     "cannot move a payload out of an enum with a destructor",
                 ));
             }
-            // A shared field viewed through a borrowed container is valid for
-            // at most that container loan. Do not extend it to the field's
-            // declared lifetime or infer an exclusive permission from it.
+            // A reference viewed through a borrowed container is valid for at most
+            // that container loan. For a Copy shared reference field (e.g. `&'a T`
+            // inside `&mut RefIter['a, T]`), preserve its explicit stored origin
+            // when tracked separately behind `DEREF_STEP`.
             Rvalue::Read(p)
-                if matches!(ty, Ty::Ref(false, _)) && p.path.contains(&Projection::Deref) =>
+                if matches!(ty, Ty::Ref(false, _))
+                    && has_non_box_deref(self.world, self.body, p) =>
             {
-                origins = self.borrow(dst, p, false)?;
+                let inner_origins =
+                    if non_box_deref_count(self.world, self.body, p) == 1 && p.path.len() >= 2 {
+                        let mut path = vec![];
+                        let mut cur_ty = self.body.ty(p.base).clone();
+                        for proj in &p.path {
+                            match proj {
+                                Projection::Deref => path.push(DEREF_STEP),
+                                Projection::Field(i) | Projection::Variant(i) => path.push(*i),
+                                Projection::Index(_) => path.push(usize::MAX),
+                            }
+                            cur_ty = self.world.projection_ty(&cur_ty, proj);
+                        }
+                        self.state.origins[p.base]
+                            .iter()
+                            .filter(|o| o.stored.starts_with(&path))
+                            .cloned()
+                            .map(|mut o| {
+                                o.stored.drain(..path.len());
+                                o
+                            })
+                            .collect()
+                    } else {
+                        Origins::new()
+                    };
+                if !inner_origins.is_empty() {
+                    self.access(p, Access::Read)?;
+                    origins = inner_origins;
+                } else {
+                    origins = self.borrow(dst, p, false)?;
+                }
+            }
+            Rvalue::Read(p)
+                if matches!(ty, Ty::Ref(true, _))
+                    && has_non_box_deref(self.world, self.body, p)
+                    && non_box_deref_count(self.world, self.body, p) == 1 =>
+            {
+                origins = self.borrow(dst, p, true)?;
             }
             Rvalue::Read(p) => origins = self.read(p, true)?,
             Rvalue::Unpack(p, i) => origins = project(&self.read(p, true)?, &[*i]),
             Rvalue::Object(m, p, _) | Rvalue::Borrow(m, p) | Rvalue::Slice(m, p, _) => {
                 origins = self.borrow(dst, p, *m)?
+            }
+            Rvalue::BoxObject(src, _) => {
+                self.read(&Place::new(*src), true)?;
             }
             Rvalue::View(p) => origins = self.borrow(dst, p, false)?,
             Rvalue::Tag(p) | Rvalue::Len(p) => self.access(p, Access::Read)?,
@@ -483,8 +578,8 @@ impl Point<'_> {
                 let sig = concrete.as_ref().unwrap_or(template);
                 for (index, &arg) in args.iter().enumerate() {
                     let source = self.read(&Place::new(arg), true)?;
-                    for (input, life) in &sig.inputs[index] {
-                        for origin in project(&source, input) {
+                    for origin in &source {
+                        for (input, life) in match_regions(&sig.inputs[index], &origin.stored) {
                             if life == "'static" && origin.target.root != Root::Static {
                                 return Err(Diagnostic::new(
                                     "E0411",
@@ -492,11 +587,50 @@ impl Point<'_> {
                                     "argument requires a static lifetime",
                                 ));
                             }
+                            let tail = if origin.stored.starts_with(input) {
+                                &origin.stored[input.len()..]
+                            } else {
+                                &[]
+                            };
                             for (path, output) in &sig.result_life {
                                 if output == life {
                                     let mut result = origin.clone();
                                     result.stored = path.clone();
+                                    result.stored.extend_from_slice(tail);
                                     origins.insert(result);
+                                }
+                            }
+                        }
+                    }
+                    // When passing `&T` / `&mut T` of a local owner holding stored references
+                    // (e.g. `&mut RefIter['a, T]`), resolve deeper `[DEREF_STEP, ...]` region
+                    // entries through the local owner's stored origins.
+                    for (input, life) in &sig.inputs[index] {
+                        if input.first() != Some(&DEREF_STEP) {
+                            continue;
+                        }
+                        let tail = &input[1..];
+                        for owner in &source {
+                            let Root::Owner(owner_id) = owner.target.root else {
+                                continue;
+                            };
+                            if !owner.target.path.is_empty() {
+                                continue;
+                            }
+                            for elem_origin in project(&self.state.origins[owner_id], tail) {
+                                if life == "'static" && elem_origin.target.root != Root::Static {
+                                    return Err(Diagnostic::new(
+                                        "E0411",
+                                        self.span,
+                                        "argument requires a static lifetime",
+                                    ));
+                                }
+                                for (path, output) in &sig.result_life {
+                                    if output == life {
+                                        let mut result = elem_origin.clone();
+                                        result.stored = path.clone();
+                                        origins.insert(result);
+                                    }
                                 }
                             }
                         }
@@ -560,6 +694,38 @@ impl Point<'_> {
                     }
                 }
             }
+            Rvalue::Builtin(Builtin::BoxNew, args) => {
+                for mut origin in self.read(&Place::new(args[0]), true)? {
+                    origin.stored.insert(0, DEREF_STEP);
+                    origins.insert(origin);
+                }
+            }
+            Rvalue::Builtin(Builtin::VecIntoIterNew, args) => {
+                origins = self.read(&Place::new(args[0]), true)?;
+            }
+            Rvalue::Builtin(Builtin::VecIntoIterNext | Builtin::VecIntoIterNextBack, args) => {
+                let owners = self.read(&Place::new(args[0]), true)?;
+                if self.world.has_ref(ty) {
+                    for owner in owners {
+                        if let Root::Owner(id) = owner.target.root
+                            && owner.target.path.is_empty()
+                            && !self.state.origins[id].is_empty()
+                        {
+                            for mut elem in self.state.origins[id].clone() {
+                                if elem.stored.first() == Some(&usize::MAX) {
+                                    elem.stored.remove(0);
+                                }
+                                elem.stored.splice(..0, [1, 0]);
+                                origins.insert(elem);
+                            }
+                        } else {
+                            let mut clamped = owner;
+                            clamped.stored = vec![1, 0];
+                            origins.insert(clamped);
+                        }
+                    }
+                }
+            }
             Rvalue::Builtin(_, args) => {
                 for &arg in args {
                     for mut origin in self.read(&Place::new(arg), true)? {
@@ -592,7 +758,7 @@ impl Point<'_> {
                 if p.path.is_empty() {
                     self.state.origins[p.base] = origins;
                 } else if self.world.has_ref(&ty) {
-                    if p.path.contains(&Projection::Deref)
+                    if has_non_box_deref(self.world, self.body, p)
                         || p.path.iter().any(|x| matches!(x, Projection::Index(_)))
                     {
                         return Err(Diagnostic::unsupported(
@@ -600,7 +766,7 @@ impl Point<'_> {
                             "storing a reference through an index or indirection",
                         ));
                     }
-                    let path = fields(p);
+                    let path = origin_path(self.world, self.body, p);
                     self.state.origins[p.base].retain(|o| !o.stored.starts_with(&path));
                     self.state.origins[p.base].extend(origins.into_iter().map(|mut o| {
                         o.stored.splice(..0, path.clone());

@@ -1,4 +1,5 @@
 mod artifact;
+mod cache;
 mod doc;
 mod harness;
 mod lsp;
@@ -53,12 +54,16 @@ enum Action {
         path: PathBuf,
         #[arg(long)]
         requirement: Option<String>,
+        #[arg(short = 'p', long)]
+        package: Option<String>,
         #[arg(long)]
         manifest_path: Option<PathBuf>,
     },
     /// Remove a direct dependency and refresh the lockfile.
     Remove {
         name: String,
+        #[arg(short = 'p', long)]
+        package: Option<String>,
         #[arg(long)]
         manifest_path: Option<PathBuf>,
     },
@@ -70,7 +75,7 @@ enum Action {
     Update(Project),
     /// Remove only unchanged, receipted build products.
     Clean(Project),
-    /// Run inline and integration tests in isolated processes.
+    /// Run inline, integration, or documentation tests in isolated processes.
     Test {
         #[command(flatten)]
         common: Common,
@@ -78,6 +83,9 @@ enum Action {
         filter: Option<String>,
         #[arg(long)]
         no_run: bool,
+        /// Compile and run ```tep examples from documentation comments.
+        #[arg(long)]
+        doc: bool,
     },
     /// Check code and report non-fatal diagnostics.
     Lint {
@@ -94,6 +102,11 @@ enum Action {
         file: Option<PathBuf>,
         #[arg(long)]
         check: bool,
+        /// Select a single member of a virtual workspace.
+        #[arg(short = 'p', long)]
+        package: Option<String>,
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
         /// Preferred width for breaking argument lists.
         #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u16).range(32..=512))]
         width: u16,
@@ -263,10 +276,24 @@ fn execute(mut action: Action) -> Result<i32> {
         {
             bail!("select one workspace member with --package NAME");
         }
+        let ws_doc_index =
+            if matches!(action, Action::Doc { out_dir: None, .. }) && members.len() > 1 {
+                Some(package::discover(
+                    action.project_mut().unwrap().manifest_path.as_deref(),
+                )?)
+            } else {
+                None
+            };
         let mut status = 0;
         for member in members {
             *action.project_mut().unwrap() = member;
             status = status.max(execute_one(action.clone())?);
+        }
+        if status == 0
+            && let Some(ws_root) = ws_doc_index
+        {
+            let member_list = package::workspace_roots(Some(&ws_root.join("tep.toml")), None)?;
+            doc::render_workspace_index(&ws_root, &member_list)?;
         }
         return Ok(status);
     }
@@ -274,6 +301,7 @@ fn execute(mut action: Action) -> Result<i32> {
 }
 
 fn execute_one(action: Action) -> Result<i32> {
+    let is_lint = matches!(action, Action::Lint { .. });
     let deny = matches!(
         action,
         Action::Lint {
@@ -297,10 +325,13 @@ fn execute_one(action: Action) -> Result<i32> {
             name,
             path,
             requirement,
+            package,
             manifest_path,
         } => {
+            let target_manifest =
+                package::resolve_edit_manifest(manifest_path.as_deref(), package.as_deref())?;
             package::edit(
-                manifest_path.as_deref(),
+                target_manifest.as_deref(),
                 &name,
                 Some((&path, requirement.as_deref())),
             )?;
@@ -308,9 +339,12 @@ fn execute_one(action: Action) -> Result<i32> {
         }
         Action::Remove {
             name,
+            package,
             manifest_path,
         } => {
-            package::edit(manifest_path.as_deref(), &name, None)?;
+            let target_manifest =
+                package::resolve_edit_manifest(manifest_path.as_deref(), package.as_deref())?;
+            package::edit(target_manifest.as_deref(), &name, None)?;
             return Ok(0);
         }
         Action::Doc { common, out_dir } => return doc::generate(&common, out_dir),
@@ -332,23 +366,37 @@ fn execute_one(action: Action) -> Result<i32> {
             common,
             filter,
             no_run,
-        } => return harness::test(&common, filter.as_deref(), no_run),
+            doc,
+        } => return harness::test(&common, filter.as_deref(), no_run, doc),
         Action::Lint { common, .. } => (common, None, None, None, None, true),
         Action::Fmt {
             file: Some(file),
             check,
+            package,
+            manifest_path,
             width,
-        } => return format_file(&file, check, width),
+        } => {
+            if package.is_some() || manifest_path.is_some() {
+                eprintln!("error: manifest and package options require project mode");
+                return Ok(2);
+            }
+            return format_file(&file, check, width);
+        }
         Action::Fmt {
             file: None,
             check,
+            package,
+            manifest_path,
             width,
         } => {
-            let g = Graph::resolve(None, false)?;
+            let roots = package::workspace_roots(manifest_path.as_deref(), package.as_deref())?;
             let mut status = 0;
-            for sub in ["src", "tests"] {
-                for f in harness::files(&g.root.join(sub))? {
-                    status = status.max(format_file(&f, check, width)?)
+            for (_, root) in roots {
+                let g = Graph::inspect(&root)?;
+                for sub in ["src", "tests"] {
+                    for f in harness::files(&g.root.join(sub))? {
+                        status = status.max(format_file(&f, check, width)?)
+                    }
                 }
             }
             return Ok(status);
@@ -357,10 +405,10 @@ fn execute_one(action: Action) -> Result<i32> {
         Action::Version { verbose } => {
             println!("tep {}", env!("CARGO_PKG_VERSION"));
             if verbose {
-                let info = tep_llvm::clang().arg("--version").output()?;
+                let info = artifact::clang_version()?;
                 println!(
                     "edition 1\nhost {HOST}\nbackend {}",
-                    String::from_utf8_lossy(&info.stdout)
+                    String::from_utf8_lossy(info)
                         .lines()
                         .next()
                         .unwrap_or("unknown")
@@ -428,6 +476,7 @@ fn execute_one(action: Action) -> Result<i32> {
             interpret,
             deny,
             missing_docs,
+            is_lint,
         };
         let code = plan.process(&file)?;
         if code != 0 {
@@ -447,6 +496,7 @@ struct BuildPlan<'a> {
     interpret: bool,
     deny: bool,
     missing_docs: bool,
+    is_lint: bool,
 }
 impl BuildPlan<'_> {
     fn process(self, file: &Path) -> Result<i32> {
@@ -461,7 +511,82 @@ impl BuildPlan<'_> {
             interpret,
             deny,
             missing_docs,
+            is_lint,
         } = self;
+        // Pre-frontend incremental cache check for project builds that write an artifact file.
+        let planned_exec = graph.is_some_and(|g| file == g.root.join("src/main.tep"))
+            && !common.lib
+            && !matches!(emit, Some(Emit::Header | Emit::Staticlib | Emit::Cdylib));
+        let planned_is_lib = !planned_exec;
+        let planned_emit = emit.or_else(|| {
+            if planned_is_lib {
+                graph.and_then(|g| match g.node().kind.as_str() {
+                    "staticlib" => Some(Emit::Staticlib),
+                    "cdylib" => Some(Emit::Cdylib),
+                    _ => None,
+                })
+            } else {
+                None
+            }
+        });
+        let planned_kind = match planned_emit {
+            Some(Emit::Obj) => Artifact::Object,
+            Some(Emit::Staticlib) => Artifact::Static,
+            Some(Emit::Cdylib) => Artifact::Shared,
+            None if planned_is_lib => Artifact::Object,
+            Some(Emit::Asm) => Artifact::Assembly,
+            _ => Artifact::Executable,
+        };
+        let planned_path = graph.map(|g| {
+            let dir = common
+                .project
+                .build_root(g)
+                .join(HOST)
+                .join(common.profile())
+                .join(if planned_is_lib { "lib" } else { "bin" });
+            let mut p = out_dir.unwrap_or(&dir).join(&g.node().name);
+            if let Some(ext) = match planned_emit {
+                Some(Emit::Obj) => Some("o"),
+                Some(Emit::Staticlib) => Some("a"),
+                Some(Emit::Cdylib) => Some("so"),
+                Some(Emit::Header) => Some("h"),
+                None if planned_is_lib => Some("o"),
+                Some(Emit::Asm) => Some("s"),
+                Some(Emit::Ir) => Some("ll"),
+                _ => None,
+            } {
+                p.as_mut_os_string().push(format!(".{ext}"));
+            }
+            output.clone().unwrap_or(p)
+        });
+        let cache_eligible = !check_only
+            && !interpret
+            && run.is_none()
+            && !deny
+            && !missing_docs
+            && !is_lint
+            && !matches!(
+                planned_emit,
+                Some(Emit::Tokens | Emit::Ast | Emit::Typed | Emit::Mir)
+            )
+            && !(matches!(planned_emit, Some(Emit::Ir | Emit::Header))
+                && output.is_none()
+                && out_dir.is_none());
+        let cache_key = if cache_eligible
+            && let (Some(g), Some(p)) = (graph, planned_path.as_deref())
+            && p != file
+        {
+            let ck = cache::CacheKey::compute(common, g, file, p, planned_emit, planned_exec)?;
+            if ck.try_hit(p, planned_kind, common)? {
+                if common.verbose {
+                    eprintln!("Fresh {}", p.display());
+                }
+                return Ok(0);
+            }
+            Some(ck)
+        } else {
+            None
+        };
         if matches!(emit, Some(Emit::Tokens | Emit::Ast)) {
             let mut db = Sources::default();
             let bytes =
@@ -526,6 +651,7 @@ impl BuildPlan<'_> {
             }
         });
         let module = unit.module;
+        let check_config = config.clone();
         let mut program = match check(module, config) {
             Ok(program) => program,
             Err(errors) => {
@@ -535,8 +661,14 @@ impl BuildPlan<'_> {
                 return Ok(1);
             }
         };
-        if missing_docs {
-            program.warnings.extend(doc::missing(&db[0]));
+        if is_lint || missing_docs {
+            program.warnings.extend(doc::lint(
+                &db,
+                &check_config,
+                &program,
+                missing_docs,
+                is_lint,
+            ));
         }
         for d in &program.warnings {
             common.diagnostic(&db, d)
@@ -656,13 +788,28 @@ impl BuildPlan<'_> {
                 tep_llvm::compile_linked(&ir, temp, kind, common.profile(), &libs, hosted)
             }
         })?;
+        let mut header_record = None;
         if matches!(kind, Artifact::Static | Artifact::Shared) {
             let header = program.world.header();
-            let key = artifact::key(&header, common.profile(), Some(Emit::Header))?;
+            let hkey = artifact::key(&header, common.profile(), Some(Emit::Header))?;
             let h = path.with_extension("h");
             if h != path {
-                artifact::build(&h, &key, |temp| Ok(fs::write(temp, header)?))?;
+                artifact::build(&h, &hkey, |temp| Ok(fs::write(temp, header)?))?;
+                header_record = Some((h, hkey));
             }
+        }
+        if let Some(ck) = &cache_key {
+            let header_ref = header_record
+                .as_ref()
+                .map(|(p, k)| (p.as_path(), k.as_str()));
+            ck.store(
+                &key,
+                header_ref,
+                &libs,
+                &db,
+                &check_config,
+                &program.warnings,
+            )?;
         }
         if common.verbose {
             eprintln!(

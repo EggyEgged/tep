@@ -45,7 +45,17 @@ impl World {
                 offsets: vec![0, 8],
             },
             Ty::Raw(..) | Ty::Ref(..) | Ty::Fn(..) => Layout::scalar(8),
+            Ty::Adt(n, args) if n == "Box" && matches!(args.first(), Some(Ty::Dyn(_))) => Layout {
+                size: 16,
+                align: 8,
+                offsets: vec![0, 8],
+            },
             Ty::Adt(n, _) if n == "Box" => Layout::scalar(8),
+            Ty::Adt(n, _) if n == "VecIntoIter" => Layout {
+                size: 32,
+                align: 8,
+                offsets: vec![0, 8, 16, 24],
+            },
             Ty::Adt(n, _) if n == "IoError" => Layout::scalar(4),
             Ty::Adt(..) if ty.is_buffer() => Layout {
                 size: 24,

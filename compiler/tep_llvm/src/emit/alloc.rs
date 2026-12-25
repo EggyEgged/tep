@@ -15,7 +15,7 @@ impl Emitter<'_> {
         let bad = self.reg(format!("icmp eq i32 {ok}, 0"));
         self.guard(&bad, span, "allocation failed");
     }
-    fn buffer(&mut self, t: &Ty, cap: &str, span: Span) -> String {
+    pub(super) fn buffer(&mut self, t: &Ty, cap: &str, span: Span) -> String {
         let stride = self.stride(t.sequence_item().unwrap_or(&Ty::U8));
         let slot = self.scratch(&self.ty(t));
         self.declare("i32 @tep_rt_buffer(ptr, i64, i64)");
@@ -25,7 +25,7 @@ impl Emitter<'_> {
         self.alloc_check(&ok, span);
         slot
     }
-    fn append(&mut self, slot: &str, source: &str, len: &str, stride: &str, span: Span) {
+    pub(super) fn append(&mut self, slot: &str, source: &str, len: &str, stride: &str, span: Span) {
         self.declare("i32 @tep_rt_append(ptr, ptr, i64, i64)");
         let ok = self.reg(format!(
             "call i32 @tep_rt_append(ptr {slot}, ptr {source}, i64 {len}, i64 {stride})"
@@ -156,6 +156,63 @@ impl Emitter<'_> {
                     self.ty(&Ty::string())
                 ));
                 return Ok(self.reg(format!("load i64, ptr {p}")));
+            }
+            Builtin::VecIntoIterNew => {
+                let buf = self.ty(&Ty::string());
+                let data = self.reg(format!("extractvalue {buf} {x}, 0"));
+                let len = self.reg(format!("extractvalue {buf} {x}, 1"));
+                let cap = self.reg(format!("extractvalue {buf} {x}, 2"));
+                let a = self.reg(format!("insertvalue {ty} zeroinitializer, ptr {data}, 0"));
+                let b = self.reg(format!("insertvalue {ty} {a}, i64 0, 1"));
+                let c = self.reg(format!("insertvalue {ty} {b}, i64 {len}, 2"));
+                return Ok(self.reg(format!("insertvalue {ty} {c}, i64 {cap}, 3")));
+            }
+            Builtin::VecIntoIterNext | Builtin::VecIntoIterNextBack => {
+                let Ty::Adt(_, elems) = out else {
+                    bail!("expected Option output for VecIntoIter")
+                };
+                let elem_ty = self.ty(&elems[0]);
+                let cur_ty = "{ ptr, i64, i64, i64 }";
+                let cur = self.reg(format!("load {cur_ty}, ptr {x}"));
+                let data = self.reg(format!("extractvalue {cur_ty} {cur}, 0"));
+                let start = self.reg(format!("extractvalue {cur_ty} {cur}, 1"));
+                let end = self.reg(format!("extractvalue {cur_ty} {cur}, 2"));
+                let has = self.reg(format!("icmp ult i64 {start}, {end}"));
+                let id = self.id();
+                self.line(format!(
+                    "  br i1 {has}, label %vi_some{id}, label %vi_none{id}"
+                ));
+                self.line(format!("vi_some{id}:"));
+                let idx = if *op == Builtin::VecIntoIterNext {
+                    let next = self.reg(format!("add i64 {start}, 1"));
+                    let p = self.reg(format!("getelementptr {cur_ty}, ptr {x}, i32 0, i32 1"));
+                    self.line(format!("  store i64 {next}, ptr {p}"));
+                    start
+                } else {
+                    let prev = self.reg(format!("sub i64 {end}, 1"));
+                    let p = self.reg(format!("getelementptr {cur_ty}, ptr {x}, i32 0, i32 2"));
+                    self.line(format!("  store i64 {prev}, ptr {p}"));
+                    prev
+                };
+                let addr = self.reg(format!("getelementptr {elem_ty}, ptr {data}, i64 {idx}"));
+                let item = self.reg(format!("load {elem_ty}, ptr {addr}"));
+                let tagged = self.reg(format!("insertvalue {ty} zeroinitializer, i8 1, 0"));
+                let some_val =
+                    self.reg(format!("insertvalue {ty} {tagged}, {elem_ty} {item}, 2, 0"));
+                self.line(format!("  br label %vi_done{id}"));
+                self.line(format!("vi_none{id}:"));
+                self.line(format!("  br label %vi_done{id}"));
+                self.line(format!("vi_done{id}:"));
+                return Ok(self.reg(format!(
+                    "phi {ty} [ {some_val}, %vi_some{id} ], [ zeroinitializer, %vi_none{id} ]"
+                )));
+            }
+            Builtin::VecIntoIterLen => {
+                let cur_ty = "{ ptr, i64, i64, i64 }";
+                let cur = self.reg(format!("load {cur_ty}, ptr {x}"));
+                let start = self.reg(format!("extractvalue {cur_ty} {cur}, 1"));
+                let end = self.reg(format!("extractvalue {cur_ty} {cur}, 2"));
+                return Ok(self.reg(format!("sub i64 {end}, {start}")));
             }
             Builtin::IntoCursor => {
                 return Ok(self.reg(format!("insertvalue {ty} {x}, i64 0, 2")));

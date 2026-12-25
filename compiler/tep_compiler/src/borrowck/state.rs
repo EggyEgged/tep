@@ -66,6 +66,122 @@ pub(super) struct State {
     pub origins: Vec<Origins>,
     pub reserved: BTreeSet<Place>,
 }
+fn expand_region_path(
+    world: &World,
+    ty: &Ty,
+    path: Vec<usize>,
+    inputs: &crate::resolve::Regions,
+    out: &mut Vec<(Vec<usize>, bool)>,
+    active: &mut BTreeSet<Ty>,
+    budget: &mut usize,
+) {
+    if *budget == 0 || path.len() > 64 || !world.has_ref(ty) {
+        return;
+    }
+    *budget -= 1;
+    let has_deeper = |p: &[usize]| inputs.keys().any(|k| k.len() > p.len() && k.starts_with(p));
+    match ty {
+        Ty::Ref(m, inner) => {
+            out.push((path.clone(), *m));
+            let mut next = path;
+            next.push(crate::resolve::DEREF_STEP);
+            if world.has_ref(inner) && !has_deeper(&next) && !inputs.contains_key(&next) {
+                expand_region_path(world, inner, next, inputs, out, active, budget);
+            }
+        }
+        Ty::Param(_) => out.push((path, false)),
+        Ty::Adt(name, args) if name == "Box" => {
+            if let Some(inner) = args.first()
+                && active.insert(ty.clone())
+            {
+                let mut next = path;
+                next.push(crate::resolve::DEREF_STEP);
+                expand_region_path(world, inner, next, inputs, out, active, budget);
+                active.remove(ty);
+            }
+        }
+        Ty::Adt(name, args) if name == "Vec" || name == "VecIntoIter" => {
+            if let Some(inner) = args.first()
+                && active.insert(ty.clone())
+            {
+                let mut next = path;
+                next.push(usize::MAX);
+                expand_region_path(world, inner, next, inputs, out, active, budget);
+                active.remove(ty);
+            }
+        }
+        Ty::Slice(inner) | Ty::Array(inner, _) => {
+            let mut next = path;
+            next.push(usize::MAX);
+            expand_region_path(world, inner, next, inputs, out, active, budget);
+        }
+        Ty::Tuple(ts) => {
+            for (i, field) in ts.iter().enumerate() {
+                let mut next = path.clone();
+                next.push(i);
+                expand_region_path(world, field, next, inputs, out, active, budget);
+            }
+        }
+        Ty::Closure(env) => {
+            for (i, field) in env.fields.iter().enumerate() {
+                let mut next = path.clone();
+                next.push(i);
+                expand_region_path(world, field, next, inputs, out, active, budget);
+            }
+        }
+        Ty::Adt(..) if world.def(ty).is_some_and(|(d, _)| d.is_enum()) => {
+            let count = world.def(ty).unwrap().0.variants.len();
+            if active.insert(ty.clone()) {
+                for v in 0..count {
+                    for (i, field) in world.payload(ty, v).into_iter().enumerate() {
+                        let mut next = path.clone();
+                        next.push(v);
+                        next.push(i);
+                        expand_region_path(world, &field, next, inputs, out, active, budget);
+                    }
+                }
+                active.remove(ty);
+            }
+        }
+        Ty::Adt(..) if active.insert(ty.clone()) => {
+            for (i, field) in world.fields(ty).into_iter().enumerate() {
+                let mut next = path.clone();
+                next.push(i);
+                expand_region_path(world, &field, next, inputs, out, active, budget);
+            }
+            active.remove(ty);
+        }
+        _ => {}
+    }
+}
+
+fn ty_at_region_path(world: &World, root: &Ty, path: &[usize]) -> Option<Ty> {
+    let mut ty = root.clone();
+    let mut i = 0;
+    while i < path.len() {
+        let step = path[i];
+        i += 1;
+        ty = match (&ty, step) {
+            (Ty::Ref(_, inner), s) if s == crate::resolve::DEREF_STEP => inner.as_ref().clone(),
+            (Ty::Adt(n, args), s) if n == "Box" && s == crate::resolve::DEREF_STEP => {
+                args.first()?.clone()
+            }
+            (Ty::Adt(n, args), usize::MAX) if n == "Vec" || n == "VecIntoIter" => {
+                args.first()?.clone()
+            }
+            (Ty::Slice(inner) | Ty::Array(inner, _), usize::MAX) => inner.as_ref().clone(),
+            (Ty::Adt(..), v) if world.def(&ty).is_some_and(|(d, _)| d.is_enum()) => {
+                let payloads = world.payload(&ty, v);
+                let field = *path.get(i)?;
+                i += 1;
+                payloads.get(field)?.clone()
+            }
+            _ => world.fields(&ty).get(step)?.clone(),
+        };
+    }
+    Some(ty)
+}
+
 impl State {
     pub fn new(world: &World, body: &Body, sig: &crate::resolve::Signature) -> Self {
         let mut state = Self {
@@ -78,19 +194,37 @@ impl State {
             if id >= body.args {
                 state.missing.insert(Place::new(id), local.span);
             } else if world.has_ref(&local.ty) {
-                for (path, life) in &sig.inputs[id] {
+                let inputs = &sig.inputs[id];
+                for (path, life) in inputs {
                     let root = if life == "'static" {
                         Root::Static
                     } else {
                         Root::Input(id, life.clone())
                     };
-                    let mutable = if life.starts_with('#') {
-                        false
-                    } else if let Some(&i) = path.first() {
-                        matches!(world.fields(&local.ty).get(i), Some(Ty::Ref(true, _)))
-                    } else {
-                        matches!(local.ty, Ty::Ref(true, _))
-                    };
+                    if let Some(sub_ty) = ty_at_region_path(world, &local.ty, path) {
+                        let mut leaves = vec![];
+                        let mut active = BTreeSet::new();
+                        let mut budget = 8192;
+                        expand_region_path(
+                            world,
+                            &sub_ty,
+                            path.clone(),
+                            inputs,
+                            &mut leaves,
+                            &mut active,
+                            &mut budget,
+                        );
+                        if !leaves.is_empty() {
+                            for (leaf_path, mutable) in leaves {
+                                let mut origin = Origin::new(root.clone(), mutable, id, local.span);
+                                origin.stored = leaf_path.clone();
+                                origin.target.path = leaf_path;
+                                state.origins[id].insert(origin);
+                            }
+                            continue;
+                        }
+                    }
+                    let mutable = matches!(local.ty, Ty::Ref(true, _)) && path.is_empty();
                     let mut origin = Origin::new(root, mutable, id, local.span);
                     origin.stored = path.clone();
                     origin.target.path = path.clone();

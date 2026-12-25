@@ -138,7 +138,11 @@ impl Emitter<'_> {
                     .join(", ")
             ),
             Ty::Adt(n, _) if n == "IoError" => "i32".into(),
+            Ty::Adt(n, args) if n == "Box" && matches!(args.first(), Some(Ty::Dyn(_))) => {
+                "{ ptr, ptr }".into()
+            }
             Ty::Adt(n, _) if n == "Box" => "ptr".into(),
+            Ty::Adt(n, _) if n == "VecIntoIter" => "{ ptr, i64, i64, i64 }".into(),
             Ty::Adt(..) if t.is_buffer() => "{ ptr, i64, i64 }".into(),
             Ty::Adt(..) => self.nominal(t),
             _ => unreachable!("unlowered type {t}"),
@@ -267,25 +271,33 @@ impl Emitter<'_> {
                     unreachable!()
                 };
                 let owner = self.program.world.place_ty(body, p);
-                let table = format!("@tep.vtable.{name}.{owner}");
-                let entries = methods
-                    .iter()
-                    .map(|n| format!("ptr @tep.{n}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.decls.insert(format!(
-                    "{table} = private constant [{} x ptr] [{entries}]",
-                    methods.len()
-                ));
+                let table = self.emit_vtable(name, &owner, methods);
                 let ptr = self.address(body, p);
                 let first = self.reg(format!("insertvalue {ty} zeroinitializer, ptr {ptr}, 0"));
+                self.reg(format!("insertvalue {ty} {first}, ptr {table}, 1"))
+            }
+            Rvalue::BoxObject(src, methods) => {
+                let Ty::Adt(_, out_args) = out else {
+                    unreachable!()
+                };
+                let Ty::Dyn(name) = &out_args[0] else {
+                    unreachable!()
+                };
+                let Ty::Adt(_, src_args) = body.ty(*src) else {
+                    unreachable!()
+                };
+                let owner = src_args[0].clone();
+                let table = self.emit_vtable(name, &owner, methods);
+                let data = self.load(body, *src);
+                let first = self.reg(format!("insertvalue {ty} zeroinitializer, ptr {data}, 0"));
                 self.reg(format!("insertvalue {ty} {first}, ptr {table}, 1"))
             }
             Rvalue::Virtual(index, args) => {
                 let pair = self.load(body, args[0]);
                 let data = self.reg(format!("extractvalue {{ ptr, ptr }} {pair}, 0"));
                 let table = self.reg(format!("extractvalue {{ ptr, ptr }} {pair}, 1"));
-                let slot = self.reg(format!("getelementptr ptr, ptr {table}, i64 {index}"));
+                let vslot = index + 1;
+                let slot = self.reg(format!("getelementptr ptr, ptr {table}, i64 {vslot}"));
                 let callee = self.reg(format!("load ptr, ptr {slot}"));
                 let mut params = vec![format!("ptr {data}")];
                 for &id in &args[1..] {
@@ -336,5 +348,203 @@ impl Emitter<'_> {
             Rvalue::Builtin(builtin, args) => self.builtin(body, out, builtin, args, span)?,
             _ => bail!("unlowered operation {value:?}"),
         })
+    }
+    fn emit_vtable(&mut self, trait_name: &str, owner: &Ty, methods: &[String]) -> String {
+        let label = match owner {
+            Ty::Adt(n, args) if args.is_empty() => n.clone(),
+            _ => owner
+                .to_string()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect(),
+        };
+        let table = format!("@tep.vtable.{trait_name}.{label}");
+        let drop_fn = self.drop_name(owner);
+        let mut entries = vec![format!("ptr {drop_fn}")];
+        entries.extend(methods.iter().map(|n| format!("ptr @tep.{n}")));
+        self.decls.insert(format!(
+            "{table} = private constant [{} x ptr] [{}]",
+            entries.len(),
+            entries.join(", ")
+        ));
+        table
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Artifact, compile};
+    use std::process::Command;
+    use tep_compiler::{Config, check, interpreter::interpret};
+    use tep_frontend::parser::frontend;
+
+    fn run_native(src: &str, expect: &str, check_oracle: bool) {
+        let mut sources = Sources::default();
+        sources.add("wave1.tep", src);
+        let (module, errors) = frontend(&sources[0]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let program = check(module, Config::default()).unwrap();
+        if check_oracle {
+            let out = interpret(&program, 200_000).unwrap();
+            assert_eq!(out.stdout, expect, "{src}");
+            assert_eq!(out.allocations, out.frees, "oracle leak in {src}");
+        }
+        let ir = llvm_ir(&program, &sources).unwrap();
+        for profile in ["dev", "release"] {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("wave1");
+            compile(&ir, &bin, Artifact::Executable, profile).unwrap();
+            let child = Command::new(bin).env_clear().output().unwrap();
+            assert!(
+                child.status.success(),
+                "{profile} failed: {}\n{ir}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&child.stdout),
+                expect,
+                "{profile} {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave1_native_features() {
+        run_native(
+            r#"trait Shape:
+    fn area(&self) -> f64
+trait Sink:
+    fn write_bytes(&mut self, data: &[u8]) -> usize
+    fn label(&self, tag: &str) -> usize
+struct Rect:
+    w: f64
+    h: f64
+impl Drop for Rect:
+    fn drop(&mut self):
+        print("drop-rect")
+impl Shape for Rect:
+    fn area(&self) -> f64:
+        return self.w * self.h
+struct Unit:
+    n: f64
+impl Shape for Unit:
+    fn area(&self) -> f64:
+        return self.n
+struct Counting:
+    total: usize
+impl Sink for Counting:
+    fn write_bytes(&mut self, data: &[u8]) -> usize:
+        self.total += data.len()
+        return data.len()
+    fn label(&self, tag: &str) -> usize:
+        return tag.len() + self.total
+fn show(s: &dyn Shape):
+    print(s.area())
+fn feed(s: &mut dyn Sink, buf: &[u8]) -> usize:
+    return s.write_bytes(buf) + s.label("ok")
+fn main():
+    let b: Box[dyn Shape] = Box.new(Rect(w=3.0, h=4.0))
+    show(&b)
+    let u = Box.new(Unit(n=5.0))
+    let ub: Box[dyn Shape] = u
+    var items: Vec[Box[dyn Shape]] = []
+    items.push(b)
+    items.push(ub)
+    for item in items.iter():
+        print(item.area())
+    var c = Counting(total=0)
+    let buf: [u8; 3] = [1, 2, 3]
+    print(feed(&mut c, &buf))
+    var cur = VecIntoIter.new([String.from("a"), String.from("b"), String.from("c")])
+    print(cur.len())
+    print(cur.next().expect("first"))
+    print(cur.next_back().expect("last"))
+    print(cur.len())
+    drop(cur)
+    print(String.from_utf8([240, 159, 144, 141]).expect("snake"))
+    print(String.from_utf8([0xC0, 0xAF]).is_err())
+    print(String.from_utf8([0xED, 0xA0, 0x80]).is_err())
+    print(String.from_utf8([0xE2, 0x82]).is_err())
+"#,
+            "12\n12\n5\n8\n3\na\nc\n1\n🐍\ntrue\ntrue\ntrue\ndrop-rect\n",
+            true,
+        );
+
+        run_native(
+            r#"import core.ptr
+import std.fs
+fn main():
+    var v: Vec[i32] = [10, 20, 30]
+    let p = v.as_mut_ptr()
+    unsafe:
+        let second = ptr.add(p, 1)
+        print(ptr.read(second))
+        ptr.write(second, 99)
+        print(v[1])
+    let n: *const i32 = ptr.null()
+    let nm: *mut i32 = ptr.null_mut()
+    let x = 7
+    let rx = ptr.from_ref(&x)
+    unsafe:
+        print(ptr.read(rx))
+    var y = 11
+    let ry = ptr.from_mut(&mut y)
+    unsafe:
+        ptr.write(ry, 22)
+    print(y)
+    let z: *const i32 = ptr.from_addr(0)
+    print(n.is_null() and nm.is_null() and z.is_null())
+    match fs.read_text("/__tep_wave1_missing_file__"):
+        case Ok(_):
+            print("unexpected")
+        case Err(err):
+            print(err.is_not_found())
+            print(err.code())
+            print(err.is_already_exists())
+            print(err.is_timed_out())
+            print(err.is_would_block())
+            print(err.is_permission_denied())
+"#,
+            "20\n99\n7\n22\ntrue\ntrue\n2\nfalse\nfalse\nfalse\nfalse\n",
+            false,
+        );
+
+        // Verify multi-level raw pointer C header generation.
+        let mut sources = Sources::default();
+        sources.add(
+            "hdr.tep",
+            r#"@repr(C)
+struct Handle:
+    id: i32
+@export("open_handle")
+pub extern "C" fn open_handle(out: *mut *mut Handle, flags: *const *const i32) -> i32:
+    return 0
+"#,
+        );
+        let (module, errors) = frontend(&sources[0]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let program = check(
+            module,
+            Config {
+                executable: false,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let hdr = program.world.header();
+        assert!(hdr.contains("struct Handle ** out"), "{hdr}");
+        assert!(hdr.contains("const int32_t * const * flags"), "{hdr}");
+        let ir = llvm_ir(&program, &sources).unwrap();
+        assert!(
+            ir.contains("define i32 @open_handle(ptr %arg0, ptr %arg1)"),
+            "{ir}"
+        );
     }
 }

@@ -8,6 +8,7 @@ mod closure;
 mod expr;
 mod flow;
 mod host;
+mod host_net;
 mod iterate;
 mod matching;
 mod outcome;
@@ -76,7 +77,9 @@ pub fn check(module: Module, config: Config) -> Result<Program, Vec<Diagnostic>>
                         _,
                         Rvalue::Call(key, _) | Rvalue::Function(key) | Rvalue::InvokeEnv(key, _),
                     ) => pending.push(key.clone()),
-                    Op::Set(_, Rvalue::Object(_, _, keys)) => pending.extend(keys.iter().cloned()),
+                    Op::Set(_, Rvalue::Object(_, _, keys) | Rvalue::BoxObject(_, keys)) => {
+                        pending.extend(keys.iter().cloned())
+                    }
                     _ => {}
                 }
             }
@@ -159,7 +162,8 @@ impl<'a> Checker<'a> {
                     self.sig.span,
                     format!(
                         "a path through '{}' ends without returning {}",
-                        self.body.name, self.sig.output
+                        self.world.user_method_name(&self.body.name),
+                        self.sig.output
                     ),
                 )
                 .help("return a value on every reachable path"));
@@ -227,23 +231,41 @@ impl<'a> Checker<'a> {
                         )
                     })?;
                 }
-                if let Some(fields) = self.world.traits.projections.get(id) {
+                if let Some(bounds) = self.world.traits.bounds.get(id) {
                     let receiver = self.inf.defaulted(actual);
-                    for (field, required) in fields {
-                        let projected = self.world.traits.bounds[id]
-                            .iter()
-                            .find_map(|name| self.world.projection(&receiver, name, field))
-                            .ok_or_else(|| {
-                                Diagnostic::new(
-                                    "E0501",
-                                    span,
-                                    format!(
-                                        "cannot resolve associated type '{field}' for '{receiver}'"
-                                    ),
-                                )
-                            })?;
-                        let want = required.substitute(subs);
-                        self.inf.unify(&want,&projected,span).map_err(|_|Diagnostic::new("E0501",span,format!("associated type '{field}' of '{receiver}' must be {}, found {projected}",self.inf.defaulted(&want))))?;
+                    for bound in bounds {
+                        if let Some(fields) = self
+                            .world
+                            .traits
+                            .projection_by_trait
+                            .get(&(id.clone(), bound.clone()))
+                        {
+                            for (field, required) in fields {
+                                let projected = self
+                                    .world
+                                    .projection(&receiver, bound, field)
+                                    .ok_or_else(|| {
+                                        Diagnostic::new(
+                                            "E0501",
+                                            span,
+                                            format!(
+                                                "cannot resolve associated type '{field}' for '{receiver}'"
+                                            ),
+                                        )
+                                    })?;
+                                let want = required.substitute(subs);
+                                self.inf.unify(&want, &projected, span).map_err(|_| {
+                                    Diagnostic::new(
+                                        "E0501",
+                                        span,
+                                        format!(
+                                            "associated type '{field}' of '{receiver}' must be {}, found {projected}",
+                                            self.inf.defaulted(&want)
+                                        ),
+                                    )
+                                })?;
+                            }
+                        }
                     }
                 }
             }
@@ -263,10 +285,9 @@ impl<'a> Checker<'a> {
             for (key, t) in subs {
                 *t = self.inf.resolve(t);
                 if self.world.has_ref(t)
-                    && !matches!(t, Ty::Ref(false, _))
+                    && !matches!(t, Ty::Ref(..) | Ty::Tuple(_) | Ty::Adt(..) | Ty::Array(..))
                     && !(matches!(t, Ty::Closure(_))
-                        && self.world.traits.callables.contains_key(key)
-                        && !self.world.has_ref(&self.body.locals[dst].ty))
+                        && self.world.traits.callables.contains_key(key))
                 {
                     return Err(Diagnostic::unsupported(
                         span,

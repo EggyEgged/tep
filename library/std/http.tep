@@ -1,32 +1,584 @@
-## A deliberately small HTTP/1.1 interface for one request per connection.
+## HTTP/1.1 types, strict streaming parser/writer, URL parser, router, and verified HTTP/HTTPS client.
+
+## Structured HTTP error returned by strict parsers, writers, routers, and the client.
+pub enum HttpError:
+    Io(IoError)
+    InvalidRequest(String)
+    InvalidResponse(String)
+    InvalidHeader(String)
+    InvalidUrl(String)
+    HeaderTooLarge
+    TooManyHeaders
+    BodyTooLarge
+    TooManyRedirects
+    Smuggling(String)
+    Timeout
+
+impl HttpError:
+    ## Human-readable error description.
+    pub fn message(&self) -> String:
+        match self:
+            case HttpError.Io(err):
+                return f"I/O error: {err}"
+            case HttpError.InvalidRequest(msg):
+                return f"invalid HTTP request: {msg}"
+            case HttpError.InvalidResponse(msg):
+                return f"invalid HTTP response: {msg}"
+            case HttpError.InvalidHeader(msg):
+                return f"invalid HTTP header: {msg}"
+            case HttpError.InvalidUrl(msg):
+                return f"invalid URL: {msg}"
+            case HttpError.HeaderTooLarge:
+                return String.from("HTTP header block exceeds configured limit")
+            case HttpError.TooManyHeaders:
+                return String.from("HTTP header count exceeds configured limit")
+            case HttpError.BodyTooLarge:
+                return String.from("HTTP body exceeds configured limit")
+            case HttpError.TooManyRedirects:
+                return String.from("HTTP redirect limit exceeded")
+            case HttpError.Smuggling(msg):
+                return f"HTTP message framing error: {msg}"
+            case HttpError.Timeout:
+                return String.from("HTTP operation timed out")
+
+    ## Return true if this error represents a timeout.
+    pub fn is_timeout(&self) -> bool:
+        match self:
+            case HttpError.Timeout:
+                return true
+            case HttpError.Io(err):
+                return err.is_timed_out()
+            case _:
+                return false
+
+fn map_io(err: IoError) -> HttpError:
+    if err.is_timed_out():
+        return HttpError.Timeout
+    return HttpError.Io(err)
+
+fn map_header_io(err: IoError, is_request: bool) -> HttpError:
+    if err.code() == 90:
+        return HttpError.HeaderTooLarge
+    if err.code() == 84:
+        let msg = String.from("invalid UTF-8 in headers")
+        if is_request:
+            return HttpError.InvalidRequest(msg)
+        return HttpError.InvalidResponse(msg)
+    return map_io(err)
+
+fn compute_deadline(timeout_ms: u64) -> Result[u64, HttpError]:
+    if timeout_ms == 0:
+        return Ok(0)
+    match net.monotonic_ms():
+        case Err(err):
+            return Err(map_io(err))
+        case Ok(now):
+            if timeout_ms > u64.MAX - now:
+                return Ok(u64.MAX)
+            return Ok(now + timeout_ms)
+
+fn remaining_ms(deadline: u64) -> Result[u64, HttpError]:
+    if deadline == 0:
+        return Ok(0)
+    match net.monotonic_ms():
+        case Err(err):
+            return Err(map_io(err))
+        case Ok(now):
+            if now >= deadline:
+                return Err(HttpError.Timeout)
+            return Ok(deadline - now)
+
+## Resource limits and total operation deadline for HTTP parsing and client requests.
+pub struct Limits:
+    pub max_header_bytes: usize
+    pub max_headers: usize
+    pub max_body_bytes: usize
+    pub timeout_ms: u64
+
+impl Limits:
+    ## Default limits: 64 KiB headers, 100 headers, 4 MiB body, 10 second timeout.
+    pub fn default() -> Limits:
+        return Limits(
+            max_header_bytes=65536,
+            max_headers=100,
+            max_body_bytes=4194304,
+            timeout_ms=10000,
+        )
+
+fn is_tchar(b: u8) -> bool:
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122):
+        return true
+    return b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
+
+fn validate_header_name(name: &str) -> Result[(), HttpError]:
+    if name.is_empty():
+        return Err(HttpError.InvalidHeader(String.from("header name must not be empty")))
+    for b in name.bytes():
+        if not is_tchar(*b):
+            return Err(HttpError.InvalidHeader(String.from("invalid character in header name")))
+    return Ok(())
+
+fn validate_header_value(value: &str) -> Result[(), HttpError]:
+    for b in value.bytes():
+        let c = *b
+        if c == 0 or c == 10 or c == 13 or c == 127 or (c < 32 and c != 9):
+            return Err(HttpError.InvalidHeader(String.from("control character or CR/LF in header value")))
+    return Ok(())
+
+fn validate_token(text: &str, label: &str) -> Result[(), HttpError]:
+    if text.is_empty():
+        return Err(HttpError.InvalidRequest(f"empty {label}"))
+    for b in text.bytes():
+        if not is_tchar(*b):
+            return Err(HttpError.InvalidRequest(f"invalid character in {label}"))
+    return Ok(())
+
+fn eq_ignore_ascii_case(a: &str, b: &str) -> bool:
+    let ab = a.bytes()
+    let bb = b.bytes()
+    if ab.len() != bb.len():
+        return false
+    for i in 0..ab.len():
+        var x = ab[i]
+        var y = bb[i]
+        if x >= 65 and x <= 90:
+            x = x + 32
+        if y >= 65 and y <= 90:
+            y = y + 32
+        if x != y:
+            return false
+    return true
+
+fn trim_ows(text: &str) -> &str:
+    let bytes = text.bytes()
+    var start: usize = 0
+    while start < bytes.len() and (bytes[start] == 32 or bytes[start] == 9):
+        start += 1
+    var end = bytes.len()
+    while end > start and (bytes[end - 1] == 32 or bytes[end - 1] == 9):
+        end -= 1
+    return text.get_range(start..end).expect("ASCII OWS boundary")
+
+## Ordered list of HTTP headers with ASCII case-insensitive lookup and CR/LF/NUL rejection.
+pub struct Headers:
+    items: Vec[(String, String)]
+
+impl Headers:
+    ## Create an empty header list.
+    pub fn new() -> Headers:
+        return Headers(items=[])
+
+    ## Return the number of header entries.
+    pub fn len(&self) -> usize:
+        return self.items.len()
+
+    ## Return true when there are no header entries.
+    pub fn is_empty(&self) -> bool:
+        return self.items.is_empty()
+
+    ## Return true if any header matches `name` (ASCII case-insensitive).
+    pub fn contains(&self, name: &str) -> bool:
+        return self.get(name).is_some()
+
+    ## Return the first value matching `name` (ASCII case-insensitive).
+    pub fn get(&self, name: &str) -> Option[&str]:
+        for i in 0..self.items.len():
+            if eq_ignore_ascii_case(self.items[i].0.as_str(), name):
+                return Some(self.items[i].1.as_str())
+        return None
+
+    ## Return all values matching `name` (ASCII case-insensitive) in order.
+    pub fn get_all(&self, name: &str) -> Vec[&str]:
+        var out: Vec[&str] = []
+        for i in 0..self.items.len():
+            if eq_ignore_ascii_case(self.items[i].0.as_str(), name):
+                out.push(self.items[i].1.as_str())
+        return out
+
+    ## Replace all existing entries matching `name` with a single validated `(name, value)`.
+    pub fn set(&mut self, name: &str, value: &str) -> Result[(), HttpError]:
+        validate_header_name(name)?
+        validate_header_value(value)?
+        self.remove(name)
+        self.items.push((String.from(name), String.from(value)))
+        return Ok(())
+
+    ## Append a validated `(name, value)` header without removing existing entries.
+    pub fn append(&mut self, name: &str, value: &str) -> Result[(), HttpError]:
+        validate_header_name(name)?
+        validate_header_value(value)?
+        self.items.push((String.from(name), String.from(value)))
+        return Ok(())
+
+    ## Remove all entries matching `name` (ASCII case-insensitive).
+    pub fn remove(&mut self, name: &str):
+        var kept: Vec[(String, String)] = []
+        let old = core.mem.take(&mut self.items)
+        for entry in old:
+            if not eq_ignore_ascii_case(entry.0.as_str(), name):
+                kept.push(entry)
+        self.items = kept
+
+    ## Borrow the ordered header entries.
+    pub fn entries(&self) -> &[(String, String)]:
+        return &self.items
+
+    fn clone_headers(&self) -> Headers:
+        var out = Headers.new()
+        for i in 0..self.items.len():
+            out.items.push((String.from(self.items[i].0.as_str()), String.from(self.items[i].1.as_str())))
+        return out
+
+    fn validate_all(&self) -> Result[(), HttpError]:
+        for i in 0..self.items.len():
+            validate_header_name(self.items[i].0.as_str())?
+            validate_header_value(self.items[i].1.as_str())?
+        return Ok(())
+
+fn split_target(target: &str) -> (String, String):
+    match target.split_once("?"):
+        case Some(parts):
+            return (String.from(parts.0), String.from(parts.1))
+        case None:
+            return (String.from(target), String.new())
+
+fn hex_value(b: u8) -> Option[u8]:
+    if b >= 48 and b <= 57:
+        return Some(b - 48)
+    if b >= 65 and b <= 70:
+        return Some(b - 55)
+    if b >= 97 and b <= 102:
+        return Some(b - 87)
+    return None
+
+fn percent_decode_mode(text: &str, plus_as_space: bool) -> Result[String, HttpError]:
+    let bytes = text.bytes()
+    var out: Vec[u8] = Vec.with_capacity(bytes.len())
+    var i: usize = 0
+    while i < bytes.len():
+        let b = bytes[i]
+        if plus_as_space and b == 43:
+            out.push(32)
+            i += 1
+        elif b == 37:
+            if i + 2 >= bytes.len():
+                return Err(HttpError.InvalidUrl(String.from("incomplete percent escape")))
+            match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])):
+                case (Some(hi), Some(lo)):
+                    out.push(hi * 16 + lo)
+                    i += 3
+                case _:
+                    return Err(HttpError.InvalidUrl(String.from("invalid hex digit in percent escape")))
+        else:
+            out.push(b)
+            i += 1
+    match String.from_utf8(out):
+        case Ok(s):
+            return Ok(s)
+        case Err(_):
+            return Err(HttpError.InvalidUrl(String.from("percent-decoded text is not valid UTF-8")))
+
+## Decode `%XX` percent-encoded sequences into UTF-8 text (leaving `+` literal).
+pub fn percent_decode(text: &str) -> Result[String, HttpError]:
+    return percent_decode_mode(text, false)
+
+## Parsed HTTP/1.1 request.
 pub struct Request:
     pub method: String
     pub target: String
-    pub headers: String
+    pub path: String
+    pub query: String
+    pub version: String
+    pub headers: Headers
+    pub body: Vec[u8]
 
+impl Request:
+    ## Return the first value matching header `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option[&str]:
+        return self.headers.get(name)
+
+    ## Decode the request body as UTF-8 text.
+    pub fn body_text(&self) -> Result[String, HttpError]:
+        var copy: Vec[u8] = Vec.with_capacity(self.body.len())
+        for b in &self.body:
+            copy.push(*b)
+        match String.from_utf8(copy):
+            case Ok(text):
+                return Ok(text)
+            case Err(_):
+                return Err(HttpError.InvalidRequest(String.from("request body is not valid UTF-8")))
+
+    ## Parse `self.query` as `application/x-www-form-urlencoded` key/value pairs.
+    pub fn parse_query(&self) -> Result[Vec[(String, String)], HttpError]:
+        var out: Vec[(String, String)] = []
+        if self.query.is_empty():
+            return Ok(out)
+        for pair in self.query.split("&"):
+            if pair.is_empty():
+                continue
+            match pair.split_once("="):
+                case Some(kv):
+                    let k = percent_decode_mode(kv.0, true)?
+                    let v = percent_decode_mode(kv.1, true)?
+                    out.push((k, v))
+                case None:
+                    let k = percent_decode_mode(pair, true)?
+                    out.push((k, String.new()))
+        return Ok(out)
+
+    ## Return the first decoded query parameter matching `name`, if present.
+    pub fn query_param(&self, name: &str) -> Result[Option[String], HttpError]:
+        let pairs = self.parse_query()?
+        for pair in pairs:
+            if pair.0.as_str() == name:
+                return Ok(Some(pair.1))
+        return Ok(None)
+
+## Return the standard HTTP/1.1 reason phrase for a status code.
+pub fn reason_phrase(status: u32) -> &str:
+    if status == 100:
+        return "Continue"
+    if status == 101:
+        return "Switching Protocols"
+    if status == 102:
+        return "Processing"
+    if status == 103:
+        return "Early Hints"
+    if status == 200:
+        return "OK"
+    if status == 201:
+        return "Created"
+    if status == 202:
+        return "Accepted"
+    if status == 203:
+        return "Non-Authoritative Information"
+    if status == 204:
+        return "No Content"
+    if status == 205:
+        return "Reset Content"
+    if status == 206:
+        return "Partial Content"
+    if status == 300:
+        return "Multiple Choices"
+    if status == 301:
+        return "Moved Permanently"
+    if status == 302:
+        return "Found"
+    if status == 303:
+        return "See Other"
+    if status == 304:
+        return "Not Modified"
+    if status == 307:
+        return "Temporary Redirect"
+    if status == 308:
+        return "Permanent Redirect"
+    if status == 400:
+        return "Bad Request"
+    if status == 401:
+        return "Unauthorized"
+    if status == 403:
+        return "Forbidden"
+    if status == 404:
+        return "Not Found"
+    if status == 405:
+        return "Method Not Allowed"
+    if status == 406:
+        return "Not Acceptable"
+    if status == 408:
+        return "Request Timeout"
+    if status == 409:
+        return "Conflict"
+    if status == 410:
+        return "Gone"
+    if status == 411:
+        return "Length Required"
+    if status == 412:
+        return "Precondition Failed"
+    if status == 413:
+        return "Payload Too Large"
+    if status == 414:
+        return "URI Too Long"
+    if status == 415:
+        return "Unsupported Media Type"
+    if status == 416:
+        return "Range Not Satisfiable"
+    if status == 417:
+        return "Expectation Failed"
+    if status == 418:
+        return "I'm a Teapot"
+    if status == 422:
+        return "Unprocessable Entity"
+    if status == 426:
+        return "Upgrade Required"
+    if status == 429:
+        return "Too Many Requests"
+    if status == 431:
+        return "Request Header Fields Too Large"
+    if status == 500:
+        return "Internal Server Error"
+    if status == 501:
+        return "Not Implemented"
+    if status == 502:
+        return "Bad Gateway"
+    if status == 503:
+        return "Service Unavailable"
+    if status == 504:
+        return "Gateway Timeout"
+    if status == 505:
+        return "HTTP Version Not Supported"
+    return "Unknown"
+
+## HTTP/1.1 response with status code, reason phrase, headers, and raw body bytes.
+pub struct Response:
+    pub status: u32
+    pub reason: String
+    pub headers: Headers
+    pub body: Vec[u8]
+
+fn copy_bytes(data: &[u8]) -> Vec[u8]:
+    var out: Vec[u8] = Vec.with_capacity(data.len())
+    for b in data:
+        out.push(*b)
+    return out
+
+impl Response:
+    ## Build a response with the given status code, standard reason phrase, and raw body.
+    pub fn status(code: u32, body: Vec[u8]) -> Response:
+        return Response(
+            status=code,
+            reason=String.from(reason_phrase(code)),
+            headers=Headers.new(),
+            body=body,
+        )
+
+    ## Build a `200 OK` plain-text UTF-8 response.
+    pub fn ok(body: &str) -> Response:
+        return Response.text(200, body)
+
+    ## Build a plain-text UTF-8 response with the given status code.
+    pub fn text(code: u32, body: &str) -> Response:
+        return Response.bytes(code, "text/plain; charset=utf-8", copy_bytes(body.bytes()))
+
+    ## Build an `application/json` response with the given status code.
+    pub fn json(code: u32, body: &str) -> Response:
+        return Response.bytes(code, "application/json", copy_bytes(body.bytes()))
+
+    ## Build a response with an explicit `Content-Type` header and raw body bytes.
+    pub fn bytes(code: u32, content_type: &str, body: Vec[u8]) -> Response:
+        var headers = Headers.new()
+        headers.items.push((String.from("Content-Type"), String.from(content_type)))
+        return Response(
+            status=code,
+            reason=String.from(reason_phrase(code)),
+            headers=headers,
+            body=body,
+        )
+
+    ## Build an empty response (for example `204 No Content`).
+    pub fn empty(code: u32) -> Response:
+        return Response.status(code, [])
+
+    ## Return a response with header `(name, value)` set (rejecting CR/LF/NUL injection).
+    pub fn with_header(self, name: &str, value: &str) -> Result[Response, HttpError]:
+        var resp = self
+        resp.headers.set(name, value)?
+        return Ok(resp)
+
+    ## Return the first value matching header `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option[&str]:
+        return self.headers.get(name)
+
+    ## Decode the response body as UTF-8 text.
+    pub fn body_text(&self) -> Result[String, HttpError]:
+        match String.from_utf8(copy_bytes(&self.body)):
+            case Ok(text):
+                return Ok(text)
+            case Err(_):
+                return Err(HttpError.InvalidResponse(String.from("response body is not valid UTF-8")))
+
+fn parse_strict_u64_digits(text: &str) -> Option[u64]:
+    if text.is_empty():
+        return None
+    var value: u64 = 0
+    for b in text.bytes():
+        if *b < 48 or *b > 57:
+            return None
+        let digit = u64.from(*b - 48)
+        if value > (u64.MAX - digit) / 10:
+            return None
+        value = value * 10 + digit
+    return Some(value)
+
+fn parse_strict_headers(raw_lines: &str, max_headers: usize) -> Result[Headers, HttpError]:
+    var headers = Headers.new()
+    if raw_lines.is_empty():
+        return Ok(headers)
+    for line in raw_lines.split("\r\n"):
+        if line.contains("\r") or line.contains("\n") or line.contains("\0"):
+            return Err(HttpError.InvalidHeader(String.from("bare CR, LF, or NUL in header line")))
+        if line.is_empty():
+            return Err(HttpError.InvalidHeader(String.from("unexpected empty header line")))
+        if headers.len() >= max_headers:
+            return Err(HttpError.TooManyHeaders)
+        match line.split_once(":"):
+            case None:
+                return Err(HttpError.InvalidHeader(String.from("missing ':' in header line")))
+            case Some(kv):
+                validate_header_name(kv.0)?
+                let value = trim_ows(kv.1)
+                validate_header_value(value)?
+                headers.items.push((String.from(kv.0), String.from(value)))
+    return Ok(headers)
+
+fn validate_target(target: &str) -> bool:
+    if target.is_empty():
+        return false
+    for b in target.bytes():
+        let c = *b
+        if c <= 32 or c == 127:
+            return false
+    return target.starts_with("/") or target == "*"
+
+## Backwards-compatible parser for an HTTP/1.1 request header block ending in `\r\n\r\n`.
 pub fn parse_request(headers: String) -> Option[Request]:
     if not headers.ends_with("\r\n\r\n"):
         return None
-    let (line, rest) = headers.split_once("\r\n")?
+    let trimmed = headers.get_range(0..headers.len() - 4)?
+    if trimmed.contains("\0"):
+        return None
+    var line = trimmed
+    var rest = ""
+    match trimmed.split_once("\r\n"):
+        case Some(parts):
+            line = parts.0
+            rest = parts.1
+        case None:
+            pass
+    if line.contains("\r") or line.contains("\n"):
+        return None
     let parts = line.split(" ")
     if parts.len() != 3 or not parts[1].starts_with("/") or parts[2] != "HTTP/1.1":
         return None
-    if parts[0].is_empty() or rest.contains("\0"):
+    if validate_token(parts[0], "method").is_err() or not validate_target(parts[1]):
         return None
-    let method = String.from(parts[0])
-    let target = String.from(parts[1])
-    return Some(Request(method=method, target=target, headers=headers))
+    match parse_strict_headers(rest, 100):
+        case Err(_):
+            return None
+        case Ok(parsed_headers):
+            let (path, query) = split_target(parts[1])
+            return Some(Request(
+                method=String.from(parts[0]),
+                target=String.from(parts[1]),
+                path=path,
+                query=query,
+                version=String.from(parts[2]),
+                headers=parsed_headers,
+                body=[],
+            ))
 
+## Backwards-compatible helper that writes an HTTP/1.1 response with `Connection: close`.
 pub fn respond(stream: &mut net.TcpStream, status: u32, json: bool, body: &str) -> Result[(), IoError]:
-    var reason = "OK"
-    if status == 404:
-        reason = "Not Found"
-    elif status == 400:
-        reason = "Bad Request"
-    elif status == 405:
-        reason = "Method Not Allowed"
-    else:
-        core.mem.assert(status == 200)
+    let reason = reason_phrase(status)
     var mime = "text/plain; charset=utf-8"
     if json:
         mime = "application/json"
@@ -34,3 +586,905 @@ pub fn respond(stream: &mut net.TcpStream, status: u32, json: bool, body: &str) 
     let head = f"HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
     stream.write_all(head.bytes())?
     return stream.write_all(body.bytes())
+
+enum BodyFraming:
+    None
+    Length(usize)
+    Chunked
+    UntilEof
+
+fn determine_framing(headers: &Headers, is_request: bool, no_body_status: bool, max_body_bytes: usize) -> Result[BodyFraming, HttpError]:
+    let te_values = headers.get_all("Transfer-Encoding")
+    let cl_values = headers.get_all("Content-Length")
+    if not te_values.is_empty() and not cl_values.is_empty():
+        return Err(HttpError.Smuggling(String.from("both Transfer-Encoding and Content-Length present")))
+    if no_body_status:
+        return Ok(BodyFraming.None)
+    if not te_values.is_empty():
+        var count: usize = 0
+        for raw in te_values:
+            for item in raw.split(","):
+                let coding = trim_ows(item).to_ascii_lowercase()
+                if coding.as_str() != "chunked":
+                    let msg = String.from("unsupported Transfer-Encoding value")
+                    if is_request:
+                        return Err(HttpError.InvalidRequest(msg))
+                    return Err(HttpError.InvalidResponse(msg))
+                count += 1
+        if count != 1:
+            return Err(HttpError.Smuggling(String.from("duplicate or empty Transfer-Encoding: chunked")))
+        return Ok(BodyFraming.Chunked)
+    if not cl_values.is_empty():
+        var has_expected = false
+        var expected_len: u64 = 0
+        for raw in cl_values:
+            for item in raw.split(","):
+                let trimmed = trim_ows(item)
+                match parse_strict_u64_digits(trimmed):
+                    case None:
+                        let msg = String.from("invalid Content-Length")
+                        if is_request:
+                            return Err(HttpError.InvalidRequest(msg))
+                        return Err(HttpError.InvalidResponse(msg))
+                    case Some(n):
+                        if not has_expected:
+                            has_expected = true
+                            expected_len = n
+                        elif expected_len != n:
+                            return Err(HttpError.Smuggling(String.from("conflicting Content-Length headers")))
+        match usize.try_from(expected_len):
+            case Err(_):
+                return Err(HttpError.BodyTooLarge)
+            case Ok(size):
+                if size > max_body_bytes:
+                    return Err(HttpError.BodyTooLarge)
+                return Ok(BodyFraming.Length(size))
+    if is_request:
+        return Ok(BodyFraming.None)
+    return Ok(BodyFraming.UntilEof)
+
+fn parse_request_head(raw: &str, limits: &Limits) -> Result[Request, HttpError]:
+    if raw.len() > limits.max_header_bytes + 4:
+        return Err(HttpError.HeaderTooLarge)
+    if not raw.ends_with("\r\n\r\n"):
+        return Err(HttpError.InvalidRequest(String.from("missing header terminator")))
+    let body_part = raw.get_range(0..raw.len() - 4).expect("header terminator")
+    if body_part.contains("\0"):
+        return Err(HttpError.InvalidRequest(String.from("NUL byte in request headers")))
+    var line = body_part
+    var header_lines = ""
+    match body_part.split_once("\r\n"):
+        case Some(parts):
+            line = parts.0
+            header_lines = parts.1
+        case None:
+            pass
+    if line.contains("\r") or line.contains("\n"):
+        return Err(HttpError.InvalidRequest(String.from("bare CR or LF in request line")))
+    let parts = line.split(" ")
+    if parts.len() != 3:
+        return Err(HttpError.InvalidRequest(String.from("malformed request line")))
+    let method = parts[0]
+    let target = parts[1]
+    let version = parts[2]
+    validate_token(method, "method")?
+    if not validate_target(target):
+        return Err(HttpError.InvalidRequest(String.from("invalid request target")))
+    if version != "HTTP/1.1" and version != "HTTP/1.0":
+        return Err(HttpError.InvalidRequest(String.from("unsupported HTTP version")))
+    let headers = parse_strict_headers(header_lines, limits.max_headers)?
+    if version == "HTTP/1.1":
+        let hosts = headers.get_all("Host")
+        if hosts.len() != 1 or hosts[0].is_empty():
+            return Err(HttpError.InvalidRequest(String.from("HTTP/1.1 request requires exactly one non-empty Host header")))
+    let (path, query) = split_target(target)
+    return Ok(Request(
+        method=String.from(method),
+        target=String.from(target),
+        path=path,
+        query=query,
+        version=String.from(version),
+        headers=headers,
+        body=[],
+    ))
+
+fn parse_response_head(raw: &str, limits: &Limits) -> Result[Response, HttpError]:
+    if raw.len() > limits.max_header_bytes + 4:
+        return Err(HttpError.HeaderTooLarge)
+    if not raw.ends_with("\r\n\r\n"):
+        return Err(HttpError.InvalidResponse(String.from("missing header terminator")))
+    let body_part = raw.get_range(0..raw.len() - 4).expect("header terminator")
+    if body_part.contains("\0"):
+        return Err(HttpError.InvalidResponse(String.from("NUL byte in response headers")))
+    var line = body_part
+    var header_lines = ""
+    match body_part.split_once("\r\n"):
+        case Some(parts):
+            line = parts.0
+            header_lines = parts.1
+        case None:
+            pass
+    if line.contains("\r") or line.contains("\n"):
+        return Err(HttpError.InvalidResponse(String.from("bare CR or LF in status line")))
+    let (version, after_version) = line.split_once(" ").ok_or(HttpError.InvalidResponse(String.from("malformed status line")))?
+    if version != "HTTP/1.1" and version != "HTTP/1.0":
+        return Err(HttpError.InvalidResponse(String.from("unsupported HTTP version")))
+    var status_str = after_version
+    var reason = ""
+    match after_version.split_once(" "):
+        case Some(parts):
+            status_str = parts.0
+            reason = parts.1
+        case None:
+            pass
+    if status_str.len() != 3:
+        return Err(HttpError.InvalidResponse(String.from("invalid status code")))
+    for b in status_str.bytes():
+        if *b < 48 or *b > 57:
+            return Err(HttpError.InvalidResponse(String.from("non-digit status code")))
+    let code = status_str.parse_u32().map_err(|_e| HttpError.InvalidResponse(String.from("invalid status code")))?
+    if code < 100 or code > 599:
+        return Err(HttpError.InvalidResponse(String.from("status code out of range")))
+    validate_header_value(reason)?
+    let headers = parse_strict_headers(header_lines, limits.max_headers)?
+    return Ok(Response(
+        status=code,
+        reason=String.from(reason),
+        headers=headers,
+        body=[],
+    ))
+
+fn parse_chunk_size(line: &str, is_request: bool) -> Result[usize, HttpError]:
+    var hex = line
+    match line.split_once(";"):
+        case Some(parts):
+            hex = parts.0
+            validate_header_value(parts.1)?
+        case None:
+            pass
+    if hex.is_empty():
+        let msg = String.from("empty chunk size")
+        if is_request:
+            return Err(HttpError.InvalidRequest(msg))
+        return Err(HttpError.InvalidResponse(msg))
+    var value: u64 = 0
+    for b in hex.bytes():
+        match hex_value(*b):
+            case None:
+                let msg = String.from("invalid hex digit in chunk size")
+                if is_request:
+                    return Err(HttpError.InvalidRequest(msg))
+                return Err(HttpError.InvalidResponse(msg))
+            case Some(digit):
+                let d = u64.from(digit)
+                if value > (u64.MAX - d) / 16:
+                    return Err(HttpError.BodyTooLarge)
+                value = value * 16 + d
+    match usize.try_from(value):
+        case Ok(n):
+            return Ok(n)
+        case Err(_):
+            return Err(HttpError.BodyTooLarge)
+
+fn make_eof_error(is_request: bool) -> HttpError:
+    let msg = String.from("unexpected EOF while reading body")
+    if is_request:
+        return HttpError.InvalidRequest(msg)
+    return HttpError.InvalidResponse(msg)
+
+struct ByteReader:
+    buf: Vec[u8]
+    pos: usize
+    deadline: u64
+
+trait ChunkIo:
+    fn read_chunk(&mut self, limit: usize, rem_ms: u64) -> Result[Vec[u8], HttpError]
+    fn write_all_bytes(&mut self, data: &[u8], rem_ms: u64) -> Result[(), HttpError]
+
+impl ChunkIo for net.TcpStream:
+    fn read_chunk(&mut self, limit: usize, rem_ms: u64) -> Result[Vec[u8], HttpError]:
+        self.set_read_timeout(rem_ms).map_err(|e| map_io(e))?
+        return self.read(limit).map_err(|e| map_io(e))
+
+    fn write_all_bytes(&mut self, data: &[u8], rem_ms: u64) -> Result[(), HttpError]:
+        self.set_write_timeout(rem_ms).map_err(|e| map_io(e))?
+        return self.write_all(data).map_err(|e| map_io(e))
+
+impl ChunkIo for tls.TlsStream:
+    fn read_chunk(&mut self, limit: usize, rem_ms: u64) -> Result[Vec[u8], HttpError]:
+        self.set_timeout(rem_ms).map_err(|e| map_io(e))?
+        return self.read(limit).map_err(|e| map_io(e))
+
+    fn write_all_bytes(&mut self, data: &[u8], rem_ms: u64) -> Result[(), HttpError]:
+        self.set_timeout(rem_ms).map_err(|e| map_io(e))?
+        return self.write_all(data).map_err(|e| map_io(e))
+
+impl ByteReader:
+    fn new(buf: Vec[u8], pos: usize, deadline: u64) -> ByteReader:
+        return ByteReader(buf=buf, pos=pos, deadline=deadline)
+
+    fn fill[S: ChunkIo](&mut self, stream: &mut S, limit: usize) -> Result[usize, HttpError]:
+        let rem = remaining_ms(self.deadline)?
+        var want = limit
+        if want < 8192:
+            want = 8192
+        let chunk = stream.read_chunk(want, rem)?
+        let n = chunk.len()
+        self.buf = chunk
+        self.pos = 0
+        return Ok(n)
+
+    fn read_byte[S: ChunkIo](&mut self, stream: &mut S) -> Result[Option[u8], HttpError]:
+        if self.pos == self.buf.len():
+            if self.fill(stream, 8192)? == 0:
+                return Ok(None)
+        let b = self.buf[self.pos]
+        self.pos += 1
+        return Ok(Some(b))
+
+    fn read_crlf_line[S: ChunkIo](&mut self, stream: &mut S, max_bytes: usize, is_request: bool) -> Result[String, HttpError]:
+        var line: Vec[u8] = []
+        while true:
+            match self.read_byte(stream)?:
+                case None:
+                    return Err(make_eof_error(is_request))
+                case Some(b):
+                    if b == 13:
+                        match self.read_byte(stream)?:
+                            case Some(10):
+                                break
+                            case _:
+                                let msg = String.from("bare CR in chunked body")
+                                if is_request:
+                                    return Err(HttpError.InvalidRequest(msg))
+                                return Err(HttpError.InvalidResponse(msg))
+                    if b == 10 or b == 0:
+                        let msg = String.from("bare LF or NUL in chunked body")
+                        if is_request:
+                            return Err(HttpError.InvalidRequest(msg))
+                        return Err(HttpError.InvalidResponse(msg))
+                    if line.len() >= max_bytes:
+                        return Err(HttpError.HeaderTooLarge)
+                    line.push(b)
+        match String.from_utf8(line):
+            case Ok(s):
+                return Ok(s)
+            case Err(_):
+                let msg = String.from("invalid UTF-8 in chunked framing")
+                if is_request:
+                    return Err(HttpError.InvalidRequest(msg))
+                return Err(HttpError.InvalidResponse(msg))
+
+    fn read_exact[S: ChunkIo](&mut self, stream: &mut S, count: usize, out: &mut Vec[u8], is_request: bool) -> Result[(), HttpError]:
+        var left = count
+        while left > 0:
+            if self.pos == self.buf.len():
+                if self.fill(stream, 8192)? == 0:
+                    return Err(make_eof_error(is_request))
+            let avail = self.buf.len() - self.pos
+            var take = left
+            if avail < take:
+                take = avail
+            let part = self.buf.get_range(self.pos..self.pos + take).expect("buffered slice")
+            for b in part:
+                out.push(*b)
+            self.pos += take
+            left -= take
+        return Ok(())
+
+    fn read_until_eof[S: ChunkIo](&mut self, stream: &mut S, max_bytes: usize) -> Result[Vec[u8], HttpError]:
+        var out: Vec[u8] = []
+        while true:
+            if self.pos == self.buf.len():
+                if self.fill(stream, 8192)? == 0:
+                    break
+            let avail = self.buf.len() - self.pos
+            if avail > max_bytes - out.len():
+                return Err(HttpError.BodyTooLarge)
+            let part = self.buf.get_range(self.pos..self.buf.len()).expect("buffered tail")
+            for b in part:
+                out.push(*b)
+            self.pos = self.buf.len()
+        return Ok(out)
+
+    fn read_chunked[S: ChunkIo](&mut self, stream: &mut S, limits: &Limits, is_request: bool) -> Result[Vec[u8], HttpError]:
+        var out: Vec[u8] = []
+        var trailer_bytes: usize = 0
+        var trailer_count: usize = 0
+        while true:
+            let line = self.read_crlf_line(stream, limits.max_header_bytes, is_request)?
+            let size = parse_chunk_size(line.as_str(), is_request)?
+            if size == 0:
+                while true:
+                    let trailer = self.read_crlf_line(stream, limits.max_header_bytes, is_request)?
+                    if trailer.is_empty():
+                        return Ok(out)
+                    trailer_count += 1
+                    trailer_bytes += trailer.len() + 2
+                    if trailer_count > limits.max_headers:
+                        return Err(HttpError.TooManyHeaders)
+                    if trailer_bytes > limits.max_header_bytes:
+                        return Err(HttpError.HeaderTooLarge)
+                    match trailer.split_once(":"):
+                        case None:
+                            return Err(HttpError.InvalidHeader(String.from("malformed chunk trailer")))
+                        case Some(kv):
+                            validate_header_name(kv.0)?
+                            validate_header_value(trim_ows(kv.1))?
+            if size > limits.max_body_bytes - out.len():
+                return Err(HttpError.BodyTooLarge)
+            self.read_exact(stream, size, &mut out, is_request)?
+            let end_line = self.read_crlf_line(stream, 2, is_request)?
+            if not end_line.is_empty():
+                let msg = String.from("missing CRLF after chunk data")
+                if is_request:
+                    return Err(HttpError.InvalidRequest(msg))
+                return Err(HttpError.InvalidResponse(msg))
+        return Ok(out)
+
+    fn read_body[S: ChunkIo](&mut self, stream: &mut S, framing: BodyFraming, limits: &Limits, is_request: bool) -> Result[Vec[u8], HttpError]:
+        match framing:
+            case BodyFraming.None:
+                return Ok([])
+            case BodyFraming.Length(n):
+                var out: Vec[u8] = Vec.with_capacity(n)
+                self.read_exact(stream, n, &mut out, is_request)?
+                return Ok(out)
+            case BodyFraming.Chunked:
+                return self.read_chunked(stream, limits, is_request)
+            case BodyFraming.UntilEof:
+                return self.read_until_eof(stream, limits.max_body_bytes)
+
+fn find_header_end(buf: &[u8]) -> Option[usize]:
+    if buf.len() < 4:
+        return None
+    for i in 0..buf.len() - 3:
+        if buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10:
+            return Some(i + 4)
+    return None
+
+fn read_headers_buffered[S: ChunkIo](stream: &mut S, limit: usize, deadline: u64, is_request: bool) -> Result[(String, Vec[u8], usize), HttpError]:
+    var acc: Vec[u8] = []
+    while true:
+        let rem = remaining_ms(deadline)?
+        let chunk = stream.read_chunk(8192, rem)?
+        if chunk.is_empty():
+            let msg = String.from("unexpected EOF while reading headers")
+            if is_request:
+                return Err(HttpError.InvalidRequest(msg))
+            return Err(HttpError.InvalidResponse(msg))
+        for b in &chunk:
+            acc.push(*b)
+        match find_header_end(&acc):
+            case Some(end):
+                if end > limit:
+                    return Err(HttpError.HeaderTooLarge)
+                var head_bytes: Vec[u8] = Vec.with_capacity(end)
+                for i in 0..end:
+                    head_bytes.push(acc[i])
+                match String.from_utf8(head_bytes):
+                    case Err(_):
+                        let msg = String.from("invalid UTF-8 in headers")
+                        if is_request:
+                            return Err(HttpError.InvalidRequest(msg))
+                        return Err(HttpError.InvalidResponse(msg))
+                    case Ok(head):
+                        return Ok((head, acc, end))
+            case None:
+                if acc.len() >= limit:
+                    return Err(HttpError.HeaderTooLarge)
+    return Err(HttpError.HeaderTooLarge)
+
+fn read_tcp_headers_str(stream: &mut net.TcpStream, limit: usize, deadline: u64, is_request: bool) -> Result[String, HttpError]:
+    if limit > 1048576:
+        return Err(HttpError.HeaderTooLarge)
+    let rem = remaining_ms(deadline)?
+    match stream.read_headers_timeout(limit, rem):
+        case Ok(head):
+            return Ok(head)
+        case Err(err):
+            return Err(map_header_io(err, is_request))
+
+## Read and strictly validate an HTTP/1.1 request from a TCP stream using default limits.
+pub fn read_request(stream: &mut net.TcpStream) -> Result[Request, HttpError]:
+    let limits = Limits.default()
+    return read_request_with_limits(stream, &limits)
+
+## Read and strictly validate an HTTP/1.1 request from a TCP stream with explicit limits.
+pub fn read_request_with_limits(stream: &mut net.TcpStream, limits: &Limits) -> Result[Request, HttpError]:
+    let deadline = compute_deadline(limits.timeout_ms)?
+    let head_limit = limits.max_header_bytes + 4
+    let raw_head = read_tcp_headers_str(stream, head_limit, deadline, true)?
+    var req = parse_request_head(raw_head.as_str(), limits)?
+    let framing = determine_framing(&req.headers, true, false, limits.max_body_bytes)?
+    var reader = ByteReader.new([], 0, deadline)
+    req.body = reader.read_body(stream, framing, limits, true)?
+    return Ok(req)
+
+## Read and strictly validate an HTTP/1.1 request from a TLS stream using default limits.
+pub fn read_request_tls(stream: &mut tls.TlsStream) -> Result[Request, HttpError]:
+    let limits = Limits.default()
+    return read_request_tls_with_limits(stream, &limits)
+
+## Read and strictly validate an HTTP/1.1 request from a TLS stream with explicit limits.
+pub fn read_request_tls_with_limits(stream: &mut tls.TlsStream, limits: &Limits) -> Result[Request, HttpError]:
+    let deadline = compute_deadline(limits.timeout_ms)?
+    let head_limit = limits.max_header_bytes + 4
+    let (raw_head, buf, pos) = read_headers_buffered(stream, head_limit, deadline, true)?
+    var req = parse_request_head(raw_head.as_str(), limits)?
+    let framing = determine_framing(&req.headers, true, false, limits.max_body_bytes)?
+    var reader = ByteReader.new(buf, pos, deadline)
+    req.body = reader.read_body(stream, framing, limits, true)?
+    return Ok(req)
+
+fn status_has_no_body(status: u32) -> bool:
+    return (status >= 100 and status <= 199) or status == 204 or status == 304
+
+fn write_response_generic[S: ChunkIo](stream: &mut S, response: &Response, timeout_ms: u64) -> Result[(), HttpError]:
+    if response.status < 100 or response.status > 599:
+        return Err(HttpError.InvalidResponse(String.from("status code out of range")))
+    validate_header_value(response.reason.as_str())?
+    response.headers.validate_all()?
+    let has_te = response.headers.contains("Transfer-Encoding")
+    let has_cl = response.headers.contains("Content-Length")
+    if has_te and has_cl:
+        return Err(HttpError.Smuggling(String.from("both Transfer-Encoding and Content-Length present")))
+    let no_body = status_has_no_body(response.status)
+    var head = f"HTTP/1.1 {response.status} {response.reason}\r\n"
+    let entries = response.headers.entries()
+    for i in 0..entries.len():
+        head.push_str(entries[i].0.as_str())
+        head.push_str(": ")
+        head.push_str(entries[i].1.as_str())
+        head.push_str("\r\n")
+    if not no_body and not has_te and not has_cl:
+        let body_len = response.body.len()
+        let cl_line = f"Content-Length: {body_len}\r\n"
+        head.push_str(cl_line.as_str())
+    if not response.headers.contains("Connection"):
+        head.push_str("Connection: close\r\n")
+    head.push_str("\r\n")
+    let deadline = compute_deadline(timeout_ms)?
+    stream.write_all_bytes(head.bytes(), remaining_ms(deadline)?)?
+    if not no_body and not response.body.is_empty():
+        stream.write_all_bytes(&response.body, remaining_ms(deadline)?)?
+    return Ok(())
+
+## Write a validated HTTP/1.1 response over a TCP stream.
+pub fn write_response(stream: &mut net.TcpStream, response: &Response) -> Result[(), HttpError]:
+    return write_response_generic(stream, response, 10000)
+
+## Write a validated HTTP/1.1 response over a TLS stream.
+pub fn write_response_tls(stream: &mut tls.TlsStream, response: &Response) -> Result[(), HttpError]:
+    return write_response_generic(stream, response, 10000)
+
+fn read_response_tcp_inner(stream: &mut net.TcpStream, limits: &Limits, skip_body: bool) -> Result[Response, HttpError]:
+    let deadline = compute_deadline(limits.timeout_ms)?
+    let head_limit = limits.max_header_bytes + 4
+    let raw_head = read_tcp_headers_str(stream, head_limit, deadline, false)?
+    var resp = parse_response_head(raw_head.as_str(), limits)?
+    let no_body = skip_body or status_has_no_body(resp.status)
+    let framing = determine_framing(&resp.headers, false, no_body, limits.max_body_bytes)?
+    var reader = ByteReader.new([], 0, deadline)
+    resp.body = reader.read_body(stream, framing, limits, false)?
+    return Ok(resp)
+
+fn read_response_tls_inner(stream: &mut tls.TlsStream, limits: &Limits, skip_body: bool) -> Result[Response, HttpError]:
+    let deadline = compute_deadline(limits.timeout_ms)?
+    let head_limit = limits.max_header_bytes + 4
+    let (raw_head, buf, pos) = read_headers_buffered(stream, head_limit, deadline, false)?
+    var resp = parse_response_head(raw_head.as_str(), limits)?
+    let no_body = skip_body or status_has_no_body(resp.status)
+    let framing = determine_framing(&resp.headers, false, no_body, limits.max_body_bytes)?
+    var reader = ByteReader.new(buf, pos, deadline)
+    resp.body = reader.read_body(stream, framing, limits, false)?
+    return Ok(resp)
+
+## Read and strictly validate an HTTP/1.1 response from a TCP stream using default limits.
+pub fn read_response(stream: &mut net.TcpStream) -> Result[Response, HttpError]:
+    let limits = Limits.default()
+    return read_response_with_limits(stream, &limits)
+
+## Read and strictly validate an HTTP/1.1 response from a TCP stream with explicit limits.
+pub fn read_response_with_limits(stream: &mut net.TcpStream, limits: &Limits) -> Result[Response, HttpError]:
+    return read_response_tcp_inner(stream, limits, false)
+
+## Read and strictly validate an HTTP/1.1 response from a TLS stream using default limits.
+pub fn read_response_tls(stream: &mut tls.TlsStream) -> Result[Response, HttpError]:
+    let limits = Limits.default()
+    return read_response_tls_with_limits(stream, &limits)
+
+## Read and strictly validate an HTTP/1.1 response from a TLS stream with explicit limits.
+pub fn read_response_tls_with_limits(stream: &mut tls.TlsStream, limits: &Limits) -> Result[Response, HttpError]:
+    return read_response_tls_inner(stream, limits, false)
+
+## Parsed `http://` or `https://` URL (supporting IPv6 literals such as `[::1]`).
+pub struct Url:
+    pub scheme: String
+    pub host: String
+    pub port: u64
+    pub path: String
+    pub query: String
+
+fn parse_port(text: &str) -> Result[u64, HttpError]:
+    match parse_strict_u64_digits(text):
+        case None:
+            return Err(HttpError.InvalidUrl(String.from("invalid port number")))
+        case Some(port):
+            if port == 0 or port > 65535:
+                return Err(HttpError.InvalidUrl(String.from("port out of range 1..=65535")))
+            return Ok(port)
+
+impl Url:
+    ## Parse an `http://` or `https://` URL string, rejecting control characters and userinfo.
+    pub fn parse(raw: &str) -> Result[Url, HttpError]:
+        for b in raw.bytes():
+            if *b <= 32 or *b == 127:
+                return Err(HttpError.InvalidUrl(String.from("whitespace or control character in URL")))
+        let (scheme_raw, after_scheme) = raw.split_once("://").ok_or(HttpError.InvalidUrl(String.from("missing '://'")))?
+        let scheme = scheme_raw.to_ascii_lowercase()
+        var default_port: u64 = 80
+        if scheme.as_str() == "https":
+            default_port = 443
+        elif scheme.as_str() != "http":
+            return Err(HttpError.InvalidUrl(String.from("unsupported URL scheme (expected http or https)")))
+        # Strip fragment before parsing authority, path, and query.
+        var without_frag = after_scheme
+        match after_scheme.split_once("#"):
+            case Some(parts):
+                without_frag = parts.0
+            case None:
+                pass
+        var authority = without_frag
+        var path_and_query = "/"
+        var split_at: Option[usize] = None
+        let bytes = without_frag.bytes()
+        for i in 0..bytes.len():
+            if bytes[i] == 47 or bytes[i] == 63:
+                split_at = Some(i)
+                break
+        match split_at:
+            case Some(i):
+                authority = without_frag.get_range(0..i).expect("ASCII delimiter")
+                if bytes[i] == 63:
+                    path_and_query = without_frag.get_range(i..without_frag.len()).expect("query suffix")
+                else:
+                    path_and_query = without_frag.get_range(i..without_frag.len()).expect("path suffix")
+            case None:
+                pass
+        if authority.is_empty() or authority.contains("@"):
+            return Err(HttpError.InvalidUrl(String.from("missing host or unsupported userinfo")))
+        var host = String.new()
+        var port = default_port
+        if authority.starts_with("["):
+            let (inside, rest) = authority.get_range(1..authority.len()).expect("after '['").split_once("]").ok_or(HttpError.InvalidUrl(String.from("unterminated IPv6 literal")))?
+            if inside.is_empty():
+                return Err(HttpError.InvalidUrl(String.from("empty IPv6 literal")))
+            host = String.from(inside)
+            if not rest.is_empty():
+                if not rest.starts_with(":"):
+                    return Err(HttpError.InvalidUrl(String.from("invalid characters after IPv6 literal")))
+                port = parse_port(rest.get_range(1..rest.len()).expect("port after ':'"))?
+        else:
+            match authority.split_once(":"):
+                case Some(hp):
+                    if hp.0.is_empty() or hp.1.contains(":"):
+                        return Err(HttpError.InvalidUrl(String.from("invalid host or port")))
+                    host = String.from(hp.0)
+                    port = parse_port(hp.1)?
+                case None:
+                    host = String.from(authority)
+        var path = String.from("/")
+        var query = String.new()
+        if path_and_query.starts_with("?"):
+            query = String.from(path_and_query.get_range(1..path_and_query.len()).expect("after '?'"))
+        else:
+            let (p, q) = split_target(path_and_query)
+            if not p.is_empty():
+                path = p
+            query = q
+        return Ok(Url(scheme=scheme, host=host, port=port, path=path, query=query))
+
+    ## Return the HTTP origin-form request target (`path` or `path?query`).
+    pub fn target(&self) -> String:
+        if self.query.is_empty():
+            return String.from(self.path.as_str())
+        let path = self.path.as_str()
+        let query = self.query.as_str()
+        return f"{path}?{query}"
+
+    ## Format the `Host` header value, bracketing IPv6 literals and omitting default ports.
+    pub fn host_header(&self) -> String:
+        let is_v6 = self.host.contains(":")
+        let host = self.host.as_str()
+        let port = self.port
+        var default_port: u64 = 80
+        if self.scheme.as_str() == "https":
+            default_port = 443
+        if is_v6:
+            if port == default_port:
+                return f"[{host}]"
+            return f"[{host}]:{port}"
+        if port == default_port:
+            return String.from(host)
+        return f"{host}:{port}"
+
+    fn origin_matches(&self, other: &Url) -> bool:
+        return self.scheme.as_str() == other.scheme.as_str() and eq_ignore_ascii_case(self.host.as_str(), other.host.as_str()) and self.port == other.port
+
+    fn resolve_location(&self, location: &str) -> Result[Url, HttpError]:
+        if location.starts_with("http://") or location.starts_with("https://") or location.contains("://"):
+            return Url.parse(location)
+        if location.starts_with("/"):
+            let scheme = self.scheme.as_str()
+            let base = self.host_header()
+            let full = f"{scheme}://{base}{location}"
+            return Url.parse(full.as_str())
+        return Err(HttpError.InvalidUrl(String.from("unsupported redirect Location")))
+
+## Result of matching an incoming HTTP method and path against a `Router`.
+pub enum RouteMatch:
+    Matched(u64, Vec[(String, String)])
+    MethodNotAllowed(String)
+    NotFound
+
+struct Route:
+    method: String
+    segments: Vec[String]
+    has_param: bool
+    id: u64
+
+## Path router supporting exact segments and `:param` captures with 405 `Allow` reporting.
+pub struct Router:
+    routes: Vec[Route]
+
+fn split_path_segments(path: &str) -> Vec[&str]:
+    var out: Vec[&str] = []
+    var clean = path
+    if clean.starts_with("/"):
+        clean = clean.get_range(1..clean.len()).expect("after '/'")
+    if clean.is_empty():
+        return out
+    for seg in clean.split("/"):
+        out.push(seg)
+    return out
+
+fn match_segments(pattern: &[String], path: &[&str]) -> Option[Vec[(String, String)]]:
+    if pattern.len() != path.len():
+        return None
+    var params: Vec[(String, String)] = []
+    for i in 0..pattern.len():
+        let pat = pattern[i].as_str()
+        let actual = path[i]
+        if pat.starts_with(":"):
+            if actual.is_empty():
+                return None
+            match percent_decode(actual):
+                case Ok(decoded):
+                    let key = pat.get_range(1..pat.len()).expect("param name")
+                    params.push((String.from(key), decoded))
+                case Err(_):
+                    return None
+        elif pat != actual:
+            return None
+    return Some(params)
+
+fn contains_str(items: &[String], needle: &str) -> bool:
+    for i in 0..items.len():
+        if items[i].as_str() == needle:
+            return true
+    return false
+
+impl Router:
+    ## Create an empty router.
+    pub fn new() -> Router:
+        return Router(routes=[])
+
+    ## Register a route matching `method` and `pattern` (supporting `:param` segments) with numeric `id`.
+    pub fn add(&mut self, method: &str, pattern: &str, id: u64):
+        let norm_method = method.to_ascii_uppercase()
+        var segs: Vec[String] = []
+        var has_param = false
+        for s in split_path_segments(pattern):
+            if s.starts_with(":"):
+                has_param = true
+            segs.push(String.from(s))
+        self.routes.push(Route(method=norm_method, segments=segs, has_param=has_param, id=id))
+
+    ## Match `method` and `path`, preferring static routes over `:param` routes.
+    pub fn match_route(&self, method: &str, path: &str) -> RouteMatch:
+        let want = method.to_ascii_uppercase()
+        let segs = split_path_segments(path)
+        var allowed: Vec[String] = []
+        var param_hit: Option[(u64, Vec[(String, String)])] = None
+        for i in 0..self.routes.len():
+            let route = &self.routes[i]
+            match match_segments(&route.segments, &segs):
+                case Some(params):
+                    if route.method.as_str() == want.as_str():
+                        if not route.has_param:
+                            return RouteMatch.Matched(route.id, params)
+                        if param_hit.is_none():
+                            param_hit = Some((route.id, params))
+                    elif not contains_str(&allowed, route.method.as_str()):
+                        allowed.push(String.from(route.method.as_str()))
+                case None:
+                    pass
+        match param_hit:
+            case Some(hit):
+                return RouteMatch.Matched(hit.0, hit.1)
+            case None:
+                if allowed.is_empty():
+                    return RouteMatch.NotFound
+                var allow = String.new()
+                for i in 0..allowed.len():
+                    if i > 0:
+                        allow.push_str(", ")
+                    allow.push_str(allowed[i].as_str())
+                return RouteMatch.MethodNotAllowed(allow)
+
+## Extract a named parameter from a `RouteMatch.Matched` parameter list.
+pub fn param['a](params: &'a [(String, String)], name: &str) -> Option[&'a str]:
+    for i in 0..params.len():
+        if params[i].0.as_str() == name:
+            return Some(params[i].1.as_str())
+    return None
+
+## HTTP/1.1 and verified HTTPS/TLS client with configurable limits, custom CA PEM, and redirects.
+pub struct Client:
+    limits: Limits
+    ca_path: Option[String]
+    max_redirects: u32
+
+fn build_request_wire(method: &str, url: &Url, headers: &Headers, body: &[u8]) -> Result[String, HttpError]:
+    validate_token(method, "method")?
+    headers.validate_all()?
+    if headers.contains("Transfer-Encoding") and headers.contains("Content-Length"):
+        return Err(HttpError.Smuggling(String.from("both Transfer-Encoding and Content-Length present")))
+    let target = url.target()
+    let host = url.host_header()
+    var wire = f"{method} {target} HTTP/1.1\r\n"
+    if not headers.contains("Host"):
+        let host_line = f"Host: {host}\r\n"
+        wire.push_str(host_line.as_str())
+    let entries = headers.entries()
+    for i in 0..entries.len():
+        wire.push_str(entries[i].0.as_str())
+        wire.push_str(": ")
+        wire.push_str(entries[i].1.as_str())
+        wire.push_str("\r\n")
+    let upper = method.to_ascii_uppercase()
+    let needs_cl = not body.is_empty() or upper.as_str() == "POST" or upper.as_str() == "PUT" or upper.as_str() == "PATCH"
+    if needs_cl and not headers.contains("Content-Length") and not headers.contains("Transfer-Encoding"):
+        let body_len = body.len()
+        let cl_line = f"Content-Length: {body_len}\r\n"
+        wire.push_str(cl_line.as_str())
+    if not headers.contains("Connection"):
+        wire.push_str("Connection: close\r\n")
+    wire.push_str("\r\n")
+    return Ok(wire)
+
+impl Client:
+    ## Create an HTTP/HTTPS client with default limits, system trust roots, and up to 5 redirects.
+    pub fn new() -> Client:
+        return Client(limits=Limits.default(), ca_path=None, max_redirects=5)
+
+    ## Configure the total request/response timeout in milliseconds (0 disables timeouts).
+    pub fn with_timeout(self, millis: u64) -> Client:
+        var c = self
+        c.limits.timeout_ms = millis
+        return c
+
+    ## Configure the maximum accepted response body size in bytes.
+    pub fn with_max_body_bytes(self, max_bytes: usize) -> Client:
+        var c = self
+        c.limits.max_body_bytes = max_bytes
+        return c
+
+    ## Trust a custom PEM CA bundle for HTTPS certificate verification.
+    pub fn with_ca_cert(self, ca_path: &str) -> Client:
+        var c = self
+        c.ca_path = Some(String.from(ca_path))
+        return c
+
+    ## Configure the maximum number of HTTP redirects to follow (0 disables redirects).
+    pub fn with_max_redirects(self, max_redirects: u32) -> Client:
+        var c = self
+        c.max_redirects = max_redirects
+        return c
+
+    fn open_tls(&self, host: &str, port: u64) -> Result[tls.TlsStream, HttpError]:
+        match &self.ca_path:
+            case Some(ca):
+                return tls.TlsStream.connect_with_ca_timeout(host, port, ca.as_str(), self.limits.timeout_ms).map_err(|e| map_io(e))
+            case None:
+                return tls.TlsStream.connect_timeout(host, port, self.limits.timeout_ms).map_err(|e| map_io(e))
+
+    fn send_once(&self, method: &str, url: &Url, headers: &Headers, body: &[u8]) -> Result[Response, HttpError]:
+        let wire = build_request_wire(method, url, headers, body)?
+        let is_head = method.to_ascii_uppercase().as_str() == "HEAD"
+        if url.scheme.as_str() == "https":
+            var stream = self.open_tls(url.host.as_str(), url.port)?
+            stream.set_timeout(self.limits.timeout_ms).map_err(|e| map_io(e))?
+            stream.write_all(wire.bytes()).map_err(|e| map_io(e))?
+            if not body.is_empty():
+                stream.write_all(body).map_err(|e| map_io(e))?
+            let resp = read_response_tls_inner(&mut stream, &self.limits, is_head)?
+            match stream.shutdown():
+                case Ok(_):
+                    pass
+                case Err(_):
+                    pass
+            return Ok(resp)
+        var stream = net.TcpStream.connect_timeout(url.host.as_str(), url.port, self.limits.timeout_ms).map_err(|e| map_io(e))?
+        match stream.set_nodelay(true):
+            case Ok(_):
+                pass
+            case Err(_):
+                pass
+        stream.set_timeout(self.limits.timeout_ms).map_err(|e| map_io(e))?
+        stream.write_all(wire.bytes()).map_err(|e| map_io(e))?
+        if not body.is_empty():
+            stream.write_all(body).map_err(|e| map_io(e))?
+        return read_response_tcp_inner(&mut stream, &self.limits, is_head)
+
+    ## Send an HTTP or verified HTTPS request, following redirects up to `max_redirects`.
+    pub fn request(&self, method: &str, url: &str, headers: &Headers, body: &[u8]) -> Result[Response, HttpError]:
+        var current_url = Url.parse(url)?
+        var current_method = String.from(method)
+        var current_headers = headers.clone_headers()
+        var current_body = copy_bytes(body)
+        var redirects: u32 = 0
+        while true:
+            let resp = self.send_once(current_method.as_str(), &current_url, &current_headers, &current_body)?
+            let st = resp.status
+            let is_redirect = st == 301 or st == 302 or st == 303 or st == 307 or st == 308
+            if not is_redirect:
+                return Ok(resp)
+            match resp.header("Location"):
+                case None:
+                    return Ok(resp)
+                case Some(loc):
+                    if redirects >= self.max_redirects:
+                        return Err(HttpError.TooManyRedirects)
+                    let next_url = current_url.resolve_location(loc)?
+                    if not current_url.origin_matches(&next_url):
+                        current_headers.remove("Authorization")
+                        current_headers.remove("Cookie")
+                    current_headers.remove("Host")
+                    let upper = current_method.to_ascii_uppercase()
+                    if st == 303 or ((st == 301 or st == 302) and upper.as_str() == "POST"):
+                        current_method = String.from("GET")
+                        current_body = []
+                        current_headers.remove("Content-Type")
+                        current_headers.remove("Content-Length")
+                    current_url = next_url
+                    redirects += 1
+
+    ## Send an HTTP/HTTPS `GET` request.
+    pub fn get(&self, url: &str) -> Result[Response, HttpError]:
+        let headers = Headers.new()
+        return self.request("GET", url, &headers, "".bytes())
+
+    ## Send an HTTP/HTTPS `POST` request with a `Content-Type` header and body.
+    pub fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result[Response, HttpError]:
+        var headers = Headers.new()
+        headers.set("Content-Type", content_type)?
+        return self.request("POST", url, &headers, body)
+
+    ## Send an HTTP/HTTPS `PUT` request with a `Content-Type` header and body.
+    pub fn put(&self, url: &str, content_type: &str, body: &[u8]) -> Result[Response, HttpError]:
+        var headers = Headers.new()
+        headers.set("Content-Type", content_type)?
+        return self.request("PUT", url, &headers, body)
+
+    ## Send an HTTP/HTTPS `PATCH` request with a `Content-Type` header and body.
+    pub fn patch(&self, url: &str, content_type: &str, body: &[u8]) -> Result[Response, HttpError]:
+        var headers = Headers.new()
+        headers.set("Content-Type", content_type)?
+        return self.request("PATCH", url, &headers, body)
+
+    ## Send an HTTP/HTTPS `DELETE` request.
+    pub fn delete(&self, url: &str) -> Result[Response, HttpError]:
+        let headers = Headers.new()
+        return self.request("DELETE", url, &headers, "".bytes())

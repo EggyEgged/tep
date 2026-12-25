@@ -1,0 +1,99 @@
+import alloc.collections.HashMap
+import alloc.collections.HashSet
+import alloc.collections.TreeMap
+import alloc.collections.Deque
+
+struct TrackedKey:
+    id: i32
+    label: i32
+
+impl Drop for TrackedKey:
+    fn drop(&mut self):
+        print(self.label)
+
+impl Eq for TrackedKey:
+    fn equals(&self, other: &TrackedKey) -> bool:
+        return self.id == other.id
+
+impl Hash for TrackedKey:
+    fn hash(&self) -> usize:
+        return usize.from(self.id.truncate_u32())
+
+fn add_ten(v: &mut i32):
+    *v += 10
+
+fn sub_one(_k: &String, v: &mut i32):
+    *v -= 1
+
+fn add_two(_k: &i32, v: &mut i32):
+    *v += 2
+
+fn add_one_elem(x: &mut i32):
+    *x += 1
+
+fn main():
+    var tracked: HashMap[TrackedKey, i32] = HashMap.new()
+    assert(tracked.insert(TrackedKey(id=1, label=901), 10).is_none())
+    assert(tracked.insert(TrackedKey(id=1, label=902), 20).expect("old") == 10)
+    assert(tracked.keys().len() == 1)
+    assert(tracked.remove(&TrackedKey(id=1, label=903)).expect("val") == 20)
+    drop(tracked)
+
+    var counts: HashMap[String, i32] = HashMap.new()
+    let a = String.from("alpha")
+    let b = String.from("beta")
+    *counts.entry(String.from("alpha")).or_insert(1) += 2
+    var calls = 0
+    *counts.entry(String.from("alpha")).or_insert_with(|| 99) += 1
+    let _ = calls
+    *counts.entry(String.from("beta")).and_modify(add_ten).or_insert(5) += 1
+    let eb = counts.entry(String.from("beta"))
+    assert(eb.is_occupied())
+    print(eb.key())
+    *eb.and_modify(add_ten).or_insert(0) += 0
+    print(*counts.get(&a).expect("alpha"))
+    print(*counts.get(&b).expect("beta"))
+    *counts.get_or_insert(String.from("gamma"), 7) += 3
+
+    for (_, v) in counts.iter_mut():
+        *v += 1
+    for v in counts.values_mut():
+        *v *= 2
+    counts.for_each_mut(sub_one)
+    counts.retain(|k, v| *v > 10 and k.len() > 0)
+    print(counts.len())
+
+    var tree: TreeMap[i32, i32] = TreeMap.new()
+    for i in 0..10:
+        let _ = tree.insert(i, i * 10)
+    let k5 = 5
+    assert(tree.contains_key(&k5))
+    *tree.get_mut(&k5).expect("five") += 1
+    *tree.get_or_insert(20, 200) += 5
+    tree.for_each_mut(add_two)
+    print(*tree.get(&k5).expect("five"))
+    print(tree.keys().len())
+    print(tree.values().len())
+    let entries = tree.into_entries()
+    print(entries.len())
+
+    var q: Deque[i32] = Deque.with_capacity(8)
+    assert(q.try_reserve(8).is_ok())
+    q.push_back(1)
+    q.push_back(2)
+    q.push_back(3)
+    *q.front_mut().expect("front") = 10
+    *q.back_mut().expect("back") = 30
+    q.for_each_mut(add_one_elem)
+    q.retain(|x| *x > 5)
+    var qi = q.into_iter()
+    print(qi.next().expect("head"))
+    print(qi.next_back().expect("tail"))
+
+    var s1: HashSet[i32] = HashSet.with_capacity(8)
+    var s2: HashSet[i32] = HashSet.with_capacity(8)
+    assert(s1.try_reserve(4).is_ok())
+    s2.reserve(4)
+    assert(s1.insert(1) and s1.insert(2))
+    assert(s2.insert(2) and s2.insert(3))
+    print(s1.union(s2).len())

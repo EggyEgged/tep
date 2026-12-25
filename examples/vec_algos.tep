@@ -1,0 +1,57 @@
+struct Record:
+    key: i32
+    tag: i32
+
+fn main():
+    var recs: Vec[Record] = []
+    var state: i32 = 19
+    for i in 0..40:
+        state = (state * 37 + 11) % 7
+        recs.push(Record(key=state, tag=i))
+    recs.sort_by(|a, b| a.key < b.key)
+    for i in 1..recs.len():
+        assert(recs[i - 1].key <= recs[i].key)
+        if recs[i - 1].key == recs[i].key:
+            assert(recs[i - 1].tag < recs[i].tag)
+    print(recs.len())
+
+    var nums: Vec[i32] = []
+    state = 41
+    for _ in 0..120:
+        state = (state * 251 + 29) % 101
+        nums.push(state)
+    nums.sort_unstable()
+    for i in 1..nums.len():
+        assert(nums[i - 1] <= nums[i])
+
+    var eqs: Vec[i32] = []
+    for _ in 0..64:
+        eqs.push(7)
+    eqs.sort_unstable()
+    eqs.dedup()
+    assert(eqs.len() == 1 and eqs[0] == 7)
+
+    var sorted = [10, 20, 20, 30, 40, 50]
+    let more: [i32; 2] = [50, 60]
+    sorted.extend_from_slice(&more)
+    assert(sorted.binary_search(&30).unwrap_or(99) == 3)
+    assert(sorted.binary_search(&25).is_err())
+    let pp = sorted.partition_point(|x| *x < 30)
+    print(pp)
+    sorted.dedup()
+    print(sorted.len())
+
+    var dropped: usize = 0
+    sorted.retain(|x| *x % 20 == 0 or (false and dropped > 0))
+    let _ = dropped
+    print(sorted.len())
+
+    var words = [String.from("delta"), String.from("alpha"), String.from("alpha"), String.from("charlie"), String.from("bravo")]
+    words.sort()
+    words.dedup()
+    let cut = words.drain(1, 3)
+    print(words.len())
+    for w in cut:
+        print(w)
+    for w in words:
+        print(w)

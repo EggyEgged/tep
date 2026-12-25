@@ -1,0 +1,57 @@
+import alloc.collections.HashMap
+import std.http
+
+struct Item:
+    value: usize
+
+fn run_vec_sort_search_dedup(n: usize) -> usize:
+    var values: Vec[usize] = []
+    var state: usize = 123456789
+    for _ in 0..n:
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        values.push((state >> 33) % 2048)
+    values.sort()
+    var hits: usize = 0
+    for i in 0..n:
+        let key: usize = i % 2048
+        if values.binary_search(&key).is_ok():
+            hits += 1
+    values.dedup()
+    return hits * 100000 + values.len()
+
+@export("bench_work")
+pub extern "C" fn bench_work(which: usize, n: usize) -> usize:
+    var total: usize = 0
+    if which == 0:
+        var map: HashMap[usize, usize] = HashMap.new()
+        for i in 0..n:
+            let _ = map.insert(i, i)
+        for i in 0..n:
+            total += *map.get(&i).expect("present")
+        var removed: usize = 0
+        for i in 0..n:
+            removed += map.remove(&i).expect("removed")
+        assert(removed == total and map.is_empty())
+        return total
+    elif which == 1:
+        return run_vec_sort_search_dedup(n)
+    elif which == 2:
+        var values: Vec[Item] = Vec.with_capacity(n)
+        for i in 0..n:
+            values.push(Item(value=i))
+        for item in values:
+            total += item.value
+        return total
+    elif which == 3:
+        let chain = RangeIter.new(0, n).into_iter().filter(|x| *x % 2 == 0).map(|x| x * 3 + 1).take(4096)
+        for x in chain:
+            total += x
+        return total
+    else:
+        let raw = "GET /tasks?status=open&limit=20 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nUser-Agent: bench/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        for _ in 0..n:
+            let req = http.parse_request(String.from(raw)).expect("valid")
+            total += req.target.len()
+            total += req.header("host").expect("host").len()
+            total += req.header("connection").expect("connection").len()
+        return total

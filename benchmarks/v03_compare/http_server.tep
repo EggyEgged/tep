@@ -1,0 +1,35 @@
+import std.env
+import std.http
+import std.io
+import std.net
+
+fn main() -> Result[(), io.Error]:
+    let args = env.args()?
+    var max_requests: u64 = 200
+    if args.len() > 1:
+        max_requests = args[1].parse_u64().expect("max_requests")
+    let listener = net.TcpListener.bind("127.0.0.1", 0)?
+    listener.set_timeout(30000)?
+    let port = listener.local_port()?
+    print(f"http://127.0.0.1:{port}/")
+    io.flush()?
+    var handled: u64 = 0
+    while handled < max_requests:
+        var peer = listener.accept()?
+        peer.set_timeout(5000)?
+        match http.read_request(&mut peer):
+            case Err(_):
+                let _ = http.write_response(&mut peer, &http.Response.text(400, "bad"))
+            case Ok(req):
+                if req.method.as_str() == "GET" and req.path.as_str() == "/ping":
+                    let resp = http.Response.text(200, "pong")
+                    match http.write_response(&mut peer, &resp):
+                        case Ok(_):
+                            pass
+                        case Err(err):
+                            let msg = err.message()
+                            panic(msg.as_str())
+                else:
+                    let _ = http.write_response(&mut peer, &http.Response.text(404, "missing"))
+        handled += 1
+    return Ok(())

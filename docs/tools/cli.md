@@ -21,14 +21,21 @@ and long literals can exceed this width. Add `--check` to avoid writes.
 and methods in the target file. `--deny-warnings` makes warnings fail CI.
 
 `tep doc` checks the library root, or the executable root when no library exists,
-and writes `build/doc/index.html`. In file mode it uses the named source.
-Use `--out-dir` to choose another directory. The page includes public signatures,
-documentation comments, public fields, variants, trait members and public inherent
-methods. The local search field filters declarations by all typed words. Re-exports are shown as imports. Cross-package links are pending.
+and writes `build/doc/index.html` (plus submodule pages, source links, trait
+impl listings, and a virtual workspace index page in 0.3.0-dev.2). In file mode
+it uses the named source. Use `--out-dir` to choose another directory. The page
+includes public signatures, documentation comments, public fields, variants,
+trait members and public inherent methods. The local search field filters
+declarations by all typed words. Re-exports are shown as imports.
+`tep test --doc` compiles and runs ```` ```tep ```` examples extracted from
+documentation comments.
 
 `tep lsp` uses framed JSON-RPC on standard input and output with UTF-16 positions.
 It accepts full document updates and provides diagnostics, formatting, declaration
-completion, document symbols, hover and definition lookup in the current file.
+and dot completion, document symbols, `workspace/symbol`, hover,
+`textDocument/references`, `textDocument/prepareRename`, and definition lookup
+powered by a read-only checked workspace index (`tools/tep/src/lsp/index.rs`)
+covering cross-file and cross-package declarations.
 For existing local files the server checks the package entry with unsaved
 buffers overlaid on disk sources, including path dependencies. It publishes
 versioned diagnostics for open files reachable from that entry. It never
@@ -122,6 +129,13 @@ Generated headers accompany C library artifacts. Write completed outputs by atom
 ### Incremental builds
 
 Cache keys include the compiler and library build identities, source content, dependency interfaces and required generic bodies, target, active features, profile, code generation flags and relevant native link inputs. Keep diagnostic spans tied to the current source. An implementation-only edit can reuse downstream checking when the exported interface is unchanged. Recompile downstream specializations when their generic bodies change.
+
+In 0.3.0-dev.2, project builds use a receipted pre-frontend BLAKE3
+fingerprint cache (`tools/tep/src/cache.rs`) keyed by compiler version, host
+object digest, Clang version, dependency graph, profile, emit kind, target
+paths, and source digests. An unchanged rebuild skips parsing, checking, IR
+emission, and Clang (15.97 ms warm vs 307.04 ms cold on `examples/apps/jsonfmt`).
+Single-file builds still run the frontend before artifact reuse.
 
 For cross-compilation validate the target library, linker and ABI configuration before expensive code generation. A build can succeed without a runner. `run` and `test` on a non-host target require a configured runner or `test --no-run`. Never silently run a host substitute.
 

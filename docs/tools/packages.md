@@ -116,8 +116,12 @@ tep run -p calc --frozen
 Commands at a virtual root visit members in package-name order. Run and
 interpret need a single selection. Output paths are under build/NAME at
 the workspace root. Inside a member, normal standalone package rules apply.
-A top-level build still checks the sources. Native reuse requires a matching
-artifact receipt including graph identity, IR, profile and toolchain.
+A top-level build checks sources on the first pass and reuses unchanged
+project outputs via the receipted pre-frontend BLAKE3 fingerprint cache
+(`tools/tep/src/cache.rs`, introduced in 0.3.0-dev.2). Native reuse requires
+a matching artifact receipt including graph identity, IR, profile and toolchain.
+`tep doc` at a virtual root generates a workspace index page linking all
+members.
 There is no unified workspace lock, feature resolution or default-member list.
 
 Features can add API and dependencies. They must not remove existing API, change the representation of a shared type or silently choose incompatible C libraries. Separate mutually exclusive platform backends into distinct packages or target configurations. The first design has no package-supplied prebuild scripts.

@@ -22,4 +22,75 @@ fn main() -> Result[(), io.Error]:
     assert(cwd.output()?.stdout_text()?.as_str() == "/\n")
     assert(process.Command.new("false").status()? == 1)
     assert(process.Command.new("/tep-missing-process-fixture-031").output().is_err())
+
+    # env, env_remove, env_clear
+    var env_cmd = process.Command.new("env")
+    env_cmd.env_clear()
+    env_cmd.env("TEP_A", "1")
+    env_cmd.env("TEP_B", "2")
+    env_cmd.env_remove("TEP_B")
+    let env_out = env_cmd.output()?.stdout_text()?
+    assert(env_out.as_str() == "TEP_A=1\n")
+
+    # Large stdin_bytes fed concurrently with stdout capture (no pipe deadlock).
+    var big = "x".repeat(131072)
+    var cat_cmd = process.Command.new("cat")
+    cat_cmd.stdin_bytes(big.bytes())
+    let cat_out = cat_cmd.output()?
+    assert(cat_out.status == 0 and cat_out.stdout.len() == 131072)
+
+    # Child closing stdin early must not kill parent with SIGPIPE.
+    var early_cmd = process.Command.new("true")
+    early_cmd.stdin_bytes(big.bytes())
+    assert(early_cmd.output()?.status == 0)
+
+    # stdin_null reads EOF immediately.
+    var null_cmd = process.Command.new("cat")
+    null_cmd.stdin_null()
+    assert(null_cmd.output()?.stdout.is_empty())
+
+    # max_output_bytes cap fails with EMSGSIZE (90) on stdout and stderr.
+    var cap_out = process.Command.new("printf")
+    cap_out.arg("0123456789")
+    cap_out.max_output_bytes(5)
+    assert(cap_out.output().unwrap_err().code() == 90)
+
+    var cap_err = process.Command.new("sh")
+    cap_err.arg("-c")
+    cap_err.arg("printf '0123456789' >&2")
+    cap_err.max_output_bytes(5)
+    assert(cap_err.output().unwrap_err().code() == 90)
+
+    # timeout_ms fails with ETIMEDOUT on both output() and status().
+    var slow_out = process.Command.new("sleep")
+    slow_out.arg("5")
+    slow_out.timeout_ms(50)
+    assert(slow_out.output().unwrap_err().is_timed_out())
+
+    var slow_st = process.Command.new("sleep")
+    slow_st.arg("5")
+    slow_st.timeout_ms(50)
+    assert(slow_st.status().unwrap_err().is_timed_out())
+
+    # Managed Child handle: spawn, id, try_wait, wait, wait_timeout, kill, idempotent post-wait.
+    var ok_spawn = process.Command.new("true")
+    var h1 = ok_spawn.spawn()?
+    assert(h1.id() > 0)
+    assert(h1.wait()? == 0)
+    assert(h1.wait()? == 0)
+    assert(h1.try_wait()?.expect("cached") == 0)
+    h1.kill()?
+
+    var sleep_cmd = process.Command.new("sleep")
+    sleep_cmd.arg("5")
+    var h2 = sleep_cmd.spawn()?
+    assert(h2.wait_timeout(30)?.is_none())
+    h2.kill()?
+    let killed = h2.wait()?
+    assert(killed == 128 + 9)
+    h2.kill()?
+
+    # Dropping an unwaited Child kills and reaps it safely.
+    var h3 = sleep_cmd.spawn()?
+    assert(h3.id() > 0)
     return Ok(())

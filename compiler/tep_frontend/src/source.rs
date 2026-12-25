@@ -206,6 +206,7 @@ impl Diagnostic {
         } else {
             ""
         };
+        let dim = if color { "\x1b[36m" } else { "" };
         let reset = if color { "\x1b[0m" } else { "" };
         let mut out = format!(
             "{head}{}[{}]{reset} {}\n",
@@ -213,33 +214,175 @@ impl Diagnostic {
             self.code,
             self.message
         );
-        let mut excerpt = |s: Span, msg: &str, mark: &str| {
+        let max_line = std::iter::once(self.span)
+            .chain(self.labels.iter().map(|(s, _)| *s))
+            .map(|s| {
+                let src = &sources[s.file];
+                let end = s.end.max(s.start).min(src.text.len());
+                src.line(end) + 1
+            })
+            .max()
+            .unwrap_or(1);
+        let gutter = max_line.to_string().len().max(3);
+        let pad = " ".repeat(gutter);
+
+        let render_span = |out: &mut String, s: Span, msg: &str, mark: &str, show_header: bool| {
             let src = &sources[s.file];
-            let (line, col) = src.location(s.start);
-            let line_text = src.line_text(line - 1);
-            let width = if src.line(s.end) == line - 1 {
-                src.location(s.end).1.saturating_sub(col)
+            let start = s.start.min(src.text.len());
+            let raw_end = s.end.max(start).min(src.text.len());
+            let (start_line, col) = src.location(start);
+            let line_idx = start_line - 1;
+            let line_text = src.line_text(line_idx);
+            if show_header {
+                let _ = writeln!(
+                    out,
+                    "{pad} {dim}-->{reset} {}:{start_line}:{col}",
+                    src.path.display()
+                );
+            }
+            let end_idx = src.line(raw_end);
+            // Avoid printing a trailing empty line if raw_end lands at col 1 of the next line.
+            let effective_end_idx =
+                if end_idx > line_idx && src.lines.get(end_idx).copied() == Some(raw_end) {
+                    end_idx - 1
+                } else {
+                    end_idx
+                };
+            if effective_end_idx == line_idx {
+                let end_col = src.location(raw_end).1;
+                let width = end_col.saturating_sub(col).max(1);
+                let _ = writeln!(
+                    out,
+                    "{start_line:>gutter$} | {line_text}\n{pad} | {}{head}{}{reset}{}",
+                    " ".repeat(col - 1),
+                    mark.repeat(width),
+                    msg
+                );
             } else {
-                line_text.width().saturating_sub(col - 1)
-            };
-            let _ = writeln!(
-                out,
-                "  --> {}:{line}:{col}\n{line:>3} | {line_text}\n    | {}{head}{}{reset}{}",
-                src.path.display(),
-                " ".repeat(col - 1),
-                mark.repeat(width.max(1)),
-                msg
-            );
+                let first_width = line_text.width().saturating_sub(col - 1).max(1);
+                let _ = writeln!(
+                    out,
+                    "{start_line:>gutter$} | {line_text}\n{pad} | {}{head}{}{reset}",
+                    " ".repeat(col - 1),
+                    mark.repeat(first_width),
+                );
+                if effective_end_idx > line_idx + 1 {
+                    let _ = writeln!(out, "{pad} | ...");
+                }
+                let end_line = effective_end_idx + 1;
+                let end_text = src.line_text(effective_end_idx);
+                let end_width = if end_idx == effective_end_idx {
+                    src.location(raw_end).1.saturating_sub(1)
+                } else {
+                    end_text.width()
+                }
+                .max(1);
+                let _ = writeln!(
+                    out,
+                    "{end_line:>gutter$} | {end_text}\n{pad} | {head}{}{reset}{}",
+                    mark.repeat(end_width),
+                    msg
+                );
+            }
         };
-        excerpt(self.span, "", "^");
-        for (s, msg) in &self.labels {
-            excerpt(*s, &format!(" {msg}"), "-");
+
+        render_span(&mut out, self.span, "", "^", true);
+
+        // Group secondary labels by file, keeping the primary file first and
+        // preserving first-seen order for other files.
+        let mut file_order: Vec<FileId> = Vec::new();
+        for &(s, _) in &self.labels {
+            if !file_order.contains(&s.file) {
+                file_order.push(s.file);
+            }
+        }
+        if let Some(pos) = file_order.iter().position(|&f| f == self.span.file) {
+            file_order.remove(pos);
+            file_order.insert(0, self.span.file);
+        }
+        for file in file_order {
+            let mut group: Vec<(Span, &str)> = self
+                .labels
+                .iter()
+                .filter(|(s, _)| s.file == file)
+                .map(|(s, m)| (*s, m.as_str()))
+                .collect();
+            group.sort_by_key(|(s, _)| (s.start, s.end));
+            let same_as_primary = file == self.span.file;
+            for (idx, (s, msg)) in group.into_iter().enumerate() {
+                let show_header = !same_as_primary && idx == 0;
+                if show_header {
+                    let _ = writeln!(out, "{pad} |");
+                }
+                render_span(&mut out, s, &format!(" {msg}"), "-", show_header);
+            }
         }
         if let Some(help) = &self.help {
             let _ = writeln!(out, " help: {help}");
         }
         out
     }
+}
+
+/// Return the closest candidate identifier for a typo, or `None` if no match is close enough.
+pub fn suggest_name<'a>(
+    target: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    if target.is_empty() {
+        return None;
+    }
+    let max_dist = match target.chars().count() {
+        0..=2 => 1,
+        3..=5 => 2,
+        n => (n / 3).max(2),
+    };
+    let mut best: Option<(&'a str, usize)> = None;
+    for candidate in candidates {
+        if candidate == target {
+            return None;
+        }
+        if candidate.is_empty() {
+            continue;
+        }
+        let dist = damerau_levenshtein(target, candidate);
+        if dist == 0 || dist > max_dist {
+            continue;
+        }
+        match best {
+            Some((prev, prev_dist))
+                if dist > prev_dist || (dist == prev_dist && candidate >= prev) => {}
+            _ => best = Some((candidate, dist)),
+        }
+    }
+    best.map(|(name, _)| name)
+}
+
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let m = a.len();
+    let n = b.len();
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in dp.iter_mut().enumerate().take(m + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate().take(n + 1) {
+        *cell = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut val = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                val = val.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = val;
+        }
+    }
+    dp[m][n]
 }
 
 #[cfg(test)]
@@ -260,5 +403,37 @@ mod tests {
         let err = db.add_bytes("file", vec![b'a', 0xff]).unwrap_err();
         assert_eq!(err.json(&db)["primary"]["end"], 2);
         assert!(err.render(&db, false).contains("file:1:2"));
+    }
+    #[test]
+    fn dynamic_gutter_and_grouped_labels_and_multiline() {
+        let mut text = String::new();
+        for i in 1..=1005 {
+            let _ = writeln!(text, "let v{i} = {i}");
+        }
+        let mut db = Sources::default();
+        let a = db.add("a.tep", text);
+        let b = db.add("b.tep", "fn helper():\n    pass\n");
+        let start = db[a].offset(1002, 4).unwrap();
+        let end = db[a].offset(1004, 8).unwrap();
+        let l1 = db[a].offset(0, 4).unwrap();
+        let d = Diagnostic::new("E0301", db[a].span(start, end), "mismatch")
+            .label(db[a].span(l1, l1 + 2), "first")
+            .label(db[b].span(3, 9), "in other file")
+            .label(db[a].span(start, start + 2), "same file");
+        let rendered = d.render(&db, false);
+        assert!(rendered.contains("1003 | "), "{rendered}");
+        assert!(rendered.contains("1005 | "), "{rendered}");
+        assert!(rendered.contains("     | ..."), "{rendered}");
+        assert_eq!(rendered.matches("--> a.tep").count(), 1, "{rendered}");
+        assert_eq!(rendered.matches("--> b.tep").count(), 1, "{rendered}");
+    }
+    #[test]
+    fn suggest_closest_name() {
+        let names = ["println", "print", "format", "length", "counter"];
+        assert_eq!(suggest_name("prnt", names), Some("print"));
+        assert_eq!(suggest_name("cuonter", names), Some("counter"));
+        assert_eq!(suggest_name("print", names), None);
+        assert_eq!(suggest_name("completely_unrelated", names), None);
+        assert_eq!(suggest_name("", names), None);
     }
 }

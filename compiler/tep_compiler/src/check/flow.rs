@@ -75,15 +75,6 @@ impl Checker<'_> {
                 ty,
                 value,
             } => {
-                if !mutable
-                    && ty.is_none()
-                    && let PatKind::Bind(name) = &pat.kind
-                    && let Some(chain) = self.chain(value)
-                    && chain.lazy()
-                {
-                    self.pipeline(chain, Some(&Name::new(name.clone(), pat.span)), None, span)?;
-                    return Ok(());
-                }
                 let ty = ty
                     .as_ref()
                     .map(|t| self.world.value_with(t, &self.sig.params))
@@ -282,11 +273,15 @@ impl Checker<'_> {
             (index, limit, None)
         } else {
             let source_id = self.expr(source, None)?;
+            let source_ty = self.ty(source_id);
+            if !source_ty.is_adt("Vec")
+                && (self.world.satisfies(&source_ty, "Iterator")
+                    || self.world.satisfies(&source_ty, "IntoIterator"))
+            {
+                return self.custom_loop(source_id, pat, body, span);
+            }
             let id = self.sequence_owner(source_id, source.span);
             let it = self.ty(id);
-            if self.world.satisfies(&it, "Iterator") || self.world.satisfies(&it, "IntoIterator") {
-                return self.custom_loop(id, pat, body, span);
-            }
             let (seq, mode, place) = match it {
                 Ty::Ref(m, inner) => (*inner, Some(m), Place::new(id).project(Projection::Deref)),
                 t => (t, None, Place::new(id)),

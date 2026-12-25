@@ -132,3 +132,7 @@ Default warnings include unused imports, unnecessary mutability, accidental shad
 Use `tep check file.tep --message-format json` to retain the code, primary
 byte span, labels and repair text. A future-use label is one witness in the
 control-flow graph. It need not identify the chronologically last use.
+In 0.3.0-dev.2, `tep_frontend` also renders dynamic line-number gutters,
+grouped labels, multiline spans, and closest-name suggestions, and
+`tep lint --missing-docs` checks public declarations and methods across the
+target file.

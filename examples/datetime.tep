@@ -1,0 +1,104 @@
+import std.time
+
+fn check_leap_years():
+    assert(time.Date.is_leap_year(2000))
+    assert(time.Date.is_leap_year(2024))
+    assert(time.Date.is_leap_year(1600))
+    assert(time.Date.is_leap_year(0))
+    assert(time.Date.is_leap_year(-400))
+    assert(not time.Date.is_leap_year(1900))
+    assert(not time.Date.is_leap_year(2100))
+    assert(not time.Date.is_leap_year(2025))
+    assert(not time.Date.is_leap_year(-100))
+    assert(time.Date.days_in_month(2000, 2) == 29)
+    assert(time.Date.days_in_month(1900, 2) == 28)
+    assert(time.Date.days_in_month(2026, 4) == 30)
+    assert(time.Date.days_in_month(2026, 13) == 0)
+
+fn check_hinnant_roundtrip():
+    let samples: Vec[(i32, u8, u8)] = [
+        (-4000, 1, 1),
+        (-400, 2, 29),
+        (-1, 12, 31),
+        (0, 1, 1),
+        (0, 2, 29),
+        (1, 1, 1),
+        (1600, 2, 29),
+        (1900, 3, 1),
+        (1969, 12, 31),
+        (1970, 1, 1),
+        (2000, 1, 1),
+        (2000, 2, 29),
+        (2026, 12, 25),
+        (2100, 3, 1),
+        (9999, 12, 31),
+    ]
+    for i in 0..samples.len():
+        let (y, m, d) = samples[i]
+        let date = time.Date.from_ymd(y, m, d).expect("valid sample date")
+        let days = date.days_since_epoch()
+        let back = time.Date.from_days_since_epoch(days)
+        assert(back.year == y and back.month == m and back.day == d)
+        let iso = date.format_iso()
+        let parsed = time.Date.parse_iso(&iso).expect("valid ISO date")
+        assert(parsed.year == y and parsed.month == m and parsed.day == d)
+
+    let epoch = time.Date.from_ymd(1970, 1, 1).expect("epoch")
+    assert(epoch.days_since_epoch() == 0)
+    assert(epoch.day_of_week() == 4)
+    assert(epoch.day_of_year() == 1)
+    let y2k = time.Date.from_ymd(2000, 1, 1).expect("y2k")
+    assert(y2k.day_of_week() == 6)
+    let leap_end = time.Date.from_ymd(2024, 12, 31).expect("leap end")
+    assert(leap_end.day_of_year() == 366)
+    let pre = time.Date.from_ymd(1969, 12, 31).expect("pre-epoch")
+    assert(pre.days_since_epoch() == -1)
+
+fn check_iso_parsing():
+    let dt = time.DateTime.parse_iso("2024-02-29T23:59:59.123456Z").expect("valid leap timestamp")
+    assert(dt.format_iso().as_str() == "2024-02-29T23:59:59.123456Z")
+    let utc = dt.to_utc()
+    assert(utc.to_timestamp().unix_seconds() == dt.to_timestamp().unix_seconds())
+
+    let shifted = time.DateTime.parse_iso("2026-12-25T10:30:00+05:30").expect("offset timestamp")
+    assert(shifted.to_utc().format_iso().as_str() == "2026-12-25T05:00:00Z")
+    assert(shifted.to_timestamp().to_datetime(shifted.offset).format_iso().as_str() == "2026-12-25T10:30:00+05:30")
+
+    let neg = time.Timestamp.from_unix(-1, 500000000)
+    assert(neg.to_utc_datetime().format_iso().as_str() == "1969-12-31T23:59:59.5Z")
+    assert(neg.add_duration(&time.Duration.from_millis(750)).to_utc_datetime().format_iso().as_str() == "1970-01-01T00:00:00.25Z")
+    assert(neg.sub_duration(&time.Duration.from_millis(750)).to_utc_datetime().format_iso().as_str() == "1969-12-31T23:59:58.75Z")
+
+    # Strict rejections: invalid calendar dates, times, fractions, offsets, trailing junk.
+    assert(time.DateTime.parse_iso("2025-02-29T00:00:00Z").is_none())
+    assert(time.DateTime.parse_iso("1900-02-29T00:00:00Z").is_none())
+    assert(time.DateTime.parse_iso("2026-04-31T00:00:00Z").is_none())
+    assert(time.DateTime.parse_iso("2026-13-01T00:00:00Z").is_none())
+    assert(time.DateTime.parse_iso("2026-01-01T24:00:00Z").is_none())
+    assert(time.DateTime.parse_iso("2026-01-01T00:60:00Z").is_none())
+    assert(time.DateTime.parse_iso("2026-01-01T00:00:00.Z").is_none())
+    assert(time.DateTime.parse_iso("2026-01-01T00:00:00.1234567890Z").is_none())
+    assert(time.DateTime.parse_iso("2026-01-01T00:00:00+24:00").is_none())
+    assert(time.DateTime.parse_iso("2026-01-01T00:00:00+01:60").is_none())
+    assert(time.DateTime.parse_iso("2026-01-01T00:00:00Z ").is_none())
+    assert(time.DateTime.parse_iso("2026-01-01 00:00:00Z").is_none())
+
+fn check_durations():
+    let d1 = time.Duration.from_secs(3)
+    let d2 = time.Duration.from_millis(250)
+    let sum = d1.checked_add(&d2).expect("duration add")
+    assert(sum.as_secs() == 3)
+    assert(sum.subsec_nanos() == 250000000)
+    assert(sum.as_secs_f64() == 3.25)
+    assert(d2.checked_sub(&d1).is_none())
+    assert(d2.saturating_sub(&d1).as_nanos() == 0)
+    let max_d = time.Duration.from_nanos(u64.MAX)
+    assert(max_d.checked_add(&time.Duration.from_nanos(1)).is_none())
+
+fn main():
+    check_leap_years()
+    check_hinnant_roundtrip()
+    check_iso_parsing()
+    check_durations()
+    let christmas = time.DateTime.parse_iso("2026-12-25T00:00:00Z").expect("christmas")
+    print(christmas.format_iso())
