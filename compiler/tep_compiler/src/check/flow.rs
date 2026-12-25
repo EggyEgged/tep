@@ -117,9 +117,25 @@ impl Checker<'_> {
                 };
                 self.return_value(id, span);
             }
+            StmtKind::Assign(dest, op, rhs)
+                if op == "=" && matches!(dest.kind, ExprKind::Tuple(_)) =>
+            {
+                let mut targets = vec![];
+                let ty = self.tuple_targets(dest, Place::new(0), &mut targets)?;
+                // Evaluate the complete right side before replacing any local.
+                let tuple = self.expr(rhs, Some(&ty))?;
+                for (target, mut field) in targets {
+                    field.base = tuple;
+                    self.emit(Op::Set(target, Rvalue::Read(field)), span);
+                }
+            }
             StmtKind::Assign(dest, op, rhs) => {
                 let storage = self.storage(dest, false)?;
                 storage.writable(&self.body, dest.span)?;
+                if op != "=" && matches!(storage.ty, Ty::Adt(..) | Ty::Param(_)) {
+                    self.arithmetic(op, storage, Some(rhs), span)?;
+                    return Ok(());
+                }
                 let p = storage.place;
                 let ty = storage.ty;
                 self.world.ensure_sized(&ty, dest.span)?;
@@ -216,6 +232,95 @@ impl Checker<'_> {
         }
         Ok(())
     }
+    fn tuple_targets(
+        &mut self,
+        dest: &Expr,
+        path: Place,
+        targets: &mut Vec<(Place, Place)>,
+    ) -> DResult<Ty> {
+        match &dest.kind {
+            ExprKind::Tuple(xs) => {
+                let fields = xs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        self.tuple_targets(x, path.clone().project(Projection::Field(i)), targets)
+                    })
+                    .collect::<DResult<_>>()?;
+                Ok(Ty::tuple(fields))
+            }
+            ExprKind::Name(_) => {
+                let target = self.storage(dest, false)?;
+                target.writable(&self.body, dest.span)?;
+                if targets.iter().any(|(p, _)| *p == target.place) {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        dest.span,
+                        "duplicate tuple assignment target",
+                    ));
+                }
+                targets.push((target.place, path));
+                Ok(target.ty)
+            }
+            _ => Err(Diagnostic::new(
+                "E0301",
+                dest.span,
+                "tuple assignment requires mutable local names",
+            )),
+        }
+    }
+
+    pub(super) fn repeat_array(
+        &mut self,
+        item: &Expr,
+        count: &Name,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> DResult<Local> {
+        let length = self
+            .world
+            .length_argument(count, &self.sig.params, &mut vec![])?;
+        let len = match &length {
+            Ty::Const(n) => *n,
+            // No abstract MIR is emitted. Check the one evaluated element and
+            // enforce Copy here, then expand the aggregate at specialization.
+            Ty::Param(_) => 1,
+            _ => {
+                return Err(Diagnostic::new(
+                    "E0301",
+                    count.span,
+                    "expected an array length",
+                ));
+            }
+        };
+        // The aggregate MIR lists each operand, unlike the compact array type.
+        if len > 65536 {
+            return Err(Diagnostic::unsupported(
+                count.span,
+                "array repetition above 65536 elements",
+            ));
+        }
+        let want = expected.map(|t| self.inf.resolve(t));
+        let element = match &want {
+            Some(Ty::Array(t, _) | Ty::BoundArray(t, _)) => Some(t.as_ref()),
+            _ => None,
+        };
+        let id = self.expr(item, element)?;
+        let ty = self.ty(id);
+        if (len > 1 || matches!(length, Ty::Param(_))) && !self.world.copy(&ty) {
+            return Err(Diagnostic::new(
+                "E0401",
+                item.span,
+                "array repetition requires a Copy element",
+            ));
+        }
+        Ok(self.value(
+            Ty::array(ty, length),
+            Rvalue::Aggregate(None, vec![id; len]),
+            span,
+        ))
+    }
+
     pub(super) fn bind_pattern(
         &mut self,
         pat: &Pattern,
@@ -254,6 +359,25 @@ impl Checker<'_> {
             return Ok(());
         }
         let mut text_iter = None;
+        let mut inclusive = false;
+        let mut step = None;
+        let range_source = if let ExprKind::Call(callee, args) = &source.kind
+            && let ExprKind::Field(base, method) = &callee.kind
+            && method.kind == "step_by"
+            && matches!(&base.kind, ExprKind::Binary(op, _, _) if op == ".." || op == "..=")
+        {
+            super::expr::arity(args.len(), 1, source.span)?;
+            if args[0].0.is_some() {
+                return Err(Diagnostic::new(
+                    "E0301",
+                    source.span,
+                    "pass the range step positionally",
+                ));
+            }
+            (base.as_ref(), Some(&args[0].1))
+        } else {
+            (source, None)
+        };
         let (index, limit, sequence) = if let ExprKind::Call(callee, args) = &source.kind
             && let ExprKind::Field(base, method) = &callee.kind
             && matches!(method.kind.as_str(), "lines" | "chars")
@@ -276,12 +400,24 @@ impl Checker<'_> {
             let index = self.constant(Ty::USIZE, Constant::Int(0), source.span);
             text_iter = Some((view, method.kind == "lines"));
             (index, n, None)
-        } else if let ExprKind::Binary(op, a, b) = &source.kind
-            && op == ".."
+        } else if let ExprKind::Binary(op, a, b) = &range_source.0.kind
+            && matches!(op.as_str(), ".." | "..=")
         {
             let numeric = self.inf.fresh(Class::Integer, source.span);
             let index = self.expr(a, Some(&numeric))?;
             let limit = self.expr(b, Some(&numeric))?;
+            inclusive = op == "..=";
+            if let Some(e) = range_source.1 {
+                let stride = self.expr(e, Some(&numeric))?;
+                let zero = self.constant(numeric, Constant::Int(0), e.span);
+                let valid = self.value(Ty::Bool, Rvalue::Binary(">".into(), stride, zero), e.span);
+                self.value(
+                    Ty::Unit,
+                    Rvalue::Builtin(Builtin::Assert, vec![valid]),
+                    e.span,
+                );
+                step = Some(stride);
+            }
             (index, limit, None)
         } else {
             let source_id = self.expr(source, None)?;
@@ -324,7 +460,7 @@ impl Checker<'_> {
         self.current = test;
         let more = self.value(
             Ty::Bool,
-            Rvalue::Binary("<".into(), index, limit),
+            Rvalue::Binary(if inclusive { "<=" } else { "<" }.into(), index, limit),
             source.span,
         );
         self.end(Term::If(more, run, exit));
@@ -371,7 +507,30 @@ impl Checker<'_> {
         self.loops.pop();
         self.jump(advance);
         self.current = advance;
-        if text_iter.is_none() {
+        if let Some(stride) = step {
+            // Overshooting the maximum is a normal end condition.
+            let next = self.value(
+                Ty::option(ty),
+                Rvalue::Builtin(Builtin::Checked("add".into()), vec![index, stride]),
+                source.span,
+            );
+            let more = self.has_tag(&Place::new(next), 1, source.span);
+            let update = self.new_block();
+            self.end(Term::If(more, update, exit));
+            self.current = update;
+            let value = self.take_payload(next, 1, source.span);
+            self.set(index, Rvalue::Read(Place::new(value)), source.span);
+        } else if text_iter.is_none() {
+            if inclusive {
+                let done = self.value(
+                    Ty::Bool,
+                    Rvalue::Binary("==".into(), index, limit),
+                    source.span,
+                );
+                let update = self.new_block();
+                self.end(Term::If(done, exit, update));
+                self.current = update;
+            }
             let one = self.constant(ty, Constant::Int(1), source.span);
             self.set(index, Rvalue::Binary("+".into(), index, one), source.span);
         }

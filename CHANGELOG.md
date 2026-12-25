@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### 0.7.0-dev.1 · experimental metaprogramming and language ergonomics
+
+- Extended bounded constant evaluation with text operations, array
+  traversal, assertion messages, constant lengths, associated constants
+  and privacy-aware [type and declaration queries](docs/reference/reflection.md).
+- Added [file-local macros](docs/reference/macros.md), `tep expand`,
+  [ten structural derives](docs/reference/derive.md) and checked record,
+  enum and collection codecs in [std.json](docs/systems/structured.md).
+- Added named calls, literal defaults, typed rest arguments, multiline
+  closures, contextual generic function values and a restricted borrowed
+  closure result. Added record shorthand, updates, expected enum variants,
+  `.?` optional access, lazy `??` and expression-level `if`.
+- Added [comprehensions](docs/reference/comprehensions.md), map and set
+  literals, spreads, fixed repetition, inclusive and stepped iteration,
+  interval and sequence patterns, conditional bindings and tuple assignment.
+- Added raw and multiline strings, precision, bases, width and alignment,
+  scalar text conversions, explicit operator traits, associated type
+  defaults, static generic interfaces, uniform generic destruction and
+  recursive owned data through Box and Vec.
+- Updated formatting, editor support, package loading, API rendering,
+  diagnostics and [examples](examples/metaprogramming/README.md).
+  All 17 target descriptions and the original examples remain in place.
+
+Compatibility notes for edition 1 are in [the tracker](PROGRESS.md).
+The scope and restrictions of this development checkpoint remain experimental.
+
 ### 0.6.0-dev.1 · experimental cross-compilation and WebAssembly
 
 - Added [17 target descriptions](docs/project/platforms.md), target-sized

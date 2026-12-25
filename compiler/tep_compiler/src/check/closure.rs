@@ -11,9 +11,11 @@ fn names(e: &Expr, bound: &mut Vec<String>, out: &mut Vec<Name>) {
     };
     match &e.kind {
         ExprKind::Name(n) => record(n),
-        ExprKind::Field(x, _) | ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::Await(x) => {
-            names(x, bound, out)
-        }
+        ExprKind::Field(x, _)
+        | ExprKind::Repeat(x, _)
+        | ExprKind::Unary(_, x)
+        | ExprKind::Try(x)
+        | ExprKind::Await(x) => names(x, bound, out),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             names(a, bound, out);
             names(b, bound, out)
@@ -31,7 +33,7 @@ fn names(e: &Expr, bound: &mut Vec<String>, out: &mut Vec<Name>) {
         }
         ExprKind::Format(parts) => {
             for p in parts {
-                if let FormatItem::Expr(expr) = p {
+                if let FormatItem::Expr(expr, _) = p {
                     names(expr, bound, out);
                 }
             }
@@ -63,7 +65,10 @@ fn names(e: &Expr, bound: &mut Vec<String>, out: &mut Vec<Name>) {
 fn pat_names(pat: &Pattern, bound: &mut Vec<String>) {
     match &pat.kind {
         PatKind::Bind(n) => bound.push(n.clone()),
-        PatKind::Path(_, Some(ps)) | PatKind::Tuple(ps) | PatKind::Or(ps) => {
+        PatKind::Path(_, Some(ps))
+        | PatKind::Sequence(ps, _)
+        | PatKind::Tuple(ps)
+        | PatKind::Or(ps) => {
             for p in ps {
                 pat_names(p, bound);
             }
@@ -73,7 +78,11 @@ fn pat_names(pat: &Pattern, bound: &mut Vec<String>) {
                 pat_names(p, bound);
             }
         }
-        PatKind::Wild | PatKind::Lit(_) | PatKind::Path(_, None) => {}
+        PatKind::At(n, p) => {
+            bound.push(n.kind.clone());
+            pat_names(p, bound);
+        }
+        PatKind::Range(..) | PatKind::Wild | PatKind::Lit(_) | PatKind::Path(_, None) => {}
     }
 }
 
@@ -150,9 +159,12 @@ fn stmt_names(stmt: &Stmt, bound: &mut Vec<String>, out: &mut Vec<Name>) {
 fn capture_mode(checker: &Checker<'_>, id: Local) -> AccessMode {
     let mut mode = Shared;
     for inst in checker.body.blocks.iter().flat_map(|b| &b.stmts) {
-        let Op::Set(_, rhs) = &inst.kind else {
+        let Op::Set(dest, rhs) = &inst.kind else {
             continue;
         };
+        if dest.base == id {
+            mode = Exclusive;
+        }
         match rhs {
             Rvalue::Object(true, p, _) | Rvalue::Borrow(true, p) | Rvalue::Slice(true, p, _)
                 if p.base == id =>
@@ -177,6 +189,13 @@ fn capture_mode(checker: &Checker<'_>, id: Local) -> AccessMode {
 fn adjust(body: &mut Body, id: Local, mutable: bool) {
     body.locals[id].ty = body.ty(id).clone().reference(mutable);
     for inst in body.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        // A block closure can assign to a capture. Adjust both sides of
+        // the instruction, including when a compound update reads it too.
+        if let Op::Set(dest, _) = &mut inst.kind
+            && dest.base == id
+        {
+            dest.path.insert(0, Projection::Deref);
+        }
         let p = match &mut inst.kind {
             Op::Bounds(p, _)
             | Op::Reserve(p)
@@ -242,7 +261,9 @@ impl Checker<'_> {
                 .map(|s| s.ty.clone())
                 .chain(inputs.clone())
                 .collect(),
-            output: result.clone().unwrap_or(Ty::Unit),
+            output: result
+                .clone()
+                .unwrap_or_else(|| self.inf.fresh(Class::Any, span)),
             span,
             unsafe_: false,
             export: None,
@@ -257,7 +278,12 @@ impl Checker<'_> {
         for (i, (name, ty)) in free.iter().chain(params).zip(&sig.args).enumerate() {
             child.bind(name, ty.clone(), i < free.len())?;
         }
-        let ret = child.expr(expr, result.as_ref())?;
+        // Explicit returns and the tail expression constrain the same
+        // result variable. No contextual type is needed for a block.
+        let ret = child.expr(expr, Some(&sig.output))?;
+        if result.is_none() && child.ty(ret) == Ty::Never {
+            child.inf.unify(&sig.output, &Ty::Never, span)?;
+        }
         child.return_value(ret, expr.span);
         let output = child.ty(ret);
         let modes: Vec<_> = (0..free.len()).map(|i| capture_mode(&child, i)).collect();
@@ -278,6 +304,11 @@ impl Checker<'_> {
         sig.inputs = (0..body.args)
             .map(|i| Regions::from([(vec![], format!("'capture{i}"))]))
             .collect();
+        // A noncapturing unary closure can have a single elided input
+        // region. Validate its fully inferred signature after inference.
+        if free.is_empty() && inputs.len() == 1 {
+            sig.result_life = sig.inputs[0].clone();
+        }
         self.lifted.push((sig, body));
         let signature = Ty::Fn(inputs, Box::new(output));
         if free.is_empty() {

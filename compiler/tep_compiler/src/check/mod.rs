@@ -2,6 +2,7 @@
 //! may cross into ownership checking and native lowering.
 mod aggregate;
 mod alloc;
+mod arguments;
 mod async_rt;
 mod callable;
 mod calls;
@@ -16,6 +17,7 @@ mod host_async_io;
 mod host_net;
 mod iterate;
 mod matching;
+mod operators;
 mod outcome;
 mod parallel;
 mod pattern;
@@ -33,6 +35,7 @@ use tep_frontend::{
 
 pub fn check(module: Module, config: Config) -> Result<Program, Vec<Diagnostic>> {
     let mut world = World::collect(module, config).map_err(|e| vec![e])?;
+    arguments::validate_defaults(&world).map_err(|e| vec![e])?;
     constants::validate(&world).map_err(|e| vec![e])?;
     let mut functions = BTreeMap::new();
     let mut generated = vec![];
@@ -78,7 +81,7 @@ pub fn check(module: Module, config: Config) -> Result<Program, Vec<Diagnostic>>
     // by this program. In particular scalar/core clients require no allocator.
     let mut pending: Vec<_> = functions
         .keys()
-        .filter(|k| !k.starts_with("__core."))
+        .filter(|k| !k.starts_with("__core.") && !world.builtin_methods.contains(*k))
         .cloned()
         .collect();
     let mut needed = std::collections::BTreeSet::new();
@@ -202,13 +205,17 @@ impl<'a> Checker<'a> {
             for arg in sig.args.iter_mut().chain([&mut sig.output]) {
                 *arg = self.inf.resolve(arg);
             }
-            if self.world.has_ref(&sig.output) {
+            if !self.world.has_ref(&sig.output) {
+                sig.result_life.clear();
+            } else if sig.result_life.is_empty()
+                || !self.world.shared_fn_result(&sig.args, &sig.output)
+            {
                 return Err(Diagnostic::new(
                     "E0411",
                     sig.span,
                     "closure result may contain a borrowed capture",
                 )
-                .help("return an owned value"));
+                .help("return an owned value or borrow from a single shared input of a noncapturing closure"));
             }
             std::mem::swap(&mut self.body, body);
             self.finish(sig)?;
@@ -475,7 +482,34 @@ impl<'a> Checker<'a> {
                             ));
                         }
                     }
-                    Rvalue::Builtin(Builtin::Print(_) | Builtin::FormatAppend, args) => {
+                    Rvalue::Builtin(op @ (Builtin::Print(_) | Builtin::FormatAppend(_)), args) => {
+                        if let Builtin::FormatAppend(spec) = op {
+                            let mut ty = &locals[args[1]].ty;
+                            while let Ty::Ref(_, inner) = ty {
+                                ty = inner;
+                            }
+                            if spec.base != 0 && !matches!(ty, Ty::Int(_)) {
+                                return Err(Diagnostic::new(
+                                    "E0301",
+                                    stmt.span,
+                                    "numeric bases require an integer",
+                                ));
+                            }
+                            if spec.precision.is_some() && !matches!(ty, Ty::Float(_)) {
+                                return Err(Diagnostic::new(
+                                    "E0301",
+                                    stmt.span,
+                                    "precision requires a floating-point value",
+                                ));
+                            }
+                            if spec.align == b'0' && !ty.numeric() {
+                                return Err(Diagnostic::new(
+                                    "E0301",
+                                    stmt.span,
+                                    "zero padding requires a number",
+                                ));
+                            }
+                        }
                         let t = &locals[*args.last().unwrap()].ty;
                         if !self.world.satisfies(t, "Display") {
                             return Err(Diagnostic::new(

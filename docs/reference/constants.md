@@ -30,8 +30,8 @@ Try `tep run examples/systems/lookup.tep`. The example generates a table of popu
 - Use primitive literals, names, integer limits, unary and binary operators, fixed arrays, tuples and plain records. Use named fields to construct a record. Normal field visibility applies.
 - Index fixed arrays with `usize`, read their length and select record fields. Assign to initialized local variables, including array elements and plain fields. Declare the type on an array initializer and on numeric locals when the desired width differs from the default. The evaluator uses local expression context and defaults an unconstrained integer to `i32`. Inference from later uses alone can fail here.
 - Use simple `let` and `var` bindings, `if`, `elif`, `else`, `while`, integer half-open range loops, `continue`, `break`, `return` and `assert`. Both sides of a logical expression are checked. Short-circuiting skips evaluation of the unused operand.
-- Call a non-generic module-level `const fn` with positional arguments. The ordinary type and ownership checker also checks its body. A separate operation check rejects effects such as I/O and calls to ordinary functions even on paths never taken during evaluation. Heap owners, destructors, raw access, unions and bitfield construction are outside this subset.
-- Use `size_of(Type)`, `align_of(Type)` or `offset_of(Type, field)` with a named type or alias. Each returns `usize`. A length may depend on a later declaration's layout. Cyclic dependencies fail. A top-level `const_assert(condition)` requires the boolean expression to evaluate to true.
+- Call a module-level `const fn` with positional arguments. The ordinary type and ownership checker also checks its body. A separate operation check rejects effects such as I/O and calls to ordinary functions even on paths never taken during evaluation. Heap owners, destructors, raw access, unions and bitfield construction are outside this subset.
+- Use `size_of(Type)`, `align_of(Type)` or `offset_of(Type, field)` with a named type or alias. Each returns `usize`. A length may depend on a later declaration's layout. Cyclic dependencies fail. A top-level `const_assert(condition)` requires the boolean expression to evaluate to true. An optional second argument supplies a literal diagnostic message.
 
 ```tep
 @repr(C)
@@ -51,7 +51,81 @@ These layout assertions hold for the targets in the [platform matrix](../project
 
 ## Constant parameters
 
-A type alias may mix types with `const N: usize` parameters. Pass an integer literal or named `usize` constant in the corresponding position. Use the parameter in an array length or forward it to another alias. Alias expansion checks each concrete length against the array limit of 16,777,216 elements. Arbitrary expressions in the brackets, length inference on functions, and constant parameters on nominal records and traits remain unsupported.
+A record, enum, alias or module function may declare `const N: usize`.
+Types can mix type and length arguments. In a type position supply an integer
+literal or named `usize` constant. In calls the lengths are inferred through
+fixed-array arguments, nominal type arguments and expected results. Conflicting
+or unresolved lengths are errors. Specializations with different lengths have
+distinct identities. Inside the body `N` is an immutable `usize` value.
+
+```tep
+struct Buffer[T, const N: usize]:
+    data: [T; N]
+
+const fn fill[const N: usize](byte: u8) -> [u8; N]:
+    return [byte; N]
+
+const HEADER: [u8; 4] = fill(7)
+const_assert(HEADER[3] == 7, "header initialization failed")
+
+fn capacity[T, const N: usize](buffer: &Buffer[T, N]) -> usize:
+    return N
+
+fn main():
+    let packet: Buffer[u8, 4] = Buffer(data=HEADER)
+    print(capacity(&packet))
+```
+
+Try [fixed buffers](../../examples/metaprogramming/buffer.tep). A repeated
+initializer evaluates the element once. More than one element requires
+`Copy`. Runtime repetition is limited to 65,536 elements and constant
+initialization also consumes the evaluation budget. Concrete array lengths
+and constant arguments range from 0 through 16,777,216. Arbitrary length
+arithmetic in brackets, constant parameters on impls or traits, and type
+parameters on `const fn` remain unsupported. Annotate nested array literals
+or intermediate values when local inference lacks enough information.
+
+An alias may require `Copy`, `Send` or `Sync`, including combinations
+such as `type Pair[T: Copy + Send] = (T, T)`. Each use must establish the
+bounds, including forwarding from a generic function. Alias bounds on
+user-defined traits are rejected. During early record layout, Send/Sync
+obligations are unavailable and a user-defined Copy impl can be unresolved.
+Prefer unconstrained aliases for such fields.
+
+## Associated constants
+
+A non-generic record or enum can declare constants in an inherent impl
+in its defining module. Refer to the constant by its type, including in a
+field's array length. Inside methods, `Self.SIZE` also denotes the value.
+Ordinary module privacy applies. A constant cannot duplicate an inherent
+method or enum variant.
+
+```tep
+struct Packet:
+    data: [u8; Packet.SIZE]
+
+impl Packet:
+    pub const SIZE: usize = 4
+
+const_assert(size_of(Packet) == Packet.SIZE)
+```
+
+## Text and iteration
+
+A constant function can iterate over fixed arrays with copyable elements,
+text scalars from `.chars()`, half-open and inclusive integer ranges, and
+[reflected field and variant names](reflection.md). The ordinary checker
+also checks its runtime body. The evaluator implements byte length, emptiness,
+`char_count`, `contains`, `starts_with`, `ends_with`, `trim`, `trim_start`
+and `trim_end` on UTF-8 text. Trimming removes spaces and ASCII codes 9–13.
+Runtime and compile-time indexing use the same checked array bounds.
+
+Import `core.comptime` for `comptime.concat(a, b, ...)`,
+`comptime.upper(text)` and `comptime.lower(text)`. These compiler operations
+take text literals or module constants, including associated constants.
+They produce immutable `&str` values with static storage. ASCII case changes
+preserve non-ASCII characters. To compose transformations, give intermediate
+results constant names. See [units](../../examples/metaprogramming/units.tep).
 
 ## Configuration
 
@@ -111,4 +185,4 @@ Project editor snapshots read the target and flags from project settings.
 
 ## Limits and failures
 
-Evaluation uses target-width checked arithmetic. Division by zero for integers, overflow, invalid shifts, an invalid array index and a failed assertion are diagnostics. Calls cannot recursively re-enter an active function. Function calls and named constants share the type expansion stack, bounded at 48 entries. Expression and block nesting has a separate limit of 64. An evaluation has 65,536 units for expressions, statements and copies of local values. A separate type-level length query begins its own evaluation and keeps the same expansion stack. The budget is a guard against runaway work. It is not a fixed source-level loop count.
+Evaluation uses target-width checked arithmetic. Division by zero for integers, overflow, invalid shifts, an invalid array index and a failed assertion are diagnostics. Calls cannot recursively re-enter an active function. Function calls and named constants share the type expansion stack, bounded at 48 entries. Expression and block nesting has a separate limit of 64. An evaluation has 65,536 units shared by expressions, statements, aggregate elements, repeated values, reflected results and text bytes. The evaluator charges repeated values before allocating storage. It has no filesystem, network or process APIs. A separate type-level length query begins its own evaluation and keeps the same expansion stack. The budget is a guard against runaway work. It is not a fixed source-level loop count.

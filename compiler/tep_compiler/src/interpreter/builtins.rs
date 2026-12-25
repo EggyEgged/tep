@@ -313,7 +313,53 @@ impl Machine<'_> {
                 stream.push('\n');
                 unit
             }
-            Builtin::FormatAppend | Builtin::PushStr | Builtin::PushChar => {
+            Builtin::FormatAppend(spec) => {
+                let mut ty = f.body.ty(args[1]);
+                while let Ty::Ref(_, inner) = ty {
+                    ty = inner;
+                }
+                let mut text = match (self.scalar(arg(1), span)?, ty) {
+                    (C::Int(v), Ty::Int(n)) if spec.base != 0 => {
+                        let (neg, x) = if n.signed {
+                            let x = n.as_signed(*v, ptr);
+                            (x < 0, x.unsigned_abs())
+                        } else {
+                            (false, *v)
+                        };
+                        let digits = match spec.base {
+                            b'b' => format!("{x:b}"),
+                            b'o' => format!("{x:o}"),
+                            b'X' => format!("{x:X}"),
+                            _ => format!("{x:x}"),
+                        };
+                        if neg { format!("-{digits}") } else { digits }
+                    }
+                    (C::Float(x), _) if spec.precision.is_some() => {
+                        if x.is_nan() {
+                            "nan".into()
+                        } else {
+                            format!("{:.*}", usize::from(spec.precision.unwrap()), x)
+                        }
+                    }
+                    _ => self.display(arg(1), ty, span)?,
+                };
+                let pad = usize::from(spec.width).saturating_sub(text.chars().count());
+                if pad > 0 {
+                    if spec.align == b'0' {
+                        text.insert_str(usize::from(text.starts_with('-')), &"0".repeat(pad));
+                    } else {
+                        let left = match spec.align {
+                            b'<' => 0,
+                            b'^' => pad / 2,
+                            _ => pad,
+                        };
+                        text = format!("{}{}{}", " ".repeat(left), text, " ".repeat(pad - left));
+                    }
+                }
+                self.append(arg(0), &text, span)?;
+                unit
+            }
+            Builtin::PushStr | Builtin::PushChar => {
                 let text = self.display(arg(1), f.body.ty(args[1]), span)?;
                 self.append(arg(0), &text, span)?;
                 unit

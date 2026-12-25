@@ -61,6 +61,9 @@ pub struct Generic {
 
 #[derive(Clone, Debug)]
 pub struct Field {
+    pub default: Option<Expr>,
+    pub rename: Option<String>,
+    pub ignore: bool,
     pub bits: Option<Name>,
     pub name: Name,
     pub ty: Type,
@@ -78,6 +81,8 @@ pub struct Variant {
 
 #[derive(Clone, Debug)]
 pub struct Function {
+    pub defaults: Vec<Option<Expr>>,
+    pub rest: bool,
     pub args: Vec<(Name, Type)>,
     pub output: Type,
     pub body: Option<Block>,
@@ -162,6 +167,10 @@ pub type Pattern = Node<PatKind>;
 #[derive(Clone, Debug, PartialEq)]
 pub enum PatKind {
     Wild,
+    Range(Literal, Literal, bool),
+    /// Explicit elements and the optional position of '..'.
+    Sequence(Vec<Pattern>, Option<usize>),
+    At(Name, Box<Pattern>),
     Bind(String),
     Lit(Literal),
     Path(Path, Option<Vec<Pattern>>),
@@ -173,7 +182,15 @@ pub enum PatKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum FormatItem {
     Text(String),
-    Expr(Expr),
+    Expr(Expr, FormatSpec),
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct FormatSpec {
+    pub align: u8,
+    pub width: u16,
+    pub precision: Option<u8>,
+    pub base: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -192,6 +209,7 @@ pub enum ExprKind {
     Lit(Literal),
     Format(Vec<FormatItem>),
     List(Vec<Expr>),
+    Repeat(Box<Expr>, Name),
     Tuple(Vec<Expr>),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),

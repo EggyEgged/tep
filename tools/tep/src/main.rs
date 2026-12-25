@@ -148,6 +148,8 @@ enum Action {
     Tokens(Common),
     /// Print the parsed syntax tree.
     Ast(Common),
+    /// Print source after file-local macro expansion.
+    Expand(Common),
 }
 #[derive(Clone, Args)]
 struct Project {
@@ -225,6 +227,7 @@ struct Common {
 enum Emit {
     Tokens,
     Ast,
+    Expand,
     Typed,
     Mir,
     Ir,
@@ -526,6 +529,7 @@ fn execute_one(mut action: Action) -> Result<i32> {
         } => (common, emit, out_dir, output, None, false),
         Action::Run { common, args } => (common, None, None, None, Some(args), false),
         Action::Tokens(c) => (c, Some(Emit::Tokens), None, None, None, false),
+        Action::Expand(c) => (c, Some(Emit::Expand), None, None, None, false),
         Action::Ast(c) => (c, Some(Emit::Ast), None, None, None, false),
     };
     if output.is_some() && out_dir.is_some() {
@@ -703,7 +707,7 @@ impl BuildPlan<'_> {
             && !is_lint
             && !matches!(
                 planned_emit,
-                Some(Emit::Tokens | Emit::Ast | Emit::Typed | Emit::Mir)
+                Some(Emit::Tokens | Emit::Ast | Emit::Expand | Emit::Typed | Emit::Mir)
             )
             && !(matches!(planned_emit, Some(Emit::Ir | Emit::Header))
                 && output.is_none()
@@ -727,7 +731,7 @@ impl BuildPlan<'_> {
         } else {
             None
         };
-        if matches!(emit, Some(Emit::Tokens | Emit::Ast)) {
+        if matches!(emit, Some(Emit::Tokens | Emit::Ast | Emit::Expand)) {
             let mut db = Sources::default();
             let bytes =
                 fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
@@ -757,6 +761,16 @@ impl BuildPlan<'_> {
             }
             if !errors.is_empty() {
                 return Ok(1);
+            }
+            if emit == Some(Emit::Expand) {
+                match tep_frontend::parser::expanded_source(&db[id], &tokens) {
+                    Ok(source) => print!("{source}"),
+                    Err(e) => {
+                        common.diagnostic(&db, &e);
+                        return Ok(1);
+                    }
+                }
+                return Ok(0);
             }
             if emit == Some(Emit::Ast) {
                 println!("{module:#?}");

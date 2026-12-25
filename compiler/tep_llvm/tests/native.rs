@@ -189,6 +189,7 @@ fn first_program_guide() {
         "70\n4\n",
         "100\n",
         "2\n",
+        "first 4, last 36\n",
     ];
     assert_eq!(cases.len(), expected.len());
     for (src, expect) in cases.into_iter().zip(expected).chain([(

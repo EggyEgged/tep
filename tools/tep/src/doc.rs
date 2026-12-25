@@ -22,7 +22,10 @@ pub struct DocExample {
     pub no_run: bool,
 }
 
-pub fn signature<'a>(src: &'a Source, tokens: &[Token], item: &Item) -> &'a str {
+pub fn signature<'a>(src: &'a Source, tokens: &[Token], item: &'a Item) -> &'a str {
+    if let Some(header) = item.attr("__derived") {
+        return header;
+    }
     let start = item.span.start;
     let first = tokens.partition_point(|t| t.span.start < item.name.span.start);
     let end = tokens[first..]
@@ -136,11 +139,16 @@ fn render_module_sections(
         match &item.kind {
             ItemKind::Struct(fields) => {
                 for f in fields.iter().filter(|f| f.public) {
-                    detail(
-                        &mut entries,
-                        &src.text[f.name.span.start..f.ty.span.end],
-                        &f.doc,
-                    )?;
+                    let end = f.default.as_ref().map_or(f.ty.span.end, |e| e.span.end);
+                    let label = src.text.get(f.name.span.start..end).unwrap_or(&f.name.kind);
+                    let label = if let Some(key) = &f.rename {
+                        format!("@rename({key:?}) {label}")
+                    } else if f.ignore {
+                        format!("@ignore {label}")
+                    } else {
+                        label.to_owned()
+                    };
+                    detail(&mut entries, &label, &f.doc)?;
                 }
             }
             ItemKind::Enum(variants) => {
@@ -184,12 +192,14 @@ fn render_module_sections(
                 && dotted(path) == item.name.kind
                 && public_names.contains(item.name.kind.as_str())
             {
-                let iface_text = escape(&src.text[iface.span.start..iface.span.end]);
-                let target_text = escape(&item.name.kind);
-                writeln!(
-                    entries,
-                    "<div class=\"impl-block\"><h3>impl {iface_text} for {target_text}</h3>"
-                )?;
+                let header = if let Some(header) = block.attr("__derived") {
+                    escape(header)
+                } else {
+                    let iface_text = escape(&src.text[iface.span.start..iface.span.end]);
+                    let target_text = escape(&item.name.kind);
+                    format!("impl {iface_text} for {target_text}")
+                };
+                writeln!(entries, "<div class=\"impl-block\"><h3>{header}</h3>")?;
                 for method in members {
                     detail(&mut entries, signature(src, &tokens, method), &method.doc)?;
                 }
@@ -530,6 +540,20 @@ fn unused_imports(src: &Source) -> Vec<Diagnostic> {
         return vec![];
     }
     let mut used = BTreeSet::new();
+    // Derives use the imported codec's local name, including an alias.
+    for item in &module.items {
+        if item.attr("__derived").is_some()
+            && let ItemKind::Impl {
+                interface: Some(interface),
+                ..
+            } = &item.kind
+            && let TypeKind::Path(path, _) = &interface.kind
+            && path.len() > 1
+        {
+            used.insert(path[0].kind.clone());
+        }
+    }
+    collection_imports(&tokens, &mut used);
     for t in &tokens {
         if import_ranges
             .iter()
@@ -547,6 +571,7 @@ fn unused_imports(src: &Source) -> Vec<Diagnostic> {
                         if let FormatPart::Expr(raw, _) = part {
                             let sub = Source::new(0, "<fmt>", &raw);
                             let (sub_tokens, _) = lex(&sub);
+                            collection_imports(&sub_tokens, &mut used);
                             for st in sub_tokens {
                                 if st.kind == Kind::Name {
                                     used.insert(st.raw);
@@ -569,10 +594,63 @@ fn unused_imports(src: &Source) -> Vec<Diagnostic> {
         .collect()
 }
 
+// A colon inside a nested literal belongs only to that literal. Empty
+// braces and literals containing only spreads use the dictionary builder.
+fn collection_imports(tokens: &[Token], used: &mut BTreeSet<String>) {
+    let mut groups: Vec<Option<&str>> = Vec::new();
+    let mut entry = false;
+    for t in tokens {
+        if matches!(t.kind, Kind::Comment | Kind::Doc) {
+            continue;
+        }
+        match t.raw.as_str() {
+            "}" => {
+                if let Some(Some(builder)) = groups.pop() {
+                    used.insert(builder.to_string());
+                }
+                entry = false;
+            }
+            ")" | "]" => {
+                groups.pop();
+                entry = false;
+            }
+            "," => entry = true,
+            _ => {
+                if let Some(Some(builder)) = groups.last_mut() {
+                    if t.raw == ":" {
+                        *builder = "HashMap";
+                    } else if entry && t.raw != ".." {
+                        *builder = "HashSet";
+                    }
+                }
+                entry = t.raw == "{";
+                match t.raw.as_str() {
+                    "{" => groups.push(Some("HashMap")),
+                    "(" | "[" => groups.push(None),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 fn local_var_lints(program: &Program, local_files: &BTreeSet<usize>) -> Vec<Diagnostic> {
     let mut warnings = Vec::new();
     let mut seen_spans = BTreeSet::new();
     for body in program.functions.values() {
+        // Embedded helpers use synthetic source file zero. They are never
+        // declarations in the user's first input file.
+        if body.name.starts_with("__core.") {
+            continue;
+        }
+        if program
+            .world
+            .items
+            .get(&body.name)
+            .is_some_and(|item| item.attr("__derived").is_some())
+        {
+            continue;
+        }
         let mut writes = vec![0usize; body.locals.len()];
         let mut mutated = vec![false; body.locals.len()];
         let mut reads = vec![false; body.locals.len()];
@@ -717,6 +795,7 @@ pub fn examples(src: &Source) -> Vec<DocExample> {
     for item in &module.items {
         match &item.kind {
             ItemKind::Import(_) | ItemKind::Test(_) => {}
+            ItemKind::Impl { .. } if item.attr("__derived").is_some() => {}
             ItemKind::Impl { members, .. } => {
                 for m in members {
                     let doc = raw_doc_above(src, m.span);

@@ -242,9 +242,7 @@ impl Machine<'_> {
         if !self.get(&at, span)?.initialized() {
             return Err(failure(span, "drop of moved or uninitialized storage"));
         }
-        if let Some((def, _)) = world.def(ty)
-            && let Some(dtor) = &def.destructor
-        {
+        if let Some(dtor) = world.destructor(ty) {
             self.output.destructors.push(dtor.clone());
             self.invoke(dtor, vec![Value::Ref(at.clone())], depth + 1, span)?;
         }

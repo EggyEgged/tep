@@ -130,6 +130,10 @@ pub enum Ty {
     Raw(bool, Box<Ty>),
     Slice(Box<Ty>),
     Array(Box<Ty>, usize),
+    /// Const arguments are kind-checked in the resolver and never value types.
+    Const(usize),
+    /// Only present while a fixed array length is still abstract or inferred.
+    BoundArray(Box<Ty>, Box<Ty>),
     Tuple(Vec<Ty>),
     Adt(String, Vec<Ty>),
     Fn(Vec<Ty>, Box<Ty>),
@@ -168,6 +172,12 @@ impl Ty {
             _ => None,
         }
     }
+    pub fn array(element: Ty, length: Ty) -> Ty {
+        match length {
+            Ty::Const(n) => Ty::Array(Box::new(element), n),
+            other => Ty::BoundArray(Box::new(element), Box::new(other)),
+        }
+    }
     pub fn sized(&self) -> bool {
         !matches!(self, Self::Str | Self::Slice(_) | Self::Dyn(_))
     }
@@ -201,6 +211,7 @@ impl Ty {
     pub fn children(&self) -> Vec<&Ty> {
         match self {
             Self::Ref(_, t) | Self::Raw(_, t) | Self::Array(t, _) | Self::Slice(t) => vec![t],
+            Self::BoundArray(t, n) => vec![t, n],
             Self::Tuple(ts) | Self::Adt(_, ts) => ts.iter().collect(),
             Self::Closure(env) => env.fields.iter().chain([&env.signature]).collect(),
             Self::Future(info) => vec![&info.output],
@@ -213,6 +224,7 @@ impl Ty {
             Self::Ref(m, t) => f(t).reference(*m),
             Self::Raw(m, t) => Self::Raw(*m, Box::new(f(t))),
             Self::Array(t, n) => Self::Array(Box::new(f(t)), *n),
+            Self::BoundArray(t, n) => Self::array(f(t), f(n)),
             Self::Slice(t) => Self::Slice(Box::new(f(t))),
             Self::Tuple(ts) => Self::Tuple(ts.iter().map(f).collect()),
             Self::Adt(name, ts) => Self::Adt(name.clone(), ts.iter().map(f).collect()),
@@ -254,6 +266,8 @@ impl Display for Ty {
             Self::Ref(m, t) => write!(f, "&{}{t}", if *m { "mut " } else { "" }),
             Self::Raw(m, t) => write!(f, "*{} {t}", if *m { "mut" } else { "const" }),
             Self::Slice(t) => write!(f, "[{t}]"),
+            Self::Const(n) => write!(f, "{n}"),
+            Self::BoundArray(t, n) => write!(f, "[{t}; {n}]"),
             Self::Array(t, n) => write!(f, "[{t}; {n}]"),
             Self::Tuple(ts) => {
                 write!(f, "(")?;
@@ -279,7 +293,11 @@ impl Display for Ty {
             }
             Self::Closure(env) => write!(f, "{} closure", env.capability()),
             Self::Future(info) => write!(f, "Future[{}]", info.output),
-            Self::Param(n) => write!(f, "{}", n.rsplit("::").next().unwrap_or(n)),
+            Self::Param(n) => write!(
+                f,
+                "{}",
+                n.rsplit("::").next().unwrap_or(n).trim_start_matches('#')
+            ),
             Self::Var(_) => write!(f, "_"),
         }
     }
@@ -304,7 +322,7 @@ impl Ty {
     }
     pub fn sequence_item(&self) -> Option<&Ty> {
         match self {
-            Ty::Slice(t) | Ty::Array(t, _) => Some(t),
+            Ty::Slice(t) | Ty::Array(t, _) | Ty::BoundArray(t, _) => Some(t),
             Ty::Adt(name, args) if name == "Vec" => args.first(),
             _ => None,
         }

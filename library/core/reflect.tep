@@ -1,0 +1,7 @@
+## Find an exact name in a reflected list of fields, variants or traits.
+## The compiler supplies the declaration queries listed in the reflection reference.
+pub const fn contains[const N: usize](names: [&str; N], needle: &str) -> bool:
+    for name in names:
+        if name == needle:
+            return true
+    return false

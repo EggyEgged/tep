@@ -1,0 +1,21 @@
+import alloc.collections.HashMap
+import alloc.collections.HashSet
+
+# Each row contains an hour of readings. Ignore negative error codes.
+
+fn main():
+    let hours = [[12, 15, -1, 13], [16, 14, -2, 16]]
+    let values = [*n for row in &hours for n in row if *n >= 0]
+    let unique = {*n for n in &values}
+    let limits = {"low": 13, "high": 15}
+    let high = String.from("high")
+    let threshold = *limits.get(&high).expect("missing limit")
+    let spikes = {i: values[i] for i in 0..values.len() if values[i] > threshold}
+
+    var total = 0
+    for value in &values:
+        total += *value
+    print(f"valid {values.len()}, unique {unique.len()}, sum {total}")
+    print(f"above {threshold}: {spikes.len()}")
+    assert(total == 86)
+    assert(spikes.len() == 2)

@@ -13,7 +13,41 @@ fn announce(value: i32):
         print("single digit")
 ```
 
-Functions have a fixed number of positional parameters. Bindings for parameters are immutable. To mutate a by-value argument locally, move it into a `var`. To change the caller's value, take `&mut T`. Parameters cannot have defaults. Distinct functions in one namespace need distinct names. Named arguments are reserved for record construction.
+Bindings for parameters are immutable. To mutate a by-value argument locally, move it into a `var`. To change the caller's value, take `&mut T`. Distinct functions in one namespace need distinct names.
+
+```tep
+fn greet(name: &str, greeting: &str = "Hello"):
+    print(f"{greeting}, {name}!")
+
+fn total(..values: i32) -> i32:
+    var sum = 0
+    for value in values:
+        sum += value
+    return sum
+
+fn main():
+    greet("Alex")
+    greet("Alex", greeting="Welcome")
+    print(total(12, 20, 10))
+```
+
+Direct tep calls accept positional arguments followed by named arguments.
+A name selects one non-receiver parameter. Missing required arguments,
+duplicate assignments and unknown names are errors. A final `..values: T`
+packs any remaining positional values into an owned `Vec[T]`. This needs
+allocation support and keeps the C variadic ABI separate. A function
+pointer sees the complete signature including the Vec. Defaults and
+parameter names are properties of the declaration, absent from the pointer.
+
+Required parameters precede defaults. A default is a closed literal, signed
+number, tuple or list of such values. Defaults are checked even when unused.
+The same restriction applies to record defaults. Each omitted value is
+constructed afresh in declaration order after all explicit arguments.
+A caller can supply the second parameter first without changing evaluation
+order. The compiler only reorders the final operands passed to the callee.
+Trait requirements, const functions and foreign declarations exclude
+defaults and typed rest parameters. Intrinsics and indirect calls use
+positional arguments.
 
 A function that omits its return type returns `()`. A bare `return` or falling off the end is valid there. Every reachable path of a value-returning function must return a compatible value or diverge. There is no implicit return of a final statement. A `while true` with no reachable `break` is treated as diverging. Recursive calls are ordinary calls with no guaranteed tail call optimization.
 
@@ -42,7 +76,15 @@ fn count_small(values: &[i32]) -> usize:
     return count
 ```
 
-This counts nonnegative values before the first value of 100 or more. `continue` advances the nearest loop. `break` leaves it. Both run ordinary scope cleanup. A `while` reevaluates its boolean condition before every iteration. Branches and loops are statements. Use a helper with explicit returns to compute a value across several branches.
+This counts nonnegative values before the first value of 100 or more. `continue` advances the nearest loop. `break` leaves it. Both run ordinary scope cleanup. A `while` reevaluates its boolean condition before every iteration. An `if` or `if let` used as an expression requires an `else`. Each branch ends in a value of the common result type or diverges. Only the selected branch executes. Loops are statements. See [conditional patterns](data.md#sequences-and-conditional-binding).
+
+```tep
+fn category(age: u32) -> &str:
+    return if age >= 18:
+        "Adult"
+    else:
+        "Minor"
+```
 
 ```tep
 fn digit_count(value: u32) -> u32:
@@ -54,7 +96,7 @@ fn digit_count(value: u32) -> u32:
     return digits
 ```
 
-Ranges `start..end` require matching integer types. They advance by one while the current value is smaller than the exclusive end. Reversed ranges are empty. Iterating to the maximum representable endpoint must never increment beyond that endpoint.
+See [comprehensions](comprehensions.md) for inclusive ranges and positive steps. Ranges `start..end` require matching integer types. They advance by one while the current value is smaller than the exclusive end. Reversed ranges are empty. Iterating to the maximum representable endpoint must never increment beyond that endpoint.
 
 ## Iteration protocol
 
@@ -95,7 +137,19 @@ fn offset_by(base: i32) -> i32:
     return evaluate(|x| base + x, 4)
 ```
 
-The initial callable interfaces `Fn[A, R]`, `FnMut[A, R]` and `FnOnce[A, R]` describe one argument and a result. A tuple can package multiple inputs. The literal syntax permits zero or multiple parameters in a matching function-pointer context. The thread library also recognizes a zero-argument callable with captures. Closure bodies are single expressions. Use a named function for multi-statement logic.
+The initial callable interfaces `Fn[A, R]`, `FnMut[A, R]` and `FnOnce[A, R]` describe one argument and a result. A tuple can package multiple inputs. The literal syntax permits zero or multiple parameters in a matching function-pointer context. The thread library also recognizes a zero-argument callable with captures. A colon introduces a multiline closure. Its final expression supplies the result.
+
+```tep
+fn identity[T](x: T) -> T:
+    return x
+
+fn main():
+    let id: fn(i32) -> i32 = identity
+    let triple: fn(i32) -> i32 = |n|:
+        let twice = n + n
+        twice + n
+    print(id(triple(3)))
+```
 
 - Reading a captured local normally takes a shared loan. Mutating it through a method requires an exclusive loan. Consuming it captures by value. Capture the whole binding in this draft.
 - `move |x| ...` takes ownership of captures when the closure is created. A copied scalar becomes a snapshot. Moving a reference preserves its lifetime.
@@ -137,14 +191,16 @@ starts at one. A position counts items reaching that stage.
 ### Callable implementation limits
 
 A [function value](../../examples/functions.tep) is a pointer to a safe,
-non-generic tep function. Imported functions, static-only inputs and borrowed
+tep function. A concrete pointer context can select a specialization of
+a generic function with owned inputs and output. Imported functions, static-only inputs and borrowed
 results are excluded. [Expression closures](../../examples/closures.tep) use
 contextual argument types where available. Some bodies need an explicit
 function-pointer context or a named helper to resolve a method's receiver.
 A [mutable capture](../../examples/capture.tep) requires a mutable binding
 for repeated calls. Move captures that are only read permit repeated calls.
-Closure results containing references are rejected even where the borrow
-could be proven valid. Multi-level reborrows can also be rejected.
+A noncapturing closure with contextual type `fn(&T) -> &U` can return
+a shared borrow tied to its single input when the underlying types contain
+no additional references. More general borrowed closure results are rejected. Multi-level reborrows can also be rejected.
 
 ### Local lazy adapters (0.3 development)
 

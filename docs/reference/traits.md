@@ -55,7 +55,7 @@ let current = slot.take()
 
 Here `previous` is `None` and `current` owns the original string. No cloning is required. `Slot.empty()` uses the expected type to infer its parameter. In expressions square brackets always index, so use an annotation to resolve an otherwise unconstrained constructor. Generic type arguments appear in type positions.
 
-A generic parameter has an implicit sized requirement. Unsized inputs appear behind a supported pointer type in concrete signatures. Functions and nominal declarations support type and lifetime parameters. Type aliases also support [constant `usize` parameters](constants.md) for fixed array lengths. Each instantiated array has a concrete length. Generic arithmetic on lengths, specialization and higher-kinded types are deferred.
+A generic parameter has an implicit sized requirement. Unsized inputs appear behind a supported pointer type in concrete signatures. Functions and nominal declarations support type and lifetime parameters. Module functions, records, enums and type aliases also support [constant `usize` parameters](constants.md) for fixed array lengths. Type aliases can constrain type parameters with `Copy`, `Send` and `Sync`. Each instantiated array has a concrete length. Generic arithmetic on lengths, specialization and higher-kinded types are deferred.
 
 ## Associated types
 
@@ -109,7 +109,32 @@ A dynamically usable trait must have callable methods with a borrowed receiver, 
 
 `Copy` and `Drop` are mutually exclusive. The prelude also supplies `Display` for references to displayable values, forwarding to the referent. A user requests a structurally valid copy implementation with `impl Copy for Point:` followed by an indented `pass`. Empty marker implementations are the only implementation suites allowing `pass`. `Clone`, `Display`, `Debug`, `Eq`, `Ord` and `Hash` are library traits.
 
-Primitive operators are fixed in the first edition. Equality on user types calls `Eq.eq(&self, other: &Self) -> bool` with borrowed operands. Relational comparison uses `Ord.compare` returning `Ordering`. Floating-point comparison is a primitive exception and does not confer total ordering. No automatic fieldwise equality on records. Arithmetic operator overloading is deferred.
+### Operators
+
+Primitive arithmetic, overflow, shifts and floating point comparisons retain
+their built-in semantics. For nominal owners the compiler selects an
+explicit implementation from the [prelude](../../library/core/prelude.tep).
+An inherent method with the same name does not enable an operator.
+
+| Operator | Contract |
+| --- | --- |
+| `+`, `-`, `*`, `/`, `%` | Add, Sub, Mul, Div, Rem |
+| Unary `-`, `~` | Neg, BitNot |
+| `&`, `|`, `^`, `<<`, `>>` | BitAnd, BitOr, BitXor, Shl, Shr |
+| Compound assignment | The corresponding Assign trait, e.g. AddAssign.add_assign |
+| `==`, `!=` | Eq.equals |
+| `<`, `>`, `<=`, `>=` | Ord.less with possible reversal and negation |
+| `v[i]` | Index.index or IndexMut.index_mut, borrowing the receiver with a usize index |
+
+Arithmetic consumes its operands. The right operand has type Self except
+for shifts, which take u32. `type Output = Self` supplies the default
+associated type. Compound assignment takes an exclusive receiver and
+returns unit. Comparisons borrow both operands in written order, even
+when reversing the comparison. Index implementations return a reference
+to their associated Output and must enforce their own bounds. Reading
+through the reference never implicitly clones the element. See the
+[generic vector example](../../examples/metaprogramming/matrix.tep) and
+[derivable contracts](derive.md).
 
 ## Thread safety markers
 
@@ -131,9 +156,30 @@ to select one implementation. Multiple ordinary bounds use `+`.
 [Source](../../examples/associated.tep) illustrates `Self.Item`, `S.Item` and
 a named equality. A missing or incompatible associated type produces E0501.
 The compiler checks unused generic bodies and default methods before emitting
-specializations. Generic trait declarations, method type parameters inside
-traits, borrowed associated types and specialized implementation heads remain
-outside the supported subset.
+specializations. In 0.7, positional trait parameters name associated type slots.
+A receiver has a single coherent choice for those slots. An implementation
+cannot overload the trait on another set of arguments. A local trait can
+add an extension method to a primitive. Ordinary generic bounds restrict
+when a uniform implementation is applicable.
+
+```tep
+trait Scale[T]:
+    fn scale(&self, value: T) -> T
+
+impl Scale[i32] for i32:
+    fn scale(&self, value: i32) -> i32:
+        return *self * value
+
+fn apply[S: Scale[i32]](s: S) -> i32:
+    return s.scale(7)
+```
+
+Trait parameters must be unconstrained type names. Parameterized traits
+cannot supply default method bodies. Generic method requirements such as
+`fn keep[T](&self, x: T) -> T` also use unconstrained parameters with the
+same names in the implementation. These interfaces require static dispatch.
+Borrowed associated types and specialized overlapping heads remain outside
+the supported subset.
 
 [Shape](../../examples/dispatch.tep) demonstrates two tables for the same
 interface. The supported objects are shared or exclusive references to
@@ -146,8 +192,7 @@ The experimental bundled collections module supplies `Eq`, `Hash` and `Ord`
 implementations for selected scalar and string keys. Bounds use the existing
 `K: Eq + Hash` syntax. Integer implementations use a canonical scalar owner
 name for method selection and the same static specialization as records.
-The compiler reserves these built-in receiver implementations for library
-sources. User-defined records can implement the imported traits.
+The compiler reserves built-in trait implementations on primitive receivers for library sources. User-defined records can implement the imported traits.
 
 
 In 0.3.0-dev.1 a uniform implementation can permute distinct receiver

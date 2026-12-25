@@ -39,6 +39,9 @@ impl Checker<'_> {
                 ));
             }
             (Ty::Array(t.clone(), *n), (**t).clone())
+        } else if let Some(Ty::BoundArray(t, length)) = &want {
+            self.inf.unify(length, &Ty::Const(xs.len()), span)?;
+            (Ty::Array(t.clone(), xs.len()), (**t).clone())
         } else {
             self.world.require(Layer::Alloc, span, "a vector literal")?;
             let element = if let Some(Ty::Adt(n, args)) = &want
@@ -88,7 +91,19 @@ impl Checker<'_> {
                 }
             }
         };
-        let owner = if owner == "Self" {
+        let inferred;
+        let owner = if owner.is_empty() {
+            inferred = expected.map(|ty| self.inf.resolve(ty));
+            let Some(Ty::Adt(n, _)) = &inferred else {
+                return Err(Diagnostic::new(
+                    "E0302",
+                    span,
+                    "a leading-dot variant needs an expected enum type",
+                )
+                .help("qualify the variant or annotate the result"));
+            };
+            n.as_str()
+        } else if owner == "Self" {
             if let Some(Ty::Adt(n, _)) = self.sig.params.get("Self") {
                 n.as_str()
             } else {
@@ -155,10 +170,37 @@ impl Checker<'_> {
             ));
         }
         let mut values = vec![None; fields.len()];
-        for (label, x) in args {
-            let Some(label) = label else {
-                return Err(Diagnostic::new("E0301", x.span, "name each record field"));
+        for (pos, (label, x)) in args.iter().enumerate() {
+            let shorthand;
+            let label = if let Some(label) = label {
+                label
+            } else if let ExprKind::Name(n) = &x.kind {
+                shorthand = Name::new(n.clone(), x.span);
+                &shorthand
+            } else {
+                return Err(Diagnostic::new(
+                    "E0301",
+                    x.span,
+                    "name this record field or use a same-named local",
+                ));
             };
+            if label.kind == ".." {
+                if pos + 1 != args.len() || def.storage.overlaps() || def.destructor.is_some() {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        x.span,
+                        "record update requires a final base and a plain record without Drop",
+                    ));
+                }
+                let base = self.expr(x, Some(&ty))?;
+                for (i, slot) in values.iter_mut().enumerate() {
+                    if slot.is_none() {
+                        let p = Place::new(base).project(Projection::Field(i));
+                        *slot = Some(self.value(fields[i].clone(), Rvalue::Read(p), x.span));
+                    }
+                }
+                continue;
+            }
             let i = def
                 .fields
                 .iter()
@@ -184,6 +226,21 @@ impl Checker<'_> {
                 )));
             }
             values[i] = Some(value);
+        }
+        for (i, field) in def.fields.iter().enumerate() {
+            if !field.public && field.span.file != span.file {
+                return Err(Diagnostic::new("E0210", span, "field is private")
+                    .label(field.span, "declared here"));
+            }
+            if values[i].is_none()
+                && let Some(Item {
+                    kind: ItemKind::Struct(syntax),
+                    ..
+                }) = self.world.items.get(owner)
+                && let Some(default) = &syntax[i].default
+            {
+                values[i] = Some(self.expr(default, Some(&fields[i]))?);
+            }
         }
         let values = values
             .into_iter()

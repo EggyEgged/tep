@@ -159,7 +159,13 @@ pub fn type_params(item: &Item) -> DResult<Vec<String>> {
             return Err(Diagnostic::new("E0202", n.span, "reserved parameter name"));
         }
         if !n.kind.starts_with('\'') {
-            params.push(n.kind.clone())
+            // Keep length and type parameters in disjoint namespaces. "#" is not a
+            // legal source identifier, so a length cannot become a value type.
+            params.push(if g.constant {
+                format!("#{}", n.kind)
+            } else {
+                n.kind.clone()
+            })
         }
     }
     Ok(params)
@@ -222,7 +228,7 @@ impl World {
                 continue;
             }
             let mut budget = 8192;
-            self.finite(&t, &mut BTreeSet::new(), &mut budget, def.span)?;
+            self.finite(&t, &mut Vec::new(), &mut budget, def.span)?;
         }
         Ok(())
     }
@@ -346,17 +352,30 @@ impl World {
         Ok(def)
     }
     pub(crate) fn complete_layout(&self, ty: &Ty, span: Span) -> DResult<()> {
-        self.finite(ty, &mut BTreeSet::new(), &mut 8192, span)
+        self.finite(ty, &mut Vec::new(), &mut 8192, span)
     }
-    fn finite(
-        &self,
-        t: &Ty,
-        active: &mut BTreeSet<Ty>,
-        budget: &mut usize,
-        span: Span,
-    ) -> DResult<()> {
+    fn finite(&self, t: &Ty, active: &mut Vec<Ty>, budget: &mut usize, span: Span) -> DResult<()> {
         t.check_complexity(span)?;
-        if *budget == 0 || active.len() > 48 || !active.insert(t.clone()) {
+        // Only indirections *on this cycle* break an infinite layout. A Box
+        // around a by-value cycle elsewhere in the graph cannot rescue it.
+        if let Some(i) = active.iter().position(|a| a == t) {
+            let cycle = &active[i..];
+            if cycle.iter().any(|a| a.is_adt("Box") || a.is_adt("Vec")) {
+                fn open(t: &Ty) -> bool {
+                    matches!(t, Ty::Param(_)) || t.children().into_iter().any(open)
+                }
+                if open(t) || self.has_ref(t) {
+                    return Err(Diagnostic::unsupported(
+                        span,
+                        "recursive owners with borrows or generic parameters",
+                    ));
+                }
+                return Ok(());
+            }
+            return Err(Diagnostic::new("E0301", span, "recursive type layout")
+                .help("use Box or Vec on the recursive path"));
+        }
+        if *budget == 0 || active.len() > 48 {
             return Err(Diagnostic::new(
                 "E0301",
                 span,
@@ -365,8 +384,11 @@ impl World {
             .help("introduce indirection to break a cycle"));
         }
         *budget -= 1;
+        active.push(t.clone());
         match t {
-            Ty::Array(inner, _) => self.finite(inner, active, budget, span)?,
+            Ty::Array(inner, _) | Ty::BoundArray(inner, _) => {
+                self.finite(inner, active, budget, span)?
+            }
             Ty::Tuple(ts) => {
                 for inner in ts {
                     self.finite(inner, active, budget, span)?;
@@ -398,7 +420,7 @@ impl World {
             }
             _ => {}
         }
-        active.remove(t);
+        active.pop();
         Ok(())
     }
     pub fn def(&self, t: &Ty) -> Option<(&Definition, Substitution)> {
@@ -468,42 +490,68 @@ impl World {
                 self.projection_ty(&ty, projection)
             })
     }
+    pub fn destructor(&self, t: &Ty) -> Option<&String> {
+        let (def, _) = self.def(t)?;
+        if def.params.is_empty() {
+            def.destructor.as_ref()
+        } else {
+            self.traits.drop_instances.get(t)
+        }
+    }
     pub fn copy(&self, t: &Ty) -> bool {
         match t {
             Ty::Ref(m, _) => !*m,
             Ty::Tuple(ts) => ts.iter().all(|x| self.copy(x)),
-            Ty::Array(t, _) => self.copy(t),
-            Ty::Adt(n, _) => self.defs.get(n).is_some_and(|d| d.copy),
+            Ty::Array(t, _) | Ty::BoundArray(t, _) => self.copy(t),
+            Ty::Adt(n, args) => {
+                self.defs.get(n).is_some_and(|d| d.copy) && args.iter().all(|t| self.copy(t))
+            }
             Ty::Param(_) => self.satisfies(t, "Copy"),
             Ty::Slice(_) | Ty::Str | Ty::Closure(_) | Ty::Future(_) | Ty::Dyn(_) => false,
             _ => true,
         }
     }
     pub fn has_ref(&self, t: &Ty) -> bool {
-        match t {
-            Ty::Ref(..) => true,
-            Ty::Raw(..) | Ty::Fn(..) => false,
-            Ty::Future(info) => !info.static_ || self.has_ref(&info.output),
-            Ty::Adt(n, _)
-                if crate::concurrency::builtin_concurrency_adt(self, n)
-                    == Some("ScopedJoinHandle") =>
-            {
-                true
-            }
-            Ty::Adt(n, _) if n == "SliceIterMut" => true,
-            Ty::Adt(_, _) => {
-                if let Some((def, params)) = self.def(t) {
-                    def.fields
-                        .iter()
-                        .map(|m| &m.ty)
-                        .chain(def.variants.iter().flat_map(|v| &v.fields))
-                        .any(|t| self.has_ref(&t.substitute(&params)))
-                } else {
-                    t.children().iter().any(|t| self.has_ref(t))
+        // A type can reach itself through owned storage. This is an
+        // existential query, so each concrete owner need only be visited once.
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![t.clone()];
+        while let Some(t) = pending.pop() {
+            match &t {
+                Ty::Ref(..) => return true,
+                Ty::Raw(..) | Ty::Fn(..) => continue,
+                Ty::Future(info) if !info.static_ => return true,
+                Ty::Adt(n, _)
+                    if n == "SliceIterMut"
+                        || crate::concurrency::builtin_concurrency_adt(self, n)
+                            == Some("ScopedJoinHandle") =>
+                {
+                    return true;
                 }
+                Ty::Adt(_, _) => {
+                    if !seen.insert(t.clone()) {
+                        continue;
+                    }
+                    // Fail closed even if queried while layout is being validated.
+                    if seen.len() > 8192 || t.check_complexity(Span::default()).is_err() {
+                        return true;
+                    }
+                    if let Some((def, params)) = self.def(&t) {
+                        pending.extend(
+                            def.fields
+                                .iter()
+                                .map(|m| &m.ty)
+                                .chain(def.variants.iter().flat_map(|v| &v.fields))
+                                .map(|f| f.substitute(&params)),
+                        );
+                        continue;
+                    }
+                }
+                _ => {}
             }
-            _ => t.children().iter().any(|t| self.has_ref(t)),
+            pending.extend(t.children().into_iter().cloned());
         }
+        false
     }
 }
 fn contains_elided_ref(ty: &Type) -> bool {

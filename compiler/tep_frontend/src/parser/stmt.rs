@@ -20,7 +20,20 @@ impl Parser<'_> {
     }
     fn stmt(&mut self) -> DResult<Stmt> {
         let start = self.span();
-        let kind = if self.eat("if") {
+        let kind = if matches!(self.raw(), "if" | "while") && self.look(1).raw == "let" {
+            let looping = self.bump().raw == "while";
+            self.bump();
+            let (subject, cases) = self.let_cases(looping)?;
+            let choice = StmtKind::Match(subject, cases);
+            if looping {
+                StmtKind::While(
+                    Expr::new(ExprKind::Lit(Literal::Bool(true)), start),
+                    vec![Stmt::new(choice, self.since(start))],
+                )
+            } else {
+                choice
+            }
+        } else if self.eat("if") {
             let mut branches = vec![(self.expr()?, self.block()?)];
             while self.eat("elif") {
                 branches.push((self.expr()?, self.block()?));
@@ -43,7 +56,6 @@ impl Parser<'_> {
             let (expr, cases) = self.match_body()?;
             StmtKind::Match(expr, cases)
         } else {
-            let mut needs_nl = true;
             let k = if self.at("let") || self.at("var") {
                 let mutable = self.bump().raw == "var";
                 let pat = self.pattern()?;
@@ -54,7 +66,6 @@ impl Parser<'_> {
                 };
                 self.require("=")?;
                 let value = self.expr()?;
-                needs_nl = !ends_with_match(&value);
                 StmtKind::Bind {
                     mutable,
                     pat,
@@ -69,7 +80,6 @@ impl Parser<'_> {
                 } else {
                     Some(self.expr()?)
                 };
-                needs_nl = !value.as_ref().is_some_and(ends_with_match);
                 StmtKind::Return(value)
             } else if self.eat("break") {
                 StmtKind::Break
@@ -83,15 +93,13 @@ impl Parser<'_> {
                 ) {
                     let op = self.bump().raw.clone();
                     let rhs = self.expr()?;
-                    needs_nl = !ends_with_match(&rhs);
                     StmtKind::Assign(expr, op, rhs)
                 } else {
-                    needs_nl = !ends_with_match(&expr);
                     StmtKind::Expr(expr)
                 }
             };
             let span = self.since(start);
-            if needs_nl {
+            if self.tokens[self.pos - 1].kind != Kind::Dedent {
                 self.nl()?;
             }
             return Ok(Stmt::new(k, span));
@@ -119,7 +127,37 @@ impl Parser<'_> {
         self.end_suite()?;
         Ok((expr, cases))
     }
-    fn pattern(&mut self) -> DResult<Pattern> {
+    pub(super) fn let_cases(&mut self, looping: bool) -> DResult<(Expr, Vec<Case>)> {
+        let pat = self.pattern()?;
+        self.require("=")?;
+        let subject = self.expr()?;
+        let guard = if self.eat("if") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        let body = self.block()?;
+        let span = pat.span;
+        let fallback = if looping {
+            vec![Stmt::new(StmtKind::Break, span)]
+        } else if self.eat("else") {
+            self.block()?
+        } else {
+            vec![]
+        };
+        Ok((
+            subject,
+            vec![
+                Case { pat, guard, body },
+                Case {
+                    pat: Pattern::new(PatKind::Wild, span),
+                    guard: None,
+                    body: fallback,
+                },
+            ],
+        ))
+    }
+    pub(super) fn pattern(&mut self) -> DResult<Pattern> {
         self.nested(|p| {
             let start = p.span();
             let first = p.atom()?;
@@ -144,6 +182,27 @@ impl Parser<'_> {
             return Err(self.expected("a non-floating pattern"));
         } else if let Some(lit) = self.literal() {
             PatKind::Lit(lit)
+        } else if self.eat("[") {
+            let mut pats = vec![];
+            let mut rest = None;
+            while !self.at("]") {
+                if self.eat("..") {
+                    if rest.replace(pats.len()).is_some() {
+                        return Err(Diagnostic::new(
+                            "E0103",
+                            self.since(start),
+                            "only one '..' is allowed in a sequence pattern",
+                        ));
+                    }
+                } else {
+                    pats.push(self.pattern()?);
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.require("]")?;
+            PatKind::Sequence(pats, rest)
         } else if self.eat("(") {
             let mut pats = vec![];
             if !self.eat(")") {
@@ -180,22 +239,30 @@ impl Parser<'_> {
                     PatKind::Path(path, Some(self.comma_list(")", Self::pattern)?))
                 }
             } else if path.len() == 1 && !path[0].kind.as_bytes()[0].is_ascii_uppercase() {
-                PatKind::Bind(path[0].kind.clone())
+                if self.eat("@") {
+                    PatKind::At(path[0].clone(), Box::new(self.nested(Self::atom)?))
+                } else {
+                    PatKind::Bind(path[0].kind.clone())
+                }
             } else {
                 PatKind::Path(path, None)
             }
         };
+        let kind = if matches!(self.raw(), ".." | "..=") {
+            let PatKind::Lit(low @ (Literal::Int(_) | Literal::Char(_))) = kind else {
+                return Err(self.expected("an integer or character before the range"));
+            };
+            let inclusive = self.bump().raw == "..=";
+            let high = if self.eat("-") {
+                Literal::Int(format!("-{}", self.take(Kind::Integer, "an integer")?.raw))
+            } else {
+                self.literal()
+                    .ok_or_else(|| self.expected("an integer or character range endpoint"))?
+            };
+            PatKind::Range(low, high, inclusive)
+        } else {
+            kind
+        };
         Ok(Pattern::new(kind, self.since(start)))
-    }
-}
-
-fn ends_with_match(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Match(..) => true,
-        ExprKind::Binary(_, _, r) | ExprKind::Unary(_, r) | ExprKind::Await(r) => {
-            ends_with_match(r)
-        }
-        ExprKind::Closure(_, _, body) => ends_with_match(body),
-        _ => false,
     }
 }

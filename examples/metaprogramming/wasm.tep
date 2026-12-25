@@ -1,0 +1,17 @@
+# A four-level grayscale quantizer. Node supplies one input channel per call.
+const fn build_palette() -> [u8; 256]:
+    var table: [u8; 256] = [0; 256]
+    var shade: u8 = 0
+    for i in 0..table.len():
+        if i == 64 or i == 128 or i == 192:
+            shade += 85
+        table[i] = shade
+    return table
+
+const PALETTE: [u8; 256] = build_palette()
+
+const_assert(PALETTE[255] == 255)
+
+@export("quantize")
+pub extern "C" fn quantize(channel: u8) -> u8:
+    return PALETTE[usize.from(channel)]

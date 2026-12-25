@@ -105,7 +105,7 @@ fn drop_edges(world: &World, ty: &Ty, seen: &mut BTreeSet<Ty>, pending: &mut Vec
         return;
     }
     if let Some((def, params)) = world.def(ty) {
-        pending.extend(def.destructor.iter().cloned());
+        pending.extend(world.destructor(ty).cloned());
         for field in def
             .fields
             .iter()
@@ -145,7 +145,7 @@ fn unsupported(browser: bool, op: &Builtin, body: &Body, args: &[Local]) -> Opti
         Math(_) if browser => "libm",
         ParseFloat if browser => "floating-point parsing",
         IoErrorIs(_) if browser => "OS error predicates",
-        FormatAppend if browser => {
+        FormatAppend(_) if browser => {
             let mut ty = body.ty(args[1]);
             while let Ty::Ref(_, inner) = ty {
                 ty = inner;

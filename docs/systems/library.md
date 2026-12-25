@@ -4,7 +4,16 @@
 
 The library is part of the language plan. This chapter sets the minimum intended contracts for common operations. Signatures in tables abbreviate receivers. `T` denotes an element, `E` an error and `n` a collection length. Costs exclude user callbacks, comparison, formatting and destruction unless stated.
 
-## Implemented modules in 0.6.0-dev.1
+## Implemented modules in 0.7.0-dev.1
+
+Use [core.reflect](../reference/reflection.md) for visible type information
+and [core.comptime](../reference/constants.md) for bounded constant text
+operations. Neither requires a runtime registry. The prelude declares
+[operator contracts](../reference/traits.md#operators) and the common
+[derivable traits](../reference/derive.md). Allocation enables growable
+[collection literals](../reference/comprehensions.md), owned string
+formatting and typed rest arguments. Import [std.json](structured.md) for
+the Serialize and Deserialize protocols and checked JSON conversion.
 
 See [platform services](platform-runtime.md) for the Linux, Windows, Darwin
 and WASI adapters, error handling and unsafe `std.dynamic.Library` contract.
@@ -21,7 +30,7 @@ design targets. The following guides describe the running code and examples.
 | core | Scalar and outcome operations, borrowed [text](text.md), raw pointer and slice primitives. No required heap or OS. A freestanding link may supply panic and primitive helpers |
 | core systems | [core.simd, core.arch, core.arch.x86_64 and core.mmio](hardware.md), [core.bytes and core.buffer](allocators.md). Target-specific operations require native code |
 | Hosted storage | [std.memory](allocators.md) and explicit allocation functions in core.ptr use the hosted allocation registry |
-| alloc | Box, String, Vec and [alloc.collections](collections.md) require buffer allocation and release. Import Eq, Hash and Ord explicitly from alloc.collections |
+| alloc | Box, String, Vec and [alloc.collections](collections.md) require buffer allocation and release. Eq, Hash and Ord are available in the prelude |
 | std with numeric or allocation helpers | [std.math and std.random](numerics.md), [std.json and std.csv](structured.md), decimal parsing. Native math uses libm where needed |
 | Native concurrency | [std.thread, std.sync, std.channel, std.par](concurrency.md) for OS threads, locks, atomics, message transfer and parallel algorithms |
 | Native async | [std.task](async.md), async files, processes, sockets, TLS and HTTP/1.1 |

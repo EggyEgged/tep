@@ -222,10 +222,14 @@ impl Checker<'_> {
     pub(super) fn format_text(&mut self, parts: &[FormatItem], span: Span) -> DResult<Local> {
         let buffer = self.alloc_fn("String.new", &[], None, span)?;
         for part in parts {
+            let mut spec = FormatSpec::default();
             let arg = match part {
                 FormatItem::Text(s) if s.is_empty() => continue,
                 FormatItem::Text(s) => self.constant(Ty::text(), Constant::Text(s.clone()), span),
-                FormatItem::Expr(e) => self.print_arg(e)?,
+                FormatItem::Expr(e, options) => {
+                    spec = *options;
+                    self.print_arg(e)?
+                }
             };
             let recv = self.value(
                 Ty::string().reference(true),
@@ -234,7 +238,7 @@ impl Checker<'_> {
             );
             self.value(
                 Ty::Unit,
-                Rvalue::Builtin(Builtin::FormatAppend, vec![recv, arg]),
+                Rvalue::Builtin(Builtin::FormatAppend(spec), vec![recv, arg]),
                 span,
             );
         }

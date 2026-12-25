@@ -10,6 +10,89 @@ Use stable Rust with Cargo, rustfmt and Clippy. The initial host is x86-64 Linux
 Clang/LLVM 23 and a system C toolchain. Use `cargo test --workspace --locked` as the
 workspace test command. Keep new code formatted and add a regression test for each fix.
 
+## 0.7.0-dev.1 metaprogramming and ergonomics
+
+The 0.7 checkpoint starts at `e961abb`. The four workspace crates and
+native execution model are unchanged. The [examples](examples/metaprogramming/README.md)
+and [validation guide](docs/project/validation.md) exercise the new paths.
+
+### Frontend boundaries
+
+The lexer keeps raw spellings and decoded values separate for multiline
+and raw literals. A top-level colon in a replacement field splits a format
+specification before parsing the expression. A field uses the enclosing
+literal's location. The formatter re-lexes and checks its output before
+offering an edit.
+
+[File-local macros](compiler/tep_frontend/src/parser/macros.rs) operate
+on layout tokens. Rules match an optional leading literal and validate
+captured fragments with the ordinary parser. Substitution groups expressions,
+charges a per-file budget and allocates fresh reserved identifiers per copy.
+Member labels keep their spelling. Explicit identifier parameters provide
+a way to introduce public names. The driver renders user-spellable fresh
+names for inspection. Expansion has no access to the loader or host APIs.
+
+[Derivation](compiler/tep_frontend/src/parser/derive.rs) builds ordinary
+implementation source from field and variant syntax, parses it, and assigns
+source spans and configuration attributes to the generated AST. Subsequent
+resolution, bounds, ownership and lowering are shared with handwritten
+implementations. Derives inspect declaration syntax directly. Public
+reflection runs later, when the compiler can answer resolved type and
+layout questions. Neither mechanism requires a runtime metadata table.
+
+### Types, constants and code generation
+
+[Constant queries](compiler/tep_compiler/src/constants/reflect.rs) use
+the current module's visibility, resolved definitions and target layout.
+Their results enter the usual constant materialization path. Evaluation
+charges arrays and text as well as statements. The separate effects check
+rejects runtime operations inside constant functions. Associated constants
+are collected into qualified constant names. See [limits](docs/reference/constants.md#limits-and-failures).
+
+A constant parameter occupies a distinct substitution slot. `Ty::Const`
+represents an argument and `Ty::BoundArray` records a length that is still
+being inferred. Substitution produces a fixed array before code generation.
+[Parameterized traits](compiler/tep_compiler/src/traits_parameters.rs)
+normalize positional parameters to associated types, retaining one coherent
+implementation per receiver. Named functions in pointer context and generic
+destructors use the same [specialization worklist](compiler/tep_compiler/src/check/specialize.rs)
+as ordinary calls. A concrete destructor map is shared by capability checks,
+the interpreter and LLVM drop glue.
+
+Layout validation follows a stack of concrete types. A repeated type needs
+an intervening Box or Vec on that exact cycle. The graph must close without
+unresolved parameters or stored loans. Reference detection visits each
+owner once. The native backend already assigns a drop function per type,
+allowing its body to call the same function recursively behind a pointer.
+Runtime stack usage still grows with the depth of recursive destruction.
+
+### Runtime semantics and tooling
+
+[Argument checking](compiler/tep_compiler/src/check/arguments.rs) resolves
+labels to slots and emits operations in source order. Closed defaults
+are rechecked at declaration time and instantiated for missing slots.
+A typed rest parameter receives an ordinary vector. Optional field and
+method selection, lazy fallback, value branches and multiline closures
+reuse match lowering. [Comprehensions](compiler/tep_frontend/src/parser/collection.rs)
+construct checked loop and insertion syntax. The result is a single
+collection with the usual initialization flags and early-exit cleanup.
+Sequence coverage separates lengths and integer coverage partitions
+intervals at pattern boundaries.
+
+[Operator selection](compiler/tep_compiler/src/check/operators.rs) requires
+the actual trait. Comparison borrows preserve source order. The formatter
+passes the specification through MIR to a shared String buffer. Native
+[helpers](runtime/buffer.inc) handle integer magnitudes with two 64-bit
+words, including the signed minimum, and count UTF-8 leading bytes for
+alignment. Unused prelude helpers are pruned after checking, keeping
+allocator dependencies out of scalar-only programs.
+
+The package loader remaps source locations for the new syntax and embeds
+the core reflection library. The editor shows macro completions, constant
+lengths and generated impl labels. API generation includes generated
+signatures. The highlighter recognizes the new surface forms. More precise
+navigation into expansions and individual interpolation spans remain open.
+
 ## 0.6.0-dev.1 cross-compilation and WebAssembly
 
 Start with the [cross-compilation guide](docs/tools/cross-compilation.md),

@@ -1,0 +1,288 @@
+## Primitive trait contracts are shared by every runtime layer.
+impl Clone for bool:
+    fn clone(&self) -> bool:
+        return *self
+
+impl Clone for char:
+    fn clone(&self) -> char:
+        return *self
+
+impl Clone for f32:
+    fn clone(&self) -> f32:
+        return *self
+
+impl Clone for f64:
+    fn clone(&self) -> f64:
+        return *self
+
+impl Clone for i128:
+    fn clone(&self) -> i128:
+        return *self
+
+impl Clone for i16:
+    fn clone(&self) -> i16:
+        return *self
+
+impl Clone for i32:
+    fn clone(&self) -> i32:
+        return *self
+
+impl Clone for i64:
+    fn clone(&self) -> i64:
+        return *self
+
+impl Clone for i8:
+    fn clone(&self) -> i8:
+        return *self
+
+impl Clone for isize:
+    fn clone(&self) -> isize:
+        return *self
+
+impl Clone for u128:
+    fn clone(&self) -> u128:
+        return *self
+
+impl Clone for u16:
+    fn clone(&self) -> u16:
+        return *self
+
+impl Clone for u32:
+    fn clone(&self) -> u32:
+        return *self
+
+impl Clone for u64:
+    fn clone(&self) -> u64:
+        return *self
+
+impl Clone for u8:
+    fn clone(&self) -> u8:
+        return *self
+
+impl Clone for usize:
+    fn clone(&self) -> usize:
+        return *self
+
+impl Default for bool:
+    fn default() -> bool:
+        return false
+
+impl Default for char:
+    fn default() -> char:
+        return '\0'
+
+impl Default for f32:
+    fn default() -> f32:
+        return 0.0
+
+impl Default for f64:
+    fn default() -> f64:
+        return 0.0
+
+impl Default for i128:
+    fn default() -> i128:
+        return 0
+
+impl Default for i16:
+    fn default() -> i16:
+        return 0
+
+impl Default for i32:
+    fn default() -> i32:
+        return 0
+
+impl Default for i64:
+    fn default() -> i64:
+        return 0
+
+impl Default for i8:
+    fn default() -> i8:
+        return 0
+
+impl Default for isize:
+    fn default() -> isize:
+        return 0
+
+impl Default for u128:
+    fn default() -> u128:
+        return 0
+
+impl Default for u16:
+    fn default() -> u16:
+        return 0
+
+impl Default for u32:
+    fn default() -> u32:
+        return 0
+
+impl Default for u64:
+    fn default() -> u64:
+        return 0
+
+impl Default for u8:
+    fn default() -> u8:
+        return 0
+
+impl Default for usize:
+    fn default() -> usize:
+        return 0
+
+impl Eq for bool:
+    fn equals(&self, other: &bool) -> bool:
+        return *self == *other
+
+impl Eq for char:
+    fn equals(&self, other: &char) -> bool:
+        return *self == *other
+
+impl Eq for i128:
+    fn equals(&self, other: &i128) -> bool:
+        return *self == *other
+
+impl Eq for i16:
+    fn equals(&self, other: &i16) -> bool:
+        return *self == *other
+
+impl Eq for i32:
+    fn equals(&self, other: &i32) -> bool:
+        return *self == *other
+
+impl Eq for i64:
+    fn equals(&self, other: &i64) -> bool:
+        return *self == *other
+
+impl Eq for i8:
+    fn equals(&self, other: &i8) -> bool:
+        return *self == *other
+
+impl Eq for isize:
+    fn equals(&self, other: &isize) -> bool:
+        return *self == *other
+
+impl Eq for u128:
+    fn equals(&self, other: &u128) -> bool:
+        return *self == *other
+
+impl Eq for u16:
+    fn equals(&self, other: &u16) -> bool:
+        return *self == *other
+
+impl Eq for u32:
+    fn equals(&self, other: &u32) -> bool:
+        return *self == *other
+
+impl Eq for u64:
+    fn equals(&self, other: &u64) -> bool:
+        return *self == *other
+
+impl Eq for u8:
+    fn equals(&self, other: &u8) -> bool:
+        return *self == *other
+
+impl Eq for usize:
+    fn equals(&self, other: &usize) -> bool:
+        return *self == *other
+
+impl Hash for i128:
+    fn hash(&self) -> usize:
+        return (*self).truncate_usize()
+
+impl Hash for i16:
+    fn hash(&self) -> usize:
+        return (*self).truncate_usize()
+
+impl Hash for i32:
+    fn hash(&self) -> usize:
+        return usize.from((*self).truncate_u32())
+
+impl Hash for i64:
+    fn hash(&self) -> usize:
+        return (*self).truncate_usize()
+
+impl Hash for i8:
+    fn hash(&self) -> usize:
+        return (*self).truncate_usize()
+
+impl Hash for isize:
+    fn hash(&self) -> usize:
+        return (*self).truncate_usize()
+
+impl Hash for u128:
+    fn hash(&self) -> usize:
+        return (*self).truncate_usize()
+
+impl Hash for u16:
+    fn hash(&self) -> usize:
+        return (*self).truncate_usize()
+
+impl Hash for u32:
+    fn hash(&self) -> usize:
+        return (*self).truncate_usize()
+
+impl Hash for u64:
+    fn hash(&self) -> usize:
+        return (*self).truncate_usize()
+
+impl Hash for u8:
+    fn hash(&self) -> usize:
+        return (*self).truncate_usize()
+
+impl Hash for usize:
+    fn hash(&self) -> usize:
+        return *self
+
+impl Ord for bool:
+    fn less(&self, other: &bool) -> bool:
+        return not *self and *other
+
+impl Ord for char:
+    fn less(&self, other: &char) -> bool:
+        return *self < *other
+
+impl Ord for i128:
+    fn less(&self, other: &i128) -> bool:
+        return *self < *other
+
+impl Ord for i16:
+    fn less(&self, other: &i16) -> bool:
+        return *self < *other
+
+impl Ord for i32:
+    fn less(&self, other: &i32) -> bool:
+        return *self < *other
+
+impl Ord for i64:
+    fn less(&self, other: &i64) -> bool:
+        return *self < *other
+
+impl Ord for i8:
+    fn less(&self, other: &i8) -> bool:
+        return *self < *other
+
+impl Ord for isize:
+    fn less(&self, other: &isize) -> bool:
+        return *self < *other
+
+impl Ord for u128:
+    fn less(&self, other: &u128) -> bool:
+        return *self < *other
+
+impl Ord for u16:
+    fn less(&self, other: &u16) -> bool:
+        return *self < *other
+
+impl Ord for u32:
+    fn less(&self, other: &u32) -> bool:
+        return *self < *other
+
+impl Ord for u64:
+    fn less(&self, other: &u64) -> bool:
+        return *self < *other
+
+impl Ord for u8:
+    fn less(&self, other: &u8) -> bool:
+        return *self < *other
+
+impl Ord for usize:
+    fn less(&self, other: &usize) -> bool:
+        return *self < *other

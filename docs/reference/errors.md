@@ -104,3 +104,28 @@ For an external protocol, validate input with fallible operations before using i
 ## Resource errors
 
 A destructor cannot return a result. Give buffered and transactional resources an explicit operation such as `finish() -> Result[(), Error]`. Document whether retry is permitted after failure. Treat cleanup at scope exit as a fallback. Failing `?` executes cleanup but cannot recover an error silently lost by a destructor.
+
+## Optional access and fallback
+
+```tep
+struct User:
+    age: u32
+
+fn age(user: Option[User]) -> u32:
+    return user.?age ?? 0
+```
+
+`opt.?field` maps a field access over an Option. `opt.?method(arg)`
+also skips evaluation of the arguments when the value is absent. These
+forms consume the Option as a match would. A method returning an Option
+produces a nested Option. The compiler never flattens it implicitly.
+`opt ?? fallback` evaluates the right side only for None. Its type must
+match the payload. The operator groups right and binds more loosely than
+`or`. At the end of an expression `??` still propagates twice. Parenthesize
+a double propagation before a binary operator to disambiguate it.
+
+The order of punctuation matters. Existing `value?.field` propagates
+failure from the enclosing function and selects a field on success.
+With an expected payload type and an enclosing Result return type,
+`let n: u8 = .Err(42)?` infers both type arguments when the error type
+is i32. Error conversion remains explicit.

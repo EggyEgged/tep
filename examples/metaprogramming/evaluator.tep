@@ -1,0 +1,39 @@
+# Evaluate a postfix expression with single-digit operands. Invalid input,
+# overflow and division by zero all produce None.
+fn evaluate(expression: &str) -> Option[i32]:
+    var stack: Vec[i32] = []
+    for token in expression.bytes():
+        match *token:
+            case digit @ 48..=57:
+                stack.push(i32.from(digit - 48))
+            case 32 | 9..=13:
+                continue
+            case op:
+                let b = stack.pop()?
+                let a = stack.pop()?
+                let result = match op:
+                    case 43:
+                        a.checked_add(b)?
+                    case 45:
+                        a.checked_sub(b)?
+                    case 42:
+                        a.checked_mul(b)?
+                    case 47:
+                        a.checked_div(b)?
+                    case _:
+                        return None
+                stack.push(result)
+    return match &stack:
+        case [answer]:
+            Some(*answer)
+        case [] | [_, _, ..]:
+            None
+
+fn main():
+    if let Some(answer) = evaluate("3 4 + 6 *"):
+        print(answer)
+    else:
+        panic("invalid expression")
+    assert(evaluate("2 0 /").is_none())
+    assert(evaluate("1 +").is_none())
+    assert(evaluate("1 2").is_none())

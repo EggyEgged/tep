@@ -110,3 +110,44 @@ void tep_rt_fmt_float(TepBuffer *v, double x, unsigned single) {
     tep_rt_fmt_text(v, buf, (size_t)n);
 }
 #endif
+
+// Keep the entire signed magnitude, including i128.MIN, in two portable words.
+void tep_rt_fmt_radix(TepBuffer *v, uint64_t low, uint64_t high, unsigned negative, unsigned mode) {
+    const char *digits = mode == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
+    unsigned shift = mode == 'b' ? 1 : mode == 'o' ? 3 : 4;
+    char buf[129];
+    size_t pos = sizeof buf;
+    do {
+        buf[--pos] = digits[low & ((1u << shift) - 1)];
+        low = (low >> shift) | (high << (64 - shift));
+        high >>= shift;
+    } while (low || high);
+    if (negative) buf[--pos] = '-';
+    tep_rt_fmt_text(v, buf + pos, sizeof buf - pos);
+}
+
+// Width counts Unicode scalar values. Only move bytes within the newly appended field.
+void tep_rt_fmt_pad(TepBuffer *v, size_t start, unsigned width, unsigned align) {
+    if (start > v->len) tep_rt_panic("format", "invalid field", 13);
+    for (size_t i = start; i < v->len && width; ++i)
+        if ((v->data[i] & 0xc0) != 0x80) --width;
+    if (!width) return;
+    if (!grow(v, width, 1)) tep_rt_panic("format", "allocation failed", 17);
+    size_t left = align == '<' ? 0 : align == '^' ? width / 2 : width;
+    if (align == '0' && start < v->len && v->data[start] == '-') ++start;
+    memmove(v->data + start + left, v->data + start, v->len - start);
+    memset(v->data + start, align == '0' ? '0' : ' ', left);
+    memset(v->data + v->len + left, ' ', width - left);
+    v->len += width;
+}
+
+#ifndef TEP_BROWSER
+void tep_rt_fmt_fixed(TepBuffer *v, double x, unsigned precision) {
+    char buf[336]; // sign + 309 integral digits + point + at most 18 decimals + NUL
+    if (x != x) { tep_rt_fmt_text(v, "nan", 3); return; }
+    if (precision > 18) tep_rt_panic("format", "invalid precision", 17);
+    int n = snprintf(buf, sizeof buf, "%.*f", (int)precision, x);
+    if (n < 0 || (size_t)n >= sizeof buf) tep_rt_panic("format", "format failed", 13);
+    tep_rt_fmt_text(v, buf, (size_t)n);
+}
+#endif

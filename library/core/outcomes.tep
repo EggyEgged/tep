@@ -173,3 +173,43 @@ impl[T, E] Result[T, E]:
                 panic(message)
             case Err(error):
                 return error
+
+impl[T: Clone] Clone for Option[T]:
+    fn clone(&self) -> Option[T]:
+        match self:
+            case Some(item):
+                return Some(item.clone())
+            case None:
+                return None
+
+impl[T: Eq] Eq for Option[T]:
+    fn equals(&self, other: &Option[T]) -> bool:
+        match self:
+            case None:
+                return other.is_none()
+            case Some(a):
+                match other:
+                    case Some(b):
+                        return Eq.equals(a, b)
+                    case None:
+                        return false
+
+impl[T: Ord] Ord for Option[T]:
+    fn less(&self, other: &Option[T]) -> bool:
+        match self:
+            case None:
+                return other.is_some()
+            case Some(a):
+                match other:
+                    case Some(b):
+                        return Ord.less(a, b)
+                    case None:
+                        return false
+
+impl[T: Hash] Hash for Option[T]:
+    fn hash(&self) -> usize:
+        match self:
+            case Some(item):
+                return Hash.hash(item).wrapping_add(1)
+            case None:
+                return 0

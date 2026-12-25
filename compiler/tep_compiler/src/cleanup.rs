@@ -10,6 +10,7 @@ impl World {
             Ty::Closure(env) => env.fields.iter().any(|t| self.needs_drop(t)),
             Ty::Tuple(ts) => ts.iter().any(|t| self.needs_drop(t)),
             Ty::Array(t, n) => *n != 0 && self.needs_drop(t),
+            Ty::BoundArray(t, _) => self.needs_drop(t),
             Ty::Future(_) => true,
             Ty::Adt(name, _)
                 if matches!(name.as_str(), "Vec" | "String" | "Box" | "VecIntoIter")

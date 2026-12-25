@@ -237,7 +237,7 @@ fn collect_static_param_paths(
             next.push(DEREF_STEP);
             collect_static_param_paths(world, inner, next, out, active, budget);
         }
-        Ty::Array(inner, _) | Ty::Slice(inner) => {
+        Ty::Array(inner, _) | Ty::BoundArray(inner, _) | Ty::Slice(inner) => {
             let mut next = path;
             next.push(usize::MAX);
             collect_static_param_paths(world, inner, next, out, active, budget);
@@ -829,14 +829,26 @@ impl Point<'_> {
             }
             Rvalue::Indirect(target, args) => {
                 self.access(&Place::new(*target), Access::Read)?;
-                for &arg in args {
-                    self.read(&Place::new(arg), true)?;
-                }
                 if self.world.has_ref(ty) {
-                    return Err(Diagnostic::unsupported(
-                        self.span,
-                        "borrowed indirect results",
-                    ));
+                    let Ty::Fn(inputs, output) = self.body.ty(*target) else {
+                        return Err(Diagnostic::unsupported(
+                            self.span,
+                            "borrowed generic callable results",
+                        ));
+                    };
+                    if !self.world.shared_fn_result(inputs, output) || args.len() != 1 {
+                        return Err(Diagnostic::unsupported(
+                            self.span,
+                            "borrowed indirect results",
+                        ));
+                    }
+                    // All admitted targets tie the sole output region to
+                    // this input. Retain its full loan even for a subview.
+                    origins = self.read(&Place::new(args[0]), true)?;
+                } else {
+                    for &arg in args {
+                        self.read(&Place::new(arg), true)?;
+                    }
                 }
             }
             Rvalue::Call(name, args) => {

@@ -124,7 +124,8 @@ impl Query<'_> {
         self.budget -= 1;
 
         match ty {
-            Ty::Unit
+            Ty::Const(_)
+            | Ty::Unit
             | Ty::Never
             | Ty::Bool
             | Ty::Char
@@ -140,7 +141,7 @@ impl Query<'_> {
                 };
                 self.check(need, inner, depth - 1, hit_cycle)
             }
-            Ty::Array(inner, _) | Ty::Slice(inner) => {
+            Ty::Array(inner, _) | Ty::BoundArray(inner, _) | Ty::Slice(inner) => {
                 self.check(marker, inner, depth - 1, hit_cycle)
             }
             Ty::Tuple(ts) => ts
@@ -313,7 +314,8 @@ impl StaticQuery<'_> {
         self.budget -= 1;
 
         match ty {
-            Ty::Unit
+            Ty::Const(_)
+            | Ty::Unit
             | Ty::Never
             | Ty::Bool
             | Ty::Char
@@ -323,9 +325,10 @@ impl StaticQuery<'_> {
             | Ty::Fn(..)
             | Ty::Dyn(_) => true,
             Ty::Ref(..) | Ty::Var(_) => false,
-            Ty::Raw(_, inner) | Ty::Array(inner, _) | Ty::Slice(inner) => {
-                self.check(inner, depth - 1, hit_cycle)
-            }
+            Ty::Raw(_, inner)
+            | Ty::Array(inner, _)
+            | Ty::BoundArray(inner, _)
+            | Ty::Slice(inner) => self.check(inner, depth - 1, hit_cycle),
             Ty::Tuple(ts) => ts.iter().all(|t| self.check(t, depth - 1, hit_cycle)),
             Ty::Closure(env) => env
                 .fields

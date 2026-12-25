@@ -1,0 +1,30 @@
+import core.comptime
+
+## Convert whole metric lengths to millimeters, checking units and overflow.
+const fn millimeters(value: u32, unit: &str) -> u32:
+    let symbol = unit.trim()
+    if symbol == "km":
+        return value * 1000000
+    if symbol == "m":
+        return value * 1000
+    if symbol == "cm":
+        return value * 10
+    assert(symbol == "mm")
+    return value
+
+const UNIT: &str = comptime.lower("CM")
+
+const LABEL: &str = comptime.concat("length in ", UNIT)
+
+const WIDTH: u32 = millimeters(25, UNIT)
+
+const HEIGHT: u32 = millimeters(1, " m ")
+
+const_assert(WIDTH == 250 and HEIGHT == 1000)
+
+const_assert(LABEL.ends_with(UNIT))
+
+fn main():
+    print(LABEL)
+    print(WIDTH / 10)
+    print(HEIGHT / 10)

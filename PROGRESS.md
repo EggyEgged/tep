@@ -1,6 +1,6 @@
 # tep implementation status
 
-**2026-12-25 UTC · 0.6.0-dev.1 · edition 1 · experimental cross-compilation and WebAssembly**
+**2026-12-25 UTC · 0.7.0-dev.1 · edition 1 · experimental metaprogramming and language ergonomics**
 
 This is a development checkpoint — **not** a stable release. The language,
 bundled interfaces, and private ABI can still change, and no independent
@@ -11,6 +11,92 @@ and [validation guide](docs/project/validation.md). The handbook also includes
 longer-term designs. Commit `eb84842` is the 0.3.0-dev.2 baseline,
 `a9a693f` is the 0.3.0-dev.1 checkpoint and
 `63ea455` is the original 0.1.0-dev baseline.
+
+## 0.7.0-dev.1 checkpoint
+
+Starting revision `e961abb` supplied the 0.6 compiler. The workspace now
+reports 0.7.0-dev.1. The native compiler host remains x86-64 Linux. All 17
+target descriptions are retained. See the [implementation notes](IMPLEMENTATION.md),
+[example index](examples/metaprogramming/README.md) and
+[validation instructions](docs/project/validation.md).
+
+### Delivered scope
+
+| Area | Working subset | Current boundary |
+| --- | --- | --- |
+| [Constants](docs/reference/constants.md) | Checked functions, local mutation, branches, loops, fixed collections, text, diagnostics, target queries, length inference, inherent constants | No host services, arbitrary length arithmetic, const impl parameters or type parameters on constant functions |
+| [Reflection](docs/reference/reflection.md) | Visible fields, payloads, arguments, traits, signatures, attributes and target layout | Descriptive results for named declarations and concrete instances. No runtime registry or reflective writes |
+| [Macros](docs/reference/macros.md) | File-local expressions and suites, literal rules, typed syntax fragments, final repetition, fresh names, call spans, bounded expansion and inspection | No imported templates, procedural host code or nested repetition syntax. Body checking occurs at use |
+| [Derivation](docs/reference/derive.md) | Copy, Clone, Debug, Display, Eq, Ord, Hash, Default, Serialize and Deserialize for supported records and enums | Conservative bounds on all type parameters. No unions, opaque types, lifetimes or const parameters |
+| [Functions](docs/reference/flow.md) | Direct labels, closed defaults, owned typed rest vectors, multiline closures, contextual function specialization and shared borrowed closure results | Restricted to one input for borrowed closures. No generic borrowed function pointers. No named indirect calls |
+| [Collections](docs/reference/comprehensions.md) | Nested filtered comprehensions, vector, set and map construction, spread, repetition, inclusive and stepped loops | Import HashMap and HashSet by name. Direct text keys allocate an owned string. Growth needs alloc. Runtime repetition caps at 65,536 |
+| [Patterns](docs/reference/data.md) | Interval coverage, nested sequence shapes, anonymous rest, whole bindings, guards, conditional patterns and tuple assignment | Up to 32 explicit sequence elements. Borrow noncopyable elements. Tuple destinations must be distinct mutable locals |
+| [Strings](docs/systems/text.md) | Raw and multiline literals, expression fields, scalar width, alignment, integer bases, precision, scalar conversion | No dynamic widths or custom fills. Browser Wasm excludes float formatting |
+| [Operators and generics](docs/reference/traits.md) | Explicit operator traits, primitive extensions, conditional implementations, associated defaults, static trait parameters and generic methods | One trait argument tuple per receiver. No constrained generic trait methods or new dynamic dispatch forms |
+| [Ownership](docs/reference/ownership.md) | Generic Drop, conditional Copy, recursive monomorphic owners through Box and Vec, structural alias bounds | No borrowed recursive owners, conditional destructors or generic lifetime destructors. Recursive cleanup uses stack |
+| [Conveniences](docs/reference/errors.md) | Record shorthand, defaults and base updates, optional fields and methods, lazy fallback, contextual enum variants and propagation, value branches | Error conversion stays explicit. Updates exclude overlapping storage and custom destructors |
+| [JSON](docs/systems/structured.md) | Handwritten or derived codecs, nested records, tagged enums, Vec, Option, renames, ignored fields, missing defaults and error paths | Owned JSON subtrees, schema positions relative to the subtree. Streaming, arbitrary maps and a format-independent visitor protocol remain open |
+| [Tools](docs/tools/cli.md) | Parsing, checking, interpretation, LLVM, formatting, expansion inspection, completion, highlighting, package loading, lint and API generation | Editor navigation and rename through macro expansions and exact interpolation subspans remain partial |
+
+### Compatibility and design choices
+
+Edition 1, primitive arithmetic, exact-error propagation, the C variadic
+ABI and existing runtime profiles remain in place. The original standalone
+examples are unchanged. `macro` is contextual. New prelude trait names
+can conflict with local declarations or methods. A local Default declaration
+retains precedence for existing programs. Imports of the original collection
+traits remain supported. Parameter names become part of the source interface
+for callers that use labels. Use `value.?field` for Option mapping because
+`value?.field` already propagates and selects a field. Parenthesize two
+successive propagations before another operation. The compiler never inserts
+a deep clone to implement an operator or update.
+
+### Verification on 2026-12-25
+
+The host used Rust 1.100.1 and Clang 23.1.7. These are local development
+results. Cross-target compilation and guest execution provide different
+levels of evidence.
+
+| Check | Observed result |
+| --- | --- |
+| Rust workspace | 220 passed, zero failed and zero ignored in each of debug and release |
+| Formatting and static checks | Rust formatting, Clippy with warnings denied, all new example format checks and hosted example lint with warnings denied passed |
+| Differential execution | 62 programs matched across the interpreter and native dev and release, including all 51 original examples |
+| Instrumented execution | 77 checks passed with LLVM verification, ASan, UBSan and leak detection, including forced allocation failures |
+| Concurrency | 31 programs passed both profiles, LLVM verification, ASan, UBSan and TSan. Three link checks passed |
+| Applications | 15 packages in each of debug, release and sanitizer runs. Each passed 41 inline tests, 64 HTTP checks, concurrent CRUD, rollback, restart persistence, error and logging checks |
+| Packages and macros | Frozen scores passed four tests, ran and generated documentation. The macro utility passed three tests before and after expansion |
+| Target matrix | Verified IR and object exports for both the C byte counter and the generated constant palette on all 17 triples. Checked object architecture for the byte counter |
+| Linux runtime and C ABI | x86-64 native plus AArch64, ARMv7 hard float, i686 and RV64 under QEMU passed hosted, concurrency, function callback and shared library layout probes. All five ran tree, matrix, buffer, evaluator and JSON with interpreter-matching output |
+| WebAssembly | Browser ABI, imports, UTF-8, memory and traps, 256 grayscale inputs, 4,096 SIMD combinations and WASI ownership, file, calculator and JSON checks passed under Node |
+| Freestanding and QEMU | Both core link profiles, six PC boots and 14 Cortex-M, AArch64 and RISC-V board cases passed |
+
+Earlier runs encountered a loopback connection refusal during concurrent
+compilation and a transient Linux executable-busy error on a native test
+fixture. Both passed on full reruns without changes to their timeouts or
+assertions. The first-program test now also verifies the seventh tutorial
+example. The i686 runner used the guest library search path explicitly.
+Windows and Darwin received object checks in this run. The previous
+checkpoint's additional platform evidence is recorded separately below.
+
+### Follow-up work
+
+1. Carry expansion origins through generated AST nodes and LSP references.
+   Add definition-site navigation and tests for nested, cross-file macros
+   before proposing imports. Validate unused templates with fragment holes.
+2. Extend the region solver to track multiple inputs and captured borrowed
+   outputs. Model recursive borrow paths and test invalidation across drop,
+   async suspension and threads before admitting borrowed recursive owners.
+3. Unify length constraints on impls with associated projections. Check
+   coherence of constrained trait methods and generic recursive layouts.
+   Add field-sensitive derive bounds and trait-bound aliases.
+4. Add named rest views with explicit borrowing, more compact array
+   repetition lowering and larger coverage stress tests. Keep the guards
+   against combinatorial growth.
+5. Separate the data model from the JSON backend. Add streaming visitors,
+   map codecs, offsets into the original input and bounded peak allocation.
+   Continue target runtime validation before widening formatter support.
+   Competitive benchmarking remains deferred to 0.9.
 
 ## Verified 0.6.0-dev.1 checkpoint
 

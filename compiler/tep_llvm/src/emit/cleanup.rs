@@ -64,9 +64,7 @@ impl Emitter<'_> {
             self.next = 0;
             self.line(format!("define internal void {name}(ptr %self) {{"));
             self.line("entry:");
-            if let Some((def, _)) = self.program.world.def(&ty)
-                && let Some(dtor) = &def.destructor
-            {
+            if let Some(dtor) = self.program.world.destructor(&ty) {
                 self.line(format!("  call {{}} @tep.{dtor}(ptr %self)"));
             }
             self.drop_contents(&ty);

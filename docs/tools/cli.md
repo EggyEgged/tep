@@ -24,6 +24,13 @@ directory and is recorded relative to the manifest. Resolution precedes both edi
 Use `-p NAME` or `--package NAME` at a [virtual workspace](packages.md#workspaces)
 root to select a member. Registry operations are pending.
 
+`tep expand FILE` prints the file after local [macro](../reference/macros.md)
+substitution. It does not execute the program, resolve imports or print
+generated derive bodies. Run `tep check FILE` to check the complete program.
+`tep doc` includes generated implementation signatures. The editor shares
+the parser and compiler diagnostics, including expansion sites. Renaming
+template fragments across expansions is outside the supported editor subset.
+
 `tep fmt --width 72 FILE` changes the preferred breaking width for argument
 lists (32–512, default 96). The formatter preserves tokens and comments,
 and long literals can exceed this width. Add `--check` to avoid writes.

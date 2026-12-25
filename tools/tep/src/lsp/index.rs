@@ -99,7 +99,14 @@ pub(super) fn pretty_ty(ty: &Ty) -> String {
         }
         Ty::Closure(env) => format!("{} closure", env.capability()),
         Ty::Future(info) => format!("Future[{}]", pretty_ty(&info.output)),
-        Ty::Param(n) => n.rsplit("::").next().unwrap_or(n).to_owned(),
+        Ty::Param(n) => n
+            .rsplit("::")
+            .next()
+            .unwrap_or(n)
+            .trim_start_matches('#')
+            .to_owned(),
+        Ty::Const(n) => n.to_string(),
+        Ty::BoundArray(t, n) => format!("[{}; {}]", pretty_ty(t), pretty_ty(n)),
         Ty::Var(_) => "_".into(),
     }
 }

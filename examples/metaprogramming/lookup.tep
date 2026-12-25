@@ -1,0 +1,28 @@
+import core.reflect
+
+enum Level:
+    Trace
+    Info
+    Warning
+    Error
+
+const COUNT: usize = reflect.variants(Level).len()
+
+## Generate a compact label-width table in variant declaration order.
+const fn label_widths() -> [usize; COUNT]:
+    var table: [usize; COUNT] = [0; COUNT]
+    var i: usize = 0
+    for label in reflect.variants(Level):
+        table[i] = label.char_count()
+        i += 1
+    return table
+
+const WIDTHS: [usize; COUNT] = label_widths()
+
+const_assert(WIDTHS[2] == 7)
+
+fn main():
+    let names = reflect.variants(Level)
+    for i in 0..COUNT:
+        print(names[i])
+        print(WIDTHS[i])

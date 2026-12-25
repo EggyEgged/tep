@@ -4,6 +4,26 @@
 
 A good diagnostic answers three questions. What failed here? Which earlier choice caused it? What change preserves the programmer's intention? The proposed codes below form a starting catalog for tests and editor integration.
 
+## Diagnosing generated code
+
+Run `tep expand source.tep` to inspect [file-local macros](../reference/macros.md).
+Look at the call span for generated syntax and the argument span for a
+malformed fragment. A repeated parameter may duplicate a move, so give a
+noncopyable value a single owner before repeating an operation.
+
+For a [derive](../reference/derive.md), distinguish an invalid attribute
+from a type error in a generated operation. The latter follows ordinary
+trait resolution. For instance a field without Hash prevents a structural
+Hash implementation. For a [reflection query](../reference/reflection.md),
+check that the name denotes a visible declaration and that signature
+resolution is complete before requesting methods. Type and evaluation
+errors use E0301. An inaccessible field can produce E0210.
+
+For a comprehension, check the iterator's item type before annotating the
+result. Iterating a borrowed vector yields references. To copy integer
+elements, dereference each one explicitly. Collecting references keeps
+the source borrowed even after the loops finish.
+
 ## Examples
 
 ### A value was moved
@@ -59,6 +79,9 @@ Generate a witness from actual uncovered shapes. Suggest a specific variant befo
 | E0001 | Invalid source encoding | Invalid byte range |
 | E0101 | Inconsistent indentation | Actual and expected columns |
 | E0102 | Missing delimiter or colon | Opening token, insertion position |
+| E0103 | Invalid expression or pattern syntax | Check interpolation specifiers, collection separators and rest positions |
+| E0110 | Derivation failed | Check the requested traits, shape, rename list and field attributes |
+| E0111 | Macro expansion failed | Check the selector, fragment kinds, repetition and expansion limits |
 | E0201 | Unresolved name | Scope, closest visible names |
 | E0210 | Inaccessible item | Definition and access path |
 | E0301 | Type or constant evaluation error | Expected and actual types, or invalid operation and constant call sites |

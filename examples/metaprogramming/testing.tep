@@ -1,0 +1,43 @@
+# A failed assertion reports its invocation. Each argument is evaluated once.
+macro check_all(..condition: expr):
+    let passed = condition
+    assert(passed)
+
+macro square(value: expr) = value * value
+
+macro make_check(name: ident, T: type, expected: literal):
+    fn name(value: T):
+        assert(value == expected)
+
+make_check!(check_answer, i32, 42)
+
+test "macro helpers":
+    check_answer(7 * 6)
+    check_all!(square!(1 + 2) == 9, true)
+
+fn main():
+    let passed = 6
+    check_all!(square!(passed) == 36, passed + 1 == 7)
+    check_answer(passed * 7)
+    print("checks passed")
+
+struct Batch:
+    items: Vec[i32] = []
+
+fn extend(items: Vec[i32]=[]) -> Vec[i32]:
+    var local = items
+    local.push(1)
+    return local
+
+test "default owners are independent":
+    var first = Batch()
+    first.items.push(1)
+    let second = Batch()
+    check_all!(second.items.is_empty(), extend().len() == 1, extend().len() == 1)
+
+test "full width magnitudes":
+    let lo = i128.MIN
+    let hi = u128.MAX
+    let hex = f"{lo:X}"
+    let bits = f"{hi:b}"
+    check_all!(hex == String.from("-80000000000000000000000000000000"), bits.len() == 128)

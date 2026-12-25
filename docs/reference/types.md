@@ -7,7 +7,7 @@ cover raw pointers, byte order and unaligned integer loads and stores.
 
 [Handbook](../../README.md) · [Grammar](grammar.md) · [Memory](../systems/memory.md)
 
-A binding has one static type. Each integer type exposes `MIN` and `MAX` constants, including `usize.MAX` for target-sized length calculations. The compiler may infer that type from its initializer and uses. No operation silently changes the type of a stored value. The target determines pointer width and natural alignment. In 0.6 the
+A binding has one static type. Each integer type exposes `MIN` and `MAX` constants, including `usize.MAX` for target-sized length calculations. The compiler may infer that type from its initializer and uses. No operation silently changes the type of a stored value. The target determines pointer width and natural alignment. In 0.7 the
 selected [target description](../project/platforms.md) controls `usize`,
 `isize`, pointer offsets, integer conversions and [layout](../systems/layout.md)
 during checking, interpretation and LLVM lowering. A 32-bit compilation
@@ -108,7 +108,7 @@ For floating point use binary32 and binary64 with round-to-nearest ties-to-even 
 | `char.from_u32(n)` | `Option[char]`, reject invalid scalars |
 | `f32.from_bits(bits)` | Interpret a `u32` bit pattern, inverse of `to_bits` |
 
-`from` and `try_from` on primitives use compiler-recognized source types. Provide an annotated source if the choice is ambiguous. `as` is reserved for import aliases. Arbitrary reinterpretation of a value's storage requires a separately audited unsafe API.
+`from` and `try_from` on primitives use compiler-recognized source types. Provide an annotated source if the choice is ambiguous. `as` is reserved for import aliases. A numeric value, boolean or character can be converted to an owned String with `.to_string()`. This requires allocation. Arbitrary reinterpretation of a value's storage requires a separately audited unsafe API.
 
 ## Storage and indexing
 
@@ -135,3 +135,22 @@ for ch in word.chars():
 Here `é` is the single scalar U+00E9. Four scalars occupy five bytes. A visual character can contain several scalars. No text operation automatically normalizes equivalent spellings. Equality compares UTF-8 bytes. Integer indexing into text is rejected. `word.bytes()` gives a byte view. `word.get_range(0..4)` returns `None` because byte four is inside a scalar. `word.get_range(0..3)` returns `Some("caf")`.
 
 Owned strings preserve UTF-8 after every safe mutation. Conversion of arbitrary bytes to text validates them. Lossy conversion must have an explicitly lossy name. A text value may contain embedded zero bytes, which matters at a [C interface](../systems/c-interop.md).
+
+## Recursive owned data
+
+A non-generic type can contain itself indirectly through `Box` or `Vec`.
+Every recursive path must pass through indirection. A separate by-value
+cycle still has infinite size. A leaf or empty collection gives the
+structure a finite end.
+
+```tep
+enum Tree:
+    Leaf(i32)
+    Branch(Box[Tree], Box[Tree])
+```
+
+The [tree example](../../examples/metaprogramming/tree.tep) also stores
+children in a vector. Moving a root transfers its descendants. Destruction
+recursively releases the owned data. Very deep trees can exhaust the
+runtime stack. Recursive owners with generic parameters or stored borrows
+are rejected in this checkpoint.

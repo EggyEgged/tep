@@ -1,0 +1,27 @@
+import core.reflect
+
+struct Buffer[T, const N: usize]:
+    data: [T; N]
+
+type Samples = Buffer[i32, 4]
+
+fn capacity[T, const N: usize](buffer: &Buffer[T, N]) -> usize:
+    return N
+
+fn sum[const N: usize](samples: &[i32; N]) -> i32:
+    var total = 0
+    for i in 0..N:
+        total += samples[i]
+    return total
+
+const_assert(reflect.size_of(Samples) == 16)
+
+fn main():
+    let values: Samples = Buffer(data=[1, 2, 3, 4])
+    let more = Buffer(data=[8, 9])
+    print(capacity(&values))
+    print(capacity(&more))
+    print(sum(&values.data))
+    print(sum(&more.data))
+    for field in reflect.field_types(Samples):
+        print(field)

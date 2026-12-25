@@ -646,3 +646,216 @@ pub fn object(entries: &[(String, Value)]) -> Result[Value, Error]:
     if not entries.is_empty():
         md = max_child_depth + 1
     return Ok(Value(source=out_source, nodes=out_nodes, max_depth=md))
+
+## Convert a borrowed value to a validated JSON tree without moving its fields.
+pub trait Serialize:
+    fn serialize(&self) -> Result[Value, Error]
+
+## Construct an owned result. No part of the result borrows the JSON document.
+pub trait Deserialize:
+    fn deserialize(doc: &Value) -> Result[Self, Error]
+
+## Encode a serializable value as compact JSON.
+pub fn encode[T: Serialize](value: &T) -> Result[String, Error]:
+    let doc = Serialize.serialize(value)?
+    return Ok(doc.source)
+
+## Decode one complete document into the expected type.
+pub fn decode[T: Deserialize](text: &str) -> Result[T, Error]:
+    let doc = parse(text)?
+    return T.deserialize(&doc)
+
+## Decode a validated subtree using the expected result type.
+pub fn from_value[T: Deserialize](doc: &Value) -> Result[T, Error]:
+    return T.deserialize(doc)
+
+## A schema error pertains to the root of the supplied subtree.
+pub fn invalid(message: &str) -> Error:
+    return Error(line=1, column=1, message=String.from(message))
+
+## Attach a member name or index while propagating a schema error.
+pub fn context(key: &str, err: Error) -> Error:
+    return Error(line=err.line, column=err.column, message=f"{key}: {err.message}")
+
+impl Display for Error:
+    fn display(&self) -> String:
+        return f"{self.line}:{self.column}: {self.message}"
+
+impl Serialize for String:
+    fn serialize(&self) -> Result[Value, Error]:
+        return string(self.as_str())
+
+impl Deserialize for String:
+    fn deserialize(doc: &Value) -> Result[String, Error]:
+        match doc.as_str():
+            case Some(s):
+                return Ok(String.from(s))
+            case None:
+                return Err(invalid("expected a string"))
+
+impl Serialize for bool:
+    fn serialize(&self) -> Result[Value, Error]:
+        return Ok(boolean(*self))
+
+impl Deserialize for bool:
+    fn deserialize(doc: &Value) -> Result[bool, Error]:
+        return doc.as_bool().ok_or_else(|| invalid("expected a boolean"))
+
+impl Serialize for f64:
+    fn serialize(&self) -> Result[Value, Error]:
+        return number(*self)
+
+impl Deserialize for f64:
+    fn deserialize(doc: &Value) -> Result[f64, Error]:
+        return doc.as_f64().ok_or_else(|| invalid("expected a finite number"))
+
+impl[T: Serialize] Serialize for Option[T]:
+    fn serialize(&self) -> Result[Value, Error]:
+        match self:
+            case None:
+                return Ok(null())
+            case Some(value):
+                let item = Serialize.serialize(value)?
+                if item.is_null():
+                    return Err(invalid("Some(null) is indistinguishable from None"))
+                return Ok(item)
+
+impl[T: Deserialize] Deserialize for Option[T]:
+    fn deserialize(doc: &Value) -> Result[Option[T], Error]:
+        if doc.is_null():
+            return Ok(None)
+        return Ok(Some(T.deserialize(doc)?))
+
+impl[T: Serialize] Serialize for Vec[T]:
+    fn serialize(&self) -> Result[Value, Error]:
+        if self.len() >= 100000:
+            return Err(limit_err())
+        var items: Vec[Value] = Vec.with_capacity(self.len())
+        var bytes: usize = 2
+        var nodes: usize = 1
+        for value in self:
+            let item = Serialize.serialize(value)?
+            if item.source.len() > 4194304 - bytes:
+                return Err(too_long())
+            bytes += item.source.len()
+            nodes += item.nodes.len()
+            if nodes > 100000:
+                return Err(limit_err())
+            items.push(item)
+        return array(&items)
+
+impl[T: Deserialize] Deserialize for Vec[T]:
+    fn deserialize(doc: &Value) -> Result[Vec[T], Error]:
+        if not doc.is_array():
+            return Err(invalid("expected an array"))
+        var items: Vec[T] = Vec.with_capacity(doc.len())
+        var cursor: usize = 1
+        while cursor < doc.nodes.len():
+            let item = doc.extract_subtree(cursor)
+            match T.deserialize(&item):
+                case Ok(decoded):
+                    items.push(decoded)
+                case Err(e):
+                    return Err(context(&f"[{items.len()}]", e))
+            cursor = doc.nodes[cursor].after
+        return Ok(items)
+
+impl Serialize for i8:
+    fn serialize(&self) -> Result[Value, Error]:
+        let text = f"{*self}"
+        let token = text.bytes()[0]
+        return Ok(scalar_value(text, token, String.new()))
+
+impl Deserialize for i8:
+    fn deserialize(doc: &Value) -> Result[i8, Error]:
+        return doc.as_i64().and_then(|n| i8.try_from(n).ok()).ok_or_else(|| invalid("expected i8"))
+
+impl Serialize for i16:
+    fn serialize(&self) -> Result[Value, Error]:
+        let text = f"{*self}"
+        let token = text.bytes()[0]
+        return Ok(scalar_value(text, token, String.new()))
+
+impl Deserialize for i16:
+    fn deserialize(doc: &Value) -> Result[i16, Error]:
+        return doc.as_i64().and_then(|n| i16.try_from(n).ok()).ok_or_else(|| invalid("expected i16"))
+
+impl Serialize for i32:
+    fn serialize(&self) -> Result[Value, Error]:
+        let text = f"{*self}"
+        let token = text.bytes()[0]
+        return Ok(scalar_value(text, token, String.new()))
+
+impl Deserialize for i32:
+    fn deserialize(doc: &Value) -> Result[i32, Error]:
+        return doc.as_i64().and_then(|n| i32.try_from(n).ok()).ok_or_else(|| invalid("expected i32"))
+
+impl Serialize for i64:
+    fn serialize(&self) -> Result[Value, Error]:
+        let text = f"{*self}"
+        let token = text.bytes()[0]
+        return Ok(scalar_value(text, token, String.new()))
+
+impl Deserialize for i64:
+    fn deserialize(doc: &Value) -> Result[i64, Error]:
+        return doc.as_i64().and_then(|n| Some(n)).ok_or_else(|| invalid("expected i64"))
+
+impl Serialize for isize:
+    fn serialize(&self) -> Result[Value, Error]:
+        let text = f"{*self}"
+        let token = text.bytes()[0]
+        return Ok(scalar_value(text, token, String.new()))
+
+impl Deserialize for isize:
+    fn deserialize(doc: &Value) -> Result[isize, Error]:
+        return doc.as_i64().and_then(|n| isize.try_from(n).ok()).ok_or_else(|| invalid("expected isize"))
+
+impl Serialize for u8:
+    fn serialize(&self) -> Result[Value, Error]:
+        let text = f"{*self}"
+        let token = text.bytes()[0]
+        return Ok(scalar_value(text, token, String.new()))
+
+impl Deserialize for u8:
+    fn deserialize(doc: &Value) -> Result[u8, Error]:
+        return doc.as_u64().and_then(|n| u8.try_from(n).ok()).ok_or_else(|| invalid("expected u8"))
+
+impl Serialize for u16:
+    fn serialize(&self) -> Result[Value, Error]:
+        let text = f"{*self}"
+        let token = text.bytes()[0]
+        return Ok(scalar_value(text, token, String.new()))
+
+impl Deserialize for u16:
+    fn deserialize(doc: &Value) -> Result[u16, Error]:
+        return doc.as_u64().and_then(|n| u16.try_from(n).ok()).ok_or_else(|| invalid("expected u16"))
+
+impl Serialize for u32:
+    fn serialize(&self) -> Result[Value, Error]:
+        let text = f"{*self}"
+        let token = text.bytes()[0]
+        return Ok(scalar_value(text, token, String.new()))
+
+impl Deserialize for u32:
+    fn deserialize(doc: &Value) -> Result[u32, Error]:
+        return doc.as_u64().and_then(|n| u32.try_from(n).ok()).ok_or_else(|| invalid("expected u32"))
+
+impl Serialize for u64:
+    fn serialize(&self) -> Result[Value, Error]:
+        let text = f"{*self}"
+        let token = text.bytes()[0]
+        return Ok(scalar_value(text, token, String.new()))
+
+impl Deserialize for u64:
+    fn deserialize(doc: &Value) -> Result[u64, Error]:
+        return doc.as_u64().and_then(|n| Some(n)).ok_or_else(|| invalid("expected u64"))
+
+impl Serialize for usize:
+    fn serialize(&self) -> Result[Value, Error]:
+        let text = f"{*self}"
+        let token = text.bytes()[0]
+        return Ok(scalar_value(text, token, String.new()))
+
+impl Deserialize for usize:
+    fn deserialize(doc: &Value) -> Result[usize, Error]:
+        return doc.as_u64().and_then(|n| usize.try_from(n).ok()).ok_or_else(|| invalid("expected usize"))

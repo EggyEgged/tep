@@ -39,6 +39,14 @@ pub fn format_with_width(src: &Source, width: usize) -> Result<String, Vec<Diagn
             Kind::Eof | Kind::Nl => {}
             _ => {
                 let line = src.line(t.span.start);
+                // A multiline literal and its trailing punctuation are one logical row.
+                let line = if let Some((&row, last)) = lines.last_key_value()
+                    && src.line(last.last().unwrap().span.end) == line
+                {
+                    row
+                } else {
+                    line
+                };
                 lines.entry(line).or_default().push(t);
                 if !matches!(t.kind, Kind::Comment | Kind::Doc) {
                     levels.insert(line, level);
@@ -55,7 +63,7 @@ pub fn format_with_width(src: &Source, width: usize) -> Result<String, Vec<Diagn
         {
             output.push('\n')
         }
-        last = Some(line);
+        last = Some(src.line(ts.last().unwrap().span.end));
         let base = levels.get(&line).copied().unwrap_or_else(|| {
             let raw = src.line_text(line);
             if raw.starts_with('#') {
@@ -74,7 +82,7 @@ pub fn format_with_width(src: &Source, width: usize) -> Result<String, Vec<Diagn
                 .unwrap_or(0);
             next.max(prev)
         });
-        let closing = matches!(ts[0].raw.as_str(), ")" | "]");
+        let closing = matches!(ts[0].raw.as_str(), ")" | "]" | "}");
         let indent = base + depth.saturating_sub(usize::from(closing));
         let mut result = "    ".repeat(indent);
         let mut prefix = false;
@@ -97,9 +105,27 @@ pub fn format_with_width(src: &Source, width: usize) -> Result<String, Vec<Diagn
             if bar {
                 closure = !closure
             }
-            let spaced = if i == 0
-                || matches!(s, "," | ";" | ":" | "." | "?" | ")" | "]" | "..")
-                || matches!(prev, "(" | "[" | "." | "@" | "..")
+            let spaced = if i > 0
+                && ((s == ".." && prev == ",")
+                    || (s == "." && matches!(prev, "return" | "=" | ","))
+                    || (s == "?"
+                        && ts.get(i + 1).is_some_and(|t| t.raw == "?")
+                        && ts.get(i + 2).is_some_and(|t| {
+                            matches!(
+                                t.kind,
+                                Kind::Name | Kind::Integer | Kind::Text | Kind::Float
+                            )
+                        }))) {
+                true
+            } else if i == 0
+                || matches!(
+                    s,
+                    "," | ";" | ":" | "." | "?" | ")" | "]" | "}" | ".." | "..="
+                )
+                || matches!(prev, "(" | "[" | "{" | "." | ".." | "..=")
+                || prev == "@" && i == 1
+                || prev == "?" && i >= 2 && ts[i - 2].raw == "."
+                || s == "!" && ts[i - 1].kind == Kind::Name
                 || prefix
                 || bar && !start_bar
                 || depth > 0 && (s == "=" || prev == "=")
@@ -130,13 +156,13 @@ pub fn format_with_width(src: &Source, width: usize) -> Result<String, Vec<Diagn
             }
             result.push_str(s);
             match s {
-                "(" | "[" => {
+                "(" | "[" | "{" => {
                     depth += 1;
                     if depth == 1 {
                         breaks.push((result.len(), base + 1));
                     }
                 }
-                ")" | "]" => {
+                ")" | "]" | "}" => {
                     if depth == 1 {
                         breaks.push((result.len() - 1, base));
                     }
@@ -148,6 +174,7 @@ pub fn format_with_width(src: &Source, width: usize) -> Result<String, Vec<Diagn
             prefix = unary || start_bar;
         }
         if result.width() > width
+            && !result.contains('\n')
             && depth == 0
             && breaks.len() > 2
             && ts
@@ -198,6 +225,8 @@ fn is_prefix_context(prev: &str) -> bool {
     matches!(
         prev,
         "(" | "["
+            | "{"
+            | "for"
             | ","
             | ";"
             | "="

@@ -1,0 +1,31 @@
+import core.reflect
+import std.json
+
+@derive(Clone, Debug, Eq, Serialize, Deserialize)
+struct User:
+    @rename("displayName")
+    name: String
+    age: u32
+    contact: Option[String]
+
+@derive(Debug, Eq, Serialize, Deserialize)
+enum Event:
+    Joined(User)
+    Left(String)
+    Closed
+
+# Check the record and its generated interfaces before emitting the program.
+
+const_assert(reflect.fields(User).len() == 3)
+
+const_assert(reflect.implements(User, json.Serialize))
+
+const_assert(reflect.implements(Event, json.Deserialize))
+
+fn main():
+    let participant = User(name=String.from("Ana \"A\""), age=31, contact=None)
+    let events = [Event.Joined(participant.clone()), Event.Left(participant.name), Event.Closed]
+    let text = json.encode(&events).expect("encode events")
+    let replay: Vec[Event] = json.decode(&text).expect("read events")
+    assert(events.equals(&replay))
+    print(text)

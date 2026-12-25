@@ -6,7 +6,33 @@ impl Checker<'_> {
             && self.lookup(&path).is_none()
             && self.guard_storage(&path).is_none()
         {
-            let key = self.world.canonical(&path, span);
+            if let Some(length) = self.sig.params.get(&format!("#{path}")) {
+                // Abstract bodies are checked but never emitted. Rechecking each
+                // specialization embeds its actual length with the target width.
+                let value = match length {
+                    Ty::Const(n) => *n as u128,
+                    Ty::Param(_) => 0,
+                    _ => return Err(Diagnostic::new("E0301", span, "invalid constant argument")),
+                };
+                let id = self.constant(Ty::USIZE, Constant::Int(value), span);
+                if let Some(t) = expected {
+                    self.expect(id, t, span)?
+                }
+                return Ok(id);
+            }
+            let key = if let Some(member) = path.strip_prefix("Self.")
+                && let Some(Ty::Adt(owner, _)) = self.sig.params.get("Self")
+                && let key = format!("{owner}.{member}")
+                && self
+                    .world
+                    .items
+                    .get(&key)
+                    .is_some_and(|it| matches!(it.kind, ItemKind::Constant(..)))
+            {
+                key
+            } else {
+                self.world.canonical(&path, span)
+            };
             if let Some(sig) = self.world.functions.get(&key) {
                 if sig.async_ {
                     return Err(Diagnostic::new(
@@ -19,7 +45,8 @@ impl Checker<'_> {
                 if sig.unsafe_
                     || sig.import.is_some()
                     || sig.export.is_some()
-                    || !sig.params.is_empty()
+                    || (!sig.params.is_empty()
+                        && !matches!(expected.map(|t| self.inf.resolve(t)), Some(Ty::Fn(..))))
                     || self.world.has_ref(&sig.output)
                     || sig
                         .inputs
@@ -29,11 +56,24 @@ impl Checker<'_> {
                     return Err(Diagnostic::new(
                         "E0303",
                         span,
-                        "expected a safe, non-generic tep function without a borrowed result or static input",
+                        "expected a safe tep function without a borrowed result or static input, generic values require a concrete fn type",
                     ));
                 }
-                let ty = Ty::Fn(sig.args.clone(), Box::new(sig.output.clone()));
+                let subs = self.call_substitutions(sig, span);
+                let ty = Ty::Fn(sig.args.clone(), Box::new(sig.output.clone())).substitute(&subs);
+                if !subs.is_empty()
+                    && let Some(Ty::Fn(args, out)) = expected.map(|t| self.inf.resolve(t))
+                    && (self.world.has_ref(&out) || args.iter().any(|t| self.world.has_ref(t)))
+                {
+                    return Err(Diagnostic::unsupported(
+                        span,
+                        "generic function pointers with borrows",
+                    ));
+                }
                 let id = self.value(ty, Rvalue::Function(key), span);
+                if !subs.is_empty() {
+                    self.body.instances.insert(id, subs);
+                }
                 if let Some(t) = expected {
                     self.expect(id, t, span)?
                 }
@@ -54,7 +94,7 @@ impl Checker<'_> {
         let mut id = match &e.kind {
             ExprKind::Lit(l) => self.literal(l, span),
             ExprKind::Format(parts) => self.format_text(parts, span)?,
-            ExprKind::Try(x) => self.propagate(x, span)?,
+            ExprKind::Try(x) => self.propagate(x, expected, span)?,
             ExprKind::Name(name)
                 if self.lookup(name).is_none() && self.guard_storage(name).is_none() =>
             {
@@ -89,6 +129,7 @@ impl Checker<'_> {
             ExprKind::Unary(op, x) if op == "&" || op == "&mut" => {
                 self.borrow_expr(x, op == "&mut", expected, span)?
             }
+            ExprKind::Repeat(x, count) => self.repeat_array(x, count, expected, span)?,
             ExprKind::List(xs) => self.list(xs, expected, span)?,
             ExprKind::Tuple(xs) => self.tuple(xs, expected, span)?,
             ExprKind::Unary(op, x)
@@ -102,29 +143,37 @@ impl Checker<'_> {
             ExprKind::Unary(op, x) => {
                 let value = self.expr(x, None)?;
                 let ty = self.ty(value);
-                self.value(ty, Rvalue::Unary(op.clone(), value), span)
+                if matches!(ty, Ty::Adt(..) | Ty::Param(_)) {
+                    self.arithmetic(op, super::place::Storage::temp(value, ty), None, span)?
+                } else {
+                    self.value(ty, Rvalue::Unary(op.clone(), value), span)
+                }
             }
             ExprKind::Binary(op, a, b) if op == "and" || op == "or" => {
                 self.logical(op, a, b, span)?
             }
+            ExprKind::Binary(op, a, b)
+                if matches!(op.as_str(), "==" | "!=" | ">" | "<" | ">=" | "<=") =>
+            {
+                self.compare(op, a, b, span)?
+            }
             ExprKind::Binary(op, a, b) => {
-                if op == ".." {
+                if matches!(op.as_str(), ".." | "..=") {
                     return Err(Diagnostic::unsupported(span, "a range outside iteration"));
                 }
                 let left = self.expr(a, None)?;
                 let ty = self.ty(left);
-                let want = if matches!(op.as_str(), "<<" | ">>") {
-                    Ty::U32
+                if matches!(ty, Ty::Adt(..) | Ty::Param(_)) {
+                    self.arithmetic(op, super::place::Storage::temp(left, ty), Some(b), span)?
                 } else {
-                    ty.clone()
-                };
-                let right = self.expr(b, Some(&want))?;
-                let out = if matches!(op.as_str(), "==" | "!=" | ">" | "<" | ">=" | "<=") {
-                    Ty::Bool
-                } else {
-                    ty
-                };
-                self.value(out, Rvalue::Binary(op.clone(), left, right), span)
+                    let want = if matches!(op.as_str(), "<<" | ">>") {
+                        Ty::U32
+                    } else {
+                        ty.clone()
+                    };
+                    let right = self.expr(b, Some(&want))?;
+                    self.value(ty, Rvalue::Binary(op.clone(), left, right), span)
+                }
             }
             ExprKind::Call(callee, args) => {
                 if let Some(chain) = self.par_chain(e) {
@@ -202,7 +251,12 @@ impl Checker<'_> {
         }
         Ok(id)
     }
-    fn constant_value(&mut self, t: Ty, v: crate::constants::Value, span: Span) -> Local {
+    pub(super) fn constant_value(
+        &mut self,
+        t: Ty,
+        v: crate::constants::Value,
+        span: Span,
+    ) -> Local {
         match v {
             crate::constants::Value::Scalar(c) => self.constant(t, c, span),
             crate::constants::Value::Fields(values) => {

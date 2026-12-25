@@ -3,6 +3,8 @@ use crate::{
     data::{Definition, type_params},
     types::*,
 };
+mod alias;
+mod associated;
 mod regions;
 pub(crate) use regions::DEREF_STEP;
 pub type Regions = BTreeMap<Vec<usize>, String>;
@@ -114,6 +116,9 @@ pub struct World {
 
     pub defs: BTreeMap<String, Definition>,
     pub methods: BTreeMap<String, Ty>,
+    pub(crate) builtin_methods: std::collections::BTreeSet<String>,
+    data_ready: bool,
+    pub(crate) signatures_ready: bool,
 }
 impl World {
     pub fn canonical(&self, name: &str, span: Span) -> String {
@@ -131,7 +136,7 @@ impl World {
         }
         name.to_owned()
     }
-    pub fn collect(module: Module, config: Config) -> DResult<Self> {
+    pub fn collect(mut module: Module, config: Config) -> DResult<Self> {
         let mut world = Self {
             config,
             traits: Default::default(),
@@ -141,7 +146,11 @@ impl World {
 
             defs: BTreeMap::new(),
             methods: BTreeMap::new(),
+            builtin_methods: Default::default(),
+            data_ready: false,
+            signatures_ready: false,
         };
+        world.normalize_interfaces(&mut module)?;
         let mut tests = BTreeMap::new();
         let mut impls = vec![];
         let prelude = tep_frontend::Source::new(
@@ -151,7 +160,21 @@ impl World {
         );
         let (prelude, errors) = tep_frontend::parser::frontend(&prelude);
         assert!(errors.is_empty(), "invalid embedded prelude {errors:?}");
+        // Earlier checkpoints allowed local factory traits named Default.
+        // Don't attach any implicit implementations to a user declaration.
+        let shadows_default = module
+            .items
+            .iter()
+            .any(|candidate| candidate.name.kind == "Default" && world.config.enabled(candidate));
         for item in prelude.items {
+            if item.name.kind == "Default" && shadows_default {
+                continue;
+            }
+            if world.config.layer == Layer::Core
+                && matches!(item.name.kind.as_str(), "Display" | "Debug")
+            {
+                continue;
+            }
             world.items.insert(item.name.kind.clone(), item);
         }
         let core = tep_frontend::Source::new(
@@ -202,6 +225,8 @@ impl World {
                         | "core.arch"
                         | "core.arch.x86_64"
                         | "core.bytes"
+                        | "core.comptime"
+                        | "core.reflect"
                         | "core.simd"
                 )
             {
@@ -268,7 +293,25 @@ impl World {
             }
             world.items.insert(name, item);
         }
+        world.alias_bounds()?;
+        world.associated_constants(&mut impls)?;
         world.collect_data()?;
+        world.data_ready = true;
+        let source = tep_frontend::Source::new(
+            0,
+            "core/scalar.tep",
+            include_str!("../../../library/core/scalar.tep"),
+        );
+        let (mut scalar, errors) = tep_frontend::parser::frontend(&source);
+        assert!(errors.is_empty(), "invalid scalar methods {errors:?}");
+        if shadows_default {
+            scalar.items.retain(|item| {
+                !matches!(&item.kind,
+                ItemKind::Impl { interface: Some(t), .. }
+                    if matches!(&t.kind, TypeKind::Path(p, _) if dotted(p) == "Default"))
+            });
+        }
+        world.collect_methods(scalar.items, true)?;
         if world.config.layer >= Layer::Alloc {
             let source = tep_frontend::Source::new(
                 0,
@@ -280,12 +323,21 @@ impl World {
             world.collect_methods(vec_impls.items, true)?;
         }
         world.collect_methods(outcomes.items, true)?;
+        world.builtin_methods.extend(world.methods.keys().cloned());
         world.collect_methods(impls, false)?;
         world.contracts()?;
         world.validate_records()?;
         for (name, item) in &world.items {
             let signature = match &item.kind {
                 ItemKind::Function(f) => {
+                    if item.attr("const").is_some()
+                        && (f.rest || f.defaults.iter().any(Option::is_some))
+                    {
+                        return Err(Diagnostic::unsupported(
+                            item.span,
+                            "defaults or rest parameters on const functions",
+                        ));
+                    }
                     let mut params = Substitution::new();
                     for p in type_params(item)? {
                         if p == "Self" || name == "main" {
@@ -337,31 +389,24 @@ impl World {
                     sig
                 }
                 ItemKind::Trait(_) | ItemKind::Enum(_) | ItemKind::Struct(_) => continue,
-                ItemKind::Constant(..) => {
-                    world.constant(name, item.span)?;
-                    continue;
-                }
+                ItemKind::Constant(..) => continue,
                 ItemKind::Alias(t) => {
-                    type_params(item)?;
                     let mut env = Substitution::new();
-                    let mut lengths = BTreeMap::new();
-                    for g in &item.params {
-                        let n = g.name.kind.clone();
-                        if g.constant {
-                            // Validate the template shape without choosing a concrete caller.
-                            lengths.insert(n, 0);
-                        } else if !n.starts_with('\'') {
-                            env.insert(n.clone(), Ty::Param(n));
-                        }
+                    for n in type_params(item)? {
+                        env.insert(n.clone(), Ty::Param(format!("{name}::{n}")));
                     }
-                    let mut expanded = t.clone();
-                    substitute_lengths(&mut expanded, &lengths);
-                    world.resolve_ty(&expanded, &env)?;
+                    world.resolve_ty(t, &env)?;
                     continue;
                 }
                 _ => return Err(Diagnostic::unsupported(item.name.span, "this declaration")),
             };
             world.functions.insert(name.clone(), signature);
+        }
+        world.signatures_ready = true;
+        for (name, item) in &world.items {
+            if matches!(item.kind, ItemKind::Constant(..)) {
+                world.constant(name, item.span)?;
+            }
         }
         world.validate_platform()?;
         if world.config.executable {
@@ -481,13 +526,20 @@ impl World {
     pub fn value_ty(&self, t: &Type) -> DResult<Ty> {
         self.value_with(t, &Substitution::new())
     }
+    /// One borrowed pointer convention. The result can retain the entire
+    /// input loan. Neither side has deeper, independently stored regions.
+    pub(crate) fn shared_fn_result(&self, inputs: &[Ty], output: &Ty) -> bool {
+        let shared = |t: &Ty| matches!(t, Ty::Ref(false, inner) if !self.has_ref(inner));
+        matches!(inputs, [input] if shared(input)) && shared(output)
+    }
+
     pub fn ty(&self, t: &Type) -> DResult<Ty> {
         self.resolve_ty(t, &Substitution::new())
     }
     pub fn resolve_ty(&self, t: &Type, params: &Substitution) -> DResult<Ty> {
         self.ty_inner(t, params, &mut vec![])
     }
-    fn array_length(&self, n: &Name, stack: &mut Vec<String>) -> DResult<usize> {
+    pub(crate) fn array_length(&self, n: &Name, stack: &mut Vec<String>) -> DResult<usize> {
         let length = if let Some(value) = parse_uint(&n.kind) {
             value
         } else {
@@ -514,6 +566,44 @@ impl World {
         }
         Ok(length as usize)
     }
+    pub(crate) fn length_argument(
+        &self,
+        n: &Name,
+        params: &Substitution,
+        stack: &mut Vec<String>,
+    ) -> DResult<Ty> {
+        if let Some(length) = params.get(&format!("#{}", n.kind)) {
+            return Ok(length.clone());
+        }
+        if params.contains_key(&n.kind) {
+            return Err(Diagnostic::new(
+                "E0301",
+                n.span,
+                format!(
+                    "expected a usize constant, found type parameter '{}'",
+                    n.kind
+                ),
+            ));
+        }
+        self.array_length(n, stack).map(Ty::Const)
+    }
+    fn const_argument(
+        &self,
+        arg: &Type,
+        params: &Substitution,
+        stack: &mut Vec<String>,
+    ) -> DResult<Ty> {
+        if let TypeKind::Path(path, nested) = &arg.kind
+            && nested.is_empty()
+        {
+            return self.length_argument(&Name::new(dotted(path), arg.span), params, stack);
+        }
+        Err(Diagnostic::new(
+            "E0301",
+            arg.span,
+            "expected a usize constant argument",
+        ))
+    }
     pub(crate) fn ty_inner(
         &self,
         t: &Type,
@@ -532,6 +622,13 @@ impl World {
                 // A lexical type parameter wins over a module declaration
                 // with the same spelling, including in prelude templates.
                 let raw = dotted(path);
+                if params.contains_key(&format!("#{raw}")) {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        t.span,
+                        format!("expected a type, found const parameter '{raw}'"),
+                    ));
+                }
                 let name = if params.contains_key(&raw) {
                     raw
                 } else {
@@ -578,7 +675,6 @@ impl World {
                         ));
                     }
                     let mut env = Substitution::new();
-                    let mut lengths = BTreeMap::new();
                     for (g, arg) in item
                         .params
                         .iter()
@@ -586,39 +682,32 @@ impl World {
                         .zip(actuals)
                     {
                         if g.constant {
-                            let TypeKind::Path(path, nested) = &arg.kind else {
-                                return Err(Diagnostic::new(
-                                    "E0301",
-                                    arg.span,
-                                    "expected a usize constant argument",
-                                ));
-                            };
-                            if !nested.is_empty() {
-                                return Err(Diagnostic::new(
-                                    "E0301",
-                                    arg.span,
-                                    "expected a usize constant argument",
-                                ));
-                            }
-                            let len =
-                                self.array_length(&Name::new(dotted(path), arg.span), stack)?;
-                            lengths.insert(g.name.kind.clone(), len);
+                            let length = self.const_argument(arg, params, stack)?;
+                            env.insert(format!("#{}", g.name.kind), length);
                         } else {
                             let ty = self.ty_inner(arg, params, stack)?;
                             self.ensure_sized(&ty, arg.span)?;
+                            self.check_alias_argument(&name, g, &ty, arg.span)?;
                             env.insert(g.name.kind.clone(), ty);
                         }
                     }
-                    let mut expanded = inner.clone();
-                    substitute_lengths(&mut expanded, &lengths);
                     stack.push(name);
-                    let ty = self.ty_inner(&expanded, &env, stack)?;
+                    let ty = self.ty_inner(inner, &env, stack)?;
                     stack.pop();
                     return Ok(ty);
                 }
                 let mut actuals = vec![];
                 for arg in args {
                     if matches!(&arg.kind, TypeKind::Lifetime(_)) {
+                        continue;
+                    }
+                    if self
+                        .defs
+                        .get(&name)
+                        .and_then(|def| def.params.get(actuals.len()))
+                        .is_some_and(|p| p.starts_with('#'))
+                    {
+                        actuals.push(self.const_argument(arg, params, stack)?);
                         continue;
                     }
                     let ty = self.ty_inner(arg, params, stack)?;
@@ -688,8 +777,8 @@ impl World {
                 let ty = self.ty_inner(inner, params, stack)?;
                 self.ensure_sized(&ty, inner.span)?;
                 if let Some(n) = size {
-                    let length = self.array_length(n, stack)?;
-                    Ty::Array(Box::new(ty), length)
+                    let length = self.length_argument(n, params, stack)?;
+                    Ty::array(ty, length)
                 } else {
                     Ty::Slice(Box::new(ty))
                 }
@@ -703,10 +792,14 @@ impl World {
                 }
                 let output = self.ty_inner(result, params, stack)?;
                 self.ensure_sized(&output, result.span)?;
-                if self.has_ref(&output) {
+                if self.has_ref(&output)
+                    && !(self.shared_fn_result(&inputs, &output)
+                        && matches!(args[0].kind, TypeKind::Ref(None, false, _))
+                        && matches!(result.kind, TypeKind::Ref(None, false, _)))
+                {
                     return Err(Diagnostic::unsupported(
                         result.span,
-                        "borrowed function pointer results",
+                        "borrowed function pointer results except fn(&T) -> &U with elided lifetimes and no nested borrows",
                     ));
                 }
                 Ty::Fn(inputs, Box::new(output))
@@ -815,11 +908,13 @@ impl World {
                 if !self.defs.contains_key(n) {
                     return Err(unknown(n, target.span));
                 }
-                if !args.is_empty() || !names.is_empty() {
-                    return Err(Diagnostic::unsupported(
-                        interface.as_ref().unwrap().span,
-                        "generic Drop or Copy implementations",
-                    ));
+                // A destructor must exist for every instance, with no additional
+                // obligations. Copy is conditional on every type argument being Copy.
+                if !args.iter().eq(names.iter().cloned().map(Ty::Param).collect::<Vec<_>>().iter())
+                    || item.params.iter().any(|p|p.name.kind.starts_with('\'') || p.bounds.iter().any(|b|
+                        !is_copy || !matches!(&b.kind,TypeKind::Path(p,a) if dotted(p)=="Copy" && a.is_empty()))) {
+                    return Err(Diagnostic::new("E0501",target.span,
+                        "Drop and Copy require all type parameters in order, only Copy accepts Copy bounds"));
                 }
                 let iface = interface.as_ref().unwrap();
                 if is_drop {
@@ -859,7 +954,9 @@ impl World {
                     let key = format!("{n}.__drop");
                     def.destructor = Some(key.clone());
                     self.methods.insert(key.clone(), ty.clone());
-                    self.items.insert(key, member.clone());
+                    let mut method = member.clone();
+                    method.params = item.params.clone();
+                    self.items.insert(key, method);
                     continue;
                 }
                 if !members.is_empty() {
@@ -891,16 +988,28 @@ impl World {
                     "only marker traits accept an empty implementation",
                 ));
             }
+            if let Ty::Adt(owner, _) = &ty {
+                for member in members {
+                    if let Some(previous) = self.items.get(&format!("{owner}.{}", member.name.kind))
+                        && matches!(previous.kind, ItemKind::Constant(..))
+                    {
+                        return Err(duplicate(&member.name, previous.name.span));
+                    }
+                }
+            }
             self.implement_inherent(&ty, target, members, &item.params, item.span)?;
         }
         for def in self.defs.values().filter(|d| d.copy) {
+            // Check the structural condition assuming every parameter is Copy.
+            // At each use copy() additionally checks the actual type arguments.
+            let copy_args = def.subst(&vec![Ty::Unit; def.params.len()]);
             if def.destructor.is_some()
                 || def
                     .fields
                     .iter()
                     .map(|m| &m.ty)
                     .chain(def.variants.iter().flat_map(|v| &v.fields))
-                    .any(|t| !self.copy(t))
+                    .any(|t| !self.copy(&t.substitute(&copy_args)))
             {
                 return Err(Diagnostic::new(
                     "E0501",
@@ -952,50 +1061,5 @@ fn covered_local(ty: &Ty, local: &impl Fn(&str) -> bool) -> bool {
             false
         }
         _ => false,
-    }
-}
-
-// Substitute before resolving the alias body so an outer length parameter
-// can also be passed on to another alias. Only usize values enter this map.
-fn substitute_lengths(ty: &mut Type, lengths: &BTreeMap<String, usize>) {
-    if lengths.is_empty() {
-        return;
-    }
-    let replace = |n: &mut Name| {
-        if let Some(value) = lengths.get(&n.kind) {
-            n.kind = value.to_string();
-        }
-    };
-    match &mut ty.kind {
-        TypeKind::Path(path, args) => {
-            if let [n] = path.as_mut_slice() {
-                replace(n);
-            }
-            for t in args {
-                substitute_lengths(t, lengths);
-            }
-        }
-        TypeKind::Array(t, size) => {
-            if let Some(n) = size {
-                replace(n);
-            }
-            substitute_lengths(t, lengths);
-        }
-        TypeKind::Tuple(ts) => {
-            for t in ts {
-                substitute_lengths(t, lengths);
-            }
-        }
-        TypeKind::Function(args, out) => {
-            for t in args {
-                substitute_lengths(t, lengths);
-            }
-            substitute_lengths(out, lengths);
-        }
-        TypeKind::Binding(_, t)
-        | TypeKind::Ref(_, _, t)
-        | TypeKind::Raw(_, t)
-        | TypeKind::Dyn(t) => substitute_lengths(t, lengths),
-        TypeKind::Lifetime(_) | TypeKind::Never => {}
     }
 }

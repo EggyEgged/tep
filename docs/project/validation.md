@@ -4,6 +4,51 @@
 
 The first [byte-counting experiment](../../benchmarks/count/README.md) covers one Linux host. The [implementation tracker](../../PROGRESS.md) lists current conformance tests. This chapter defines the evidence required before making claims about correctness, ease of use, safety, native performance or replacement readiness.
 
+## Reproducing the 0.7 checkpoint
+
+Run from the repository root. The native and platform scripts below need
+their usual Clang, LLVM, Node, QEMU and native library prerequisites.
+On a busy host, finish the release build before running the time-limited
+HTTP tests. Keep the existing test timeouts.
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --locked
+cargo build --release --locked
+cargo test --workspace --locked
+cargo test --workspace --locked --release
+python3 scripts/differential.py
+bash scripts/sanitize.sh
+python3 scripts/concurrency.py --tsan
+python3 scripts/apps.py
+python3 scripts/apps.py --release
+python3 scripts/apps.py --sanitize
+bash scripts/freestanding.sh
+python3 scripts/kernel.py
+python3 scripts/boards.py
+python3 scripts/targets.py --objects --browser --hosted wasm32-wasip1
+python3 scripts/targets.py --hosted x86_64-pc-linux-gnu --cc gcc
+```
+
+The compiler integration tests `metaprogramming`, `derive` and
+`collection_patterns` cover resource limits, visibility, generic obligations,
+moves, cleanup and coverage. The driver tests `ergonomics`, `reflect`,
+`collection_literals` and `derive` exercise public commands, generated
+signatures and execution. The [example guide](../../examples/metaprogramming/README.md)
+includes standalone commands. The differential runner compares status,
+stdout and stderr across the interpreter and two native profiles. It
+excludes the configuration reader, which needs hosted files, and the
+Wasm-only export. Sanitizers include the reader. The browser test calls
+the export with every byte value. See [actual results](../../PROGRESS.md).
+
+The object matrix verifies both the C byte counter and the constant palette export on each target. The Linux hosted checks also compare the recursive tree, generic matrix,
+fixed buffer, expression evaluator and JSON demos to the interpreter.
+For a 32-bit Linux guest, select the guest loader and libraries together.
+For example, with an i386 Debian sysroot in `$I386_ROOT`, pass
+`--runner "qemu-i386 -L $I386_ROOT -E LD_LIBRARY_PATH=/usr/lib/i386-linux-gnu"`.
+This avoids mixing the guest loader with a host multilib libc.
+
 ## Cross-platform checks for 0.6
 
 Run these after the locked native builds. Install matching LLVM tools, Node,

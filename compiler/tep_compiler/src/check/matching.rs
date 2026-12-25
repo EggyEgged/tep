@@ -194,14 +194,68 @@ impl Checker<'_> {
                 self.inf.unify(&target, &Ty::Never, span)?;
             }
             self.end(Term::Unreachable);
+            // The surrounding expression can still emit a return or a
+            // binding. Keep that continuation open and unreachable, as
+            // for other diverging expressions.
+            self.current = self.new_block();
             return Ok(result);
         }
         self.emit(Op::End(id), span);
         Ok(result)
     }
+    fn element_storage(
+        &mut self,
+        s: &Storage,
+        i: usize,
+        n: usize,
+        rest: Option<usize>,
+        span: Span,
+    ) -> Storage {
+        let index = if rest.is_some_and(|k| i >= k) {
+            let len = self.value(Ty::USIZE, Rvalue::Len(s.place.clone()), span);
+            let distance = self.constant(Ty::USIZE, Constant::Int((n - i) as u128), span);
+            self.value(Ty::USIZE, Rvalue::Binary("-".into(), len, distance), span)
+        } else {
+            self.constant(Ty::USIZE, Constant::Int(i as u128), span)
+        };
+        self.emit(Op::Bounds(s.place.clone(), index), span);
+        Storage {
+            ty: s.ty.sequence_item().unwrap().clone(),
+            place: s.place.clone().project(Projection::Index(index)),
+            writable: s.writable,
+        }
+    }
+
     fn test_shape(&mut self, q: &Shape, s: &Storage, fail: BlockId, span: Span) -> DResult<()> {
         let (base, children) = match q {
             Shape::Any | Shape::Bind(_) => return Ok(()),
+            Shape::At(_, sub) => return self.test_shape(sub, s, fail, span),
+            Shape::Sequence(xs, rest) => {
+                let len = self.value(Ty::USIZE, Rvalue::Len(s.place.clone()), span);
+                let n = self.constant(Ty::USIZE, Constant::Int(xs.len() as u128), span);
+                let op = if rest.is_some() { ">=" } else { "==" };
+                let test = self.value(Ty::Bool, Rvalue::Binary(op.into(), len, n), span);
+                let yes = self.new_block();
+                self.end(Term::If(test, yes, fail));
+                self.current = yes;
+                for (i, p) in xs.iter().enumerate() {
+                    let element = self.element_storage(s, i, xs.len(), *rest, span);
+                    self.test_shape(p, &element, fail, span)?;
+                }
+                return Ok(());
+            }
+            Shape::Range(domain, lo, hi) => {
+                let value = self.value(s.ty.clone(), Rvalue::Read(s.place.clone()), span);
+                for (op, key) in [(">=", *lo), ("<=", *hi)] {
+                    let bound = self.literal(&domain.literal(key), span);
+                    self.expect(bound, &s.ty, span)?;
+                    let test = self.value(Ty::Bool, Rvalue::Binary(op.into(), value, bound), span);
+                    let yes = self.new_block();
+                    self.end(Term::If(test, yes, fail));
+                    self.current = yes;
+                }
+                return Ok(());
+            }
             Shape::Lit(lit) => {
                 let left = self.value(s.ty.clone(), Rvalue::Read(s.place.clone()), span);
                 let right = self.literal(lit, span);
@@ -257,7 +311,45 @@ impl Checker<'_> {
         guard: bool,
     ) -> DResult<()> {
         let (base, children) = match q {
-            Shape::Any | Shape::Lit(_) => return Ok(()),
+            Shape::Any | Shape::Lit(_) | Shape::Range(..) => return Ok(()),
+            Shape::At(name, sub) => {
+                let mut names = BTreeMap::new();
+                self.bindings(sub, &s.ty, &mut names)?;
+                if !names.is_empty() {
+                    if mode == Some(true) || mode.is_none() && !self.world.copy(&s.ty) {
+                        return Err(Diagnostic::new(
+                            "E0401",
+                            name.span,
+                            "cannot bind both an owner and its parts",
+                        )
+                        .help("match a shared reference to inspect both"));
+                    }
+                    self.commit(sub, s, mode, mutable, guard)?;
+                }
+                return self.commit(&Shape::Bind(name.clone()), s, mode, mutable, guard);
+            }
+            Shape::Sequence(xs, rest) => {
+                let span = self.body.locals[s.place.base].span;
+                for (i, sub) in xs.iter().enumerate() {
+                    let mut names = BTreeMap::new();
+                    let item = s.ty.sequence_item().unwrap();
+                    self.bindings(sub, item, &mut names)?;
+                    if names.is_empty() {
+                        continue;
+                    }
+                    if mode.is_none() && !self.world.copy(item) {
+                        return Err(Diagnostic::new(
+                            "E0401",
+                            span,
+                            "cannot move out of an indexed element",
+                        )
+                        .help("match a shared reference to the sequence"));
+                    }
+                    let element = self.element_storage(s, i, xs.len(), *rest, span);
+                    self.commit(sub, &element, mode, mutable, guard)?;
+                }
+                return Ok(());
+            }
             Shape::Bind(name) => {
                 if guard && mode.is_none() && !self.world.copy(&s.ty) {
                     let mut view = s.clone();
@@ -342,8 +434,30 @@ impl Checker<'_> {
             span,
         )
     }
-    pub(super) fn propagate(&mut self, e: &Expr, span: Span) -> DResult<Local> {
-        let value = self.expr(e, None)?;
+    pub(super) fn propagate(
+        &mut self,
+        e: &Expr,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> DResult<Local> {
+        // Only constrain direct outcome constructors. A call returning a
+        // Result with a different error type still diagnoses at the '?'.
+        let name = match &e.kind {
+            ExprKind::Call(callee, _) => callee.path(),
+            _ => e.path(),
+        };
+        let hint = match (&self.sig.output, name.as_deref(), expected) {
+            (Ty::Adt(n, args), Some("Ok" | "Err" | ".Ok" | ".Err"), Some(t)) if n == "Result" => {
+                Some(Ty::result(t.clone(), args[1].clone()))
+            }
+            (Ty::Adt(n, _), Some("Some" | "None" | ".Some" | ".None"), Some(t))
+                if n == "Option" =>
+            {
+                Some(Ty::option(t.clone()))
+            }
+            _ => None,
+        };
+        let value = self.expr(e, hint.as_ref())?;
         let origin = self.ty(value);
         let result = &self.sig.output;
         let error = || {

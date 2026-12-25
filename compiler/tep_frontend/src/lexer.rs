@@ -172,9 +172,16 @@ impl Lexer<'_> {
             }
             self.logical = true;
             match self.byte() {
-                b'f' if self.peek(1) == b'"' => {
+                b'r' | b'f' if self.peek(1) == b'"' => {
                     self.i += 1;
-                    self.literal(t, Kind::Format)
+                    self.literal(
+                        t,
+                        if self.bytes[t] == b'f' {
+                            Kind::Format
+                        } else {
+                            Kind::Text
+                        },
+                    )
                 }
                 b'"' => self.literal(t, Kind::Text),
                 b'\'' => {
@@ -268,23 +275,24 @@ impl Lexer<'_> {
         let t = self.i;
         let c = self.byte();
         const MULTI: &[&str] = &[
-            "<<=", ">>=", "..", "->", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=", "/=",
-            "%=", "&=", "|=", "^=",
+            "<<=", ">>=", "..=", "..", "->", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=",
+            "/=", "%=", "&=", "|=", "^=",
         ];
         if let Some(op) = MULTI.iter().find(|op| self.rest().starts_with(**op)) {
             self.i += op.len();
-        } else if b"()[],:;.@?=+-*/%&|^~!<>".contains(&c) {
+        } else if b"()[]{},:;.@?=+-*/%&|^~!<>".contains(&c) {
             self.i += 1;
             match c {
-                b'(' | b'[' => {
+                b'(' | b'[' | b'{' => {
                     self.groups.push((c, self.src.span(t, self.i)));
                     if self.groups.len() > 128 {
                         self.error(t, "delimiter nesting limit exceeded")
                     }
                 }
-                b')' | b']' => match self.groups.pop() {
+                b')' | b']' | b'}' => match self.groups.pop() {
                     Some((b'(', _)) if c == b')' => {}
                     Some((b'[', _)) if c == b']' => {}
+                    Some((b'{', _)) if c == b'}' => {}
                     opening => {
                         let mut err = Diagnostic::new(
                             "E0102",
@@ -365,17 +373,26 @@ impl Lexer<'_> {
     }
     fn literal(&mut self, t: usize, k: Kind) {
         let quote = self.byte();
-        self.i += 1;
+        let raw = self.bytes[t] == b'r';
+        let multi = quote == b'"' && self.peek(1) == quote && self.peek(2) == quote;
+        let width = if multi { 3 } else { 1 };
+        self.i += width;
         let mut result = String::new();
         let mut closed = false;
-        while self.i < self.bytes.len() && !matches!(self.byte(), b'\r' | b'\n') {
+        while self.i < self.bytes.len() && (multi || !matches!(self.byte(), b'\r' | b'\n')) {
             let s = self.i;
-            if self.byte() == quote {
-                self.i += 1;
+            if self.byte() == quote && (!multi || (self.peek(1) == quote && self.peek(2) == quote))
+            {
+                self.i += width;
                 closed = true;
                 break;
             }
-            if self.byte() == b'\\' {
+            if multi && self.byte() == b'\r' && self.peek(1) == b'\n' {
+                self.i += 2;
+                result.push('\n');
+                continue;
+            }
+            if !raw && self.byte() == b'\\' {
                 self.i += 1;
                 if self.i == self.bytes.len() || matches!(self.byte(), b'\r' | b'\n') {
                     break;

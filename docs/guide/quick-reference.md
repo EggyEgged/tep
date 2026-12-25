@@ -26,6 +26,28 @@ fn main():
 | `import std.fs` | Bind a module as `fs` |
 | `pub import package.parser.Token` | Export a local type through the package root |
 
+## Short forms in 0.7
+
+| Write | Meaning |
+| --- | --- |
+| `greet("Alex", greeting="Welcome")` | Supply a named argument after a positional one |
+| `User(name, age)` | Initialize fields from same-named locals |
+| `User(age=26, ..old)` | Take the remaining fields from the base |
+| `user.?age ?? 0` | Map an optional field and compute a fallback only when absent |
+| `[n * n for n in 1..=10 if n % 2 == 0]` | Collect the squares of even numbers through ten |
+| `[0, ..items]` | Prepend a value while consuming an iterable |
+| `[0; N]` | Repeat a value in a fixed array |
+| `[first, .., last]` | Match a sequence with at least two elements |
+| `case n @ 1..=10:` | Bind the value when it falls in the inclusive interval |
+| `f"{n:08x}"` | Pad an integer to eight hexadecimal digits |
+| `@derive(Clone, Eq)` | Request structural implementations |
+| `reflect.fields(User)` | Inspect visible field names with core.reflect |
+| `check_all!(one, two)` | Invoke a file-local macro |
+
+See [calls](../reference/flow.md), [collections](../reference/comprehensions.md),
+[patterns](../reference/data.md), [macros](../reference/macros.md)
+and [reflection](../reference/reflection.md) for ownership and visibility rules.
+
 ## Read a signature
 
 ```tep

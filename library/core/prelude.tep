@@ -46,6 +46,15 @@ pub trait Hash:
 pub trait Clone:
     fn clone(&self) -> Self
 
+pub trait Default:
+    fn default() -> Self
+
+pub trait Debug:
+    fn debug(&self) -> String
+
+pub trait Display:
+    fn display(&self) -> String
+
 pub struct RangeIter[T]:
     current: T
     end: T
@@ -178,3 +187,89 @@ pub struct Windows['a, T]:
 
 pub enum AllocError:
     AllocationFailed
+
+pub trait Add:
+    type Output = Self
+    fn add(self, other: Self) -> Self.Output
+
+pub trait AddAssign:
+    fn add_assign(&mut self, other: Self)
+
+pub trait Sub:
+    type Output = Self
+    fn sub(self, other: Self) -> Self.Output
+
+pub trait SubAssign:
+    fn sub_assign(&mut self, other: Self)
+
+pub trait Mul:
+    type Output = Self
+    fn mul(self, other: Self) -> Self.Output
+
+pub trait MulAssign:
+    fn mul_assign(&mut self, other: Self)
+
+pub trait Div:
+    type Output = Self
+    fn div(self, other: Self) -> Self.Output
+
+pub trait DivAssign:
+    fn div_assign(&mut self, other: Self)
+
+pub trait Rem:
+    type Output = Self
+    fn rem(self, other: Self) -> Self.Output
+
+pub trait RemAssign:
+    fn rem_assign(&mut self, other: Self)
+
+pub trait BitAnd:
+    type Output = Self
+    fn bitand(self, other: Self) -> Self.Output
+
+pub trait BitAndAssign:
+    fn bitand_assign(&mut self, other: Self)
+
+pub trait BitOr:
+    type Output = Self
+    fn bitor(self, other: Self) -> Self.Output
+
+pub trait BitOrAssign:
+    fn bitor_assign(&mut self, other: Self)
+
+pub trait BitXor:
+    type Output = Self
+    fn bitxor(self, other: Self) -> Self.Output
+
+pub trait BitXorAssign:
+    fn bitxor_assign(&mut self, other: Self)
+
+pub trait Shl:
+    type Output = Self
+    fn shl(self, other: u32) -> Self.Output
+
+pub trait ShlAssign:
+    fn shl_assign(&mut self, other: u32)
+
+pub trait Shr:
+    type Output = Self
+    fn shr(self, other: u32) -> Self.Output
+
+pub trait ShrAssign:
+    fn shr_assign(&mut self, other: u32)
+
+pub trait Neg:
+    type Output = Self
+    fn neg(self) -> Self.Output
+
+pub trait BitNot:
+    type Output = Self
+    fn bitnot(self) -> Self.Output
+
+pub trait Index:
+    type Output
+    fn index(&self, at: usize) -> &Self.Output
+
+pub trait IndexMut:
+    type Output
+    fn index_mut(&mut self, at: usize) -> &mut Self.Output

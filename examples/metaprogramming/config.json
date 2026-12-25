@@ -1,0 +1,4 @@
+{
+  "server": "localhost",
+  "log": "access.log"
+}

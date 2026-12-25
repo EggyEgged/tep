@@ -48,6 +48,25 @@ impl Checker<'_> {
         span: Span,
     ) -> DResult<Local> {
         let path = callee.path().map(|n| self.world.canonical(&n, span));
+        if let Some((module, _)) = path.as_deref().and_then(|p| p.split_once('.'))
+            && matches!(
+                module,
+                "__stream"
+                    | "__process"
+                    | "__net"
+                    | "__tls"
+                    | "__libm"
+                    | "__thread"
+                    | "__sync"
+                    | "__chan"
+                    | "__task"
+                    | "__async_io"
+                    | "__par"
+                    | "__time"
+            )
+        {
+            super::arguments::positional(args)?;
+        }
         if let Some(method) = path.as_deref().and_then(|p| p.strip_prefix("__stream.")) {
             return self.host_call("stream", method, args, span);
         }
@@ -99,6 +118,10 @@ impl Checker<'_> {
             && self.lookup(alias).is_none()
             && let Some(module) = self.world.intrinsics.get(&(span.file, alias.into()))
         {
+            super::arguments::positional(args)?;
+            if matches!(module.as_str(), "core.reflect" | "core.comptime") {
+                return self.compile_time_call(module, method, args, span);
+            }
             if module == "core.simd" {
                 return self.simd_call(method, args, span);
             }
@@ -281,11 +304,28 @@ impl Checker<'_> {
             return Ok(value);
         }
         if args.iter().any(|a| a.0.is_some()) {
-            return Err(Diagnostic::new(
-                "E0301",
-                span,
-                "only record constructors take labeled arguments",
-            ));
+            if let Some(name) = &path
+                && self.lookup(name).is_none()
+                && self.world.functions.contains_key(name)
+                && !name.ends_with(".__drop")
+            {
+                return self.invoke(name, None, args, span);
+            }
+            if let ExprKind::Field(base, field) = &callee.kind
+                && !self.is_static_path(callee)
+            {
+                let obj = self.storage(base, true)?.auto(span)?;
+                let ty = self.inf.defaulted(&obj.ty);
+                if !matches!(ty, Ty::Dyn(_))
+                    && self
+                        .world
+                        .resolve_method_for_ty(&ty, &field.kind, None, field.span)?
+                        .is_some()
+                {
+                    return self.method(obj, field, args, expected, span);
+                }
+            }
+            super::arguments::positional(args)?;
         }
         if let Some(name) = &path {
             if self.lookup(name).is_some() || self.guard_storage(name).is_some() {
@@ -555,6 +595,21 @@ impl Checker<'_> {
     }
     pub(super) fn print_arg(&mut self, x: &Expr) -> DResult<Local> {
         let s = self.storage(x, true)?;
+        // Only primitives have a native print ABI. Resolve an explicit Display
+        // implementation before emitting Print or FormatAppend, including
+        // when rechecking a generic body with its concrete substitution.
+        if !s.ty.displayable() && self.world.satisfies(&s.ty, "Display") {
+            let mut receiver = s.clone();
+            while matches!(receiver.ty, Ty::Ref(..)) {
+                receiver = receiver.deref(x.span, false)?;
+            }
+            if !matches!(receiver.ty, Ty::Param(_)) {
+                let key =
+                    self.resolve_method_for_ty(&receiver.ty, "display", Some("Display"), x.span)?;
+                let id = self.invoke(&key, Some(receiver), &[], x.span)?;
+                return self.borrow_storage(Storage::temp(id, Ty::string()), false, None, x.span);
+            }
+        }
         if matches!(s.ty, Ty::Ref(true, _)) {
             let referent = s.deref(x.span, false)?;
             return self.borrow_storage(referent, false, None, x.span);
@@ -565,33 +620,7 @@ impl Checker<'_> {
             self.borrow_storage(s, false, None, x.span)
         }
     }
-    pub(super) fn invoke(
-        &mut self,
-        name: &str,
-        receiver: Option<Storage>,
-        args: &[(Option<Name>, Expr)],
-        span: Span,
-    ) -> DResult<Local> {
-        let sig = &self.world.functions[name];
-        let skip = usize::from(receiver.is_some());
-        if skip > sig.args.len() {
-            return Err(Diagnostic::new(
-                "E0301",
-                span,
-                "associated function has no receiver",
-            ));
-        }
-        let variadic = sig.import.is_some() && self.world.items[name].attr("variadic").is_some();
-        if !variadic || args.len() < sig.args.len() {
-            arity(args.len(), sig.args.len() - skip, span)?;
-        }
-        if sig.unsafe_ && self.unsafe_depth == 0 {
-            return Err(Diagnostic::new(
-                "E0601",
-                span,
-                "unsafe call requires an explicit unsafe block",
-            ));
-        }
+    pub(super) fn call_substitutions(&mut self, sig: &Signature, span: Span) -> Substitution {
         let mut substitutions = Substitution::new();
         for (key, t) in &sig.params {
             if key != "Self"
@@ -620,6 +649,39 @@ impl Checker<'_> {
                 }
             }
         }
+        substitutions
+    }
+    pub(super) fn invoke(
+        &mut self,
+        name: &str,
+        receiver: Option<Storage>,
+        args: &[(Option<Name>, Expr)],
+        span: Span,
+    ) -> DResult<Local> {
+        let sig = &self.world.functions[name];
+        let skip = usize::from(receiver.is_some());
+        if skip > sig.args.len() {
+            return Err(Diagnostic::new(
+                "E0301",
+                span,
+                "associated function has no receiver",
+            ));
+        }
+        let variadic = sig.import.is_some() && self.world.items[name].attr("variadic").is_some();
+        if sig.import.is_some() || sig.export.is_some() {
+            super::arguments::positional(args)?;
+            if !variadic || args.len() < sig.args.len() {
+                arity(args.len(), sig.args.len() - skip, span)?;
+            }
+        }
+        if sig.unsafe_ && self.unsafe_depth == 0 {
+            return Err(Diagnostic::new(
+                "E0601",
+                span,
+                "unsafe call requires an explicit unsafe block",
+            ));
+        }
+        let substitutions = self.call_substitutions(sig, span);
         let mut values = vec![];
         if let Some(obj) = receiver {
             let target = sig.args[0].substitute(&substitutions);
@@ -632,19 +694,12 @@ impl Checker<'_> {
             self.expect(value, expected, span)?;
             values.push(value);
         }
-        for ((_, e), ty) in args.iter().zip(&sig.args[skip..]) {
-            let expected = ty.substitute(&substitutions);
-            if let (Ty::Param(id), ExprKind::Closure(m, names, body)) = (ty, &e.kind)
-                && let Some((_, signature)) = self.world.traits.callables.get(id)
-            {
-                let sig = signature.substitute(&substitutions);
-                let value = self.closure(*m, names, body, Some(&sig), e.span)?;
-                self.expect(value, &expected, e.span)?;
-                values.push(value)
-            } else {
-                values.push(self.expr(e, Some(&expected))?)
-            }
-        }
+        let fixed = if variadic {
+            &args[..sig.args.len()]
+        } else {
+            args
+        };
+        values.extend(self.call_arguments(name, skip, fixed, &substitutions, span)?);
         if variadic {
             for (_, e) in &args[sig.args.len()..] {
                 let id = self.expr(e, None)?;
@@ -1003,6 +1058,25 @@ impl Checker<'_> {
             && let Some(value) = self.buffer_method(&obj, name, args, span)?
         {
             return Ok(value);
+        }
+        if name == "to_string" && (ty.numeric() || matches!(ty, Ty::Bool | Ty::Char)) {
+            arity(args.len(), 0, span)?;
+            let value = self.read_storage(obj, span, None)?;
+            let buffer = self.alloc_fn("String.new", &[], None, span)?;
+            let recv = self.value(
+                Ty::string().reference(true),
+                Rvalue::Borrow(true, Place::new(buffer)),
+                span,
+            );
+            self.value(
+                Ty::Unit,
+                Rvalue::Builtin(
+                    Builtin::FormatAppend(FormatSpec::default()),
+                    vec![recv, value],
+                ),
+                span,
+            );
+            return Ok(buffer);
         }
         if ty.numeric() {
             if let Some(op @ ("add" | "sub" | "mul" | "div" | "rem")) =

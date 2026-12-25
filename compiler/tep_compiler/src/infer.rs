@@ -60,6 +60,11 @@ impl Inference {
             )
         };
         match (&a, &b) {
+            (Ty::BoundArray(item, length), Ty::Array(elem, n))
+            | (Ty::Array(elem, n), Ty::BoundArray(item, length)) => {
+                self.unify(length, &Ty::Const(*n), span)?;
+                self.unify(item, elem, span)
+            }
             (Ty::Var(i), other) | (other, Ty::Var(i)) => {
                 if Self::occurs(*i, other) {
                     return Err(Diagnostic::new(

@@ -54,7 +54,18 @@ pub(super) fn effects(world: &World, body: &Body) -> DResult<()> {
             | Rvalue::Binary(..)
             | Rvalue::Aggregate(None, _)
             | Rvalue::Len(_)
-            | Rvalue::Builtin(Builtin::Assert, _) => (),
+            | Rvalue::View(_)
+            | Rvalue::Builtin(Builtin::Assert | Builtin::Trim | Builtin::NextChar, _) => (),
+            Rvalue::Call(key, _)
+                if matches!(
+                    key.as_str(),
+                    "__core.starts_with"
+                        | "__core.ends_with"
+                        | "__core.contains"
+                        | "__core.char_count"
+                        | "__core.trim_start"
+                        | "__core.trim_end"
+                ) => {}
             Rvalue::Call(key, _)
                 if world
                     .items
@@ -70,4 +81,33 @@ pub(super) fn effects(world: &World, body: &Body) -> DResult<()> {
         }
     }
     Ok(())
+}
+
+impl Checker<'_> {
+    pub(super) fn compile_time_call(
+        &mut self,
+        module: &str,
+        method: &str,
+        args: &[(Option<Name>, Expr)],
+        span: Span,
+    ) -> DResult<Local> {
+        let (ty, value) = if module == "core.reflect" {
+            self.world
+                .reflect(method, args, span, &self.sig.params, &mut vec![])?
+        } else {
+            for (_, expr) in args {
+                if let Some(path) = expr.path()
+                    && (self.lookup(&path).is_some() || self.guard_storage(&path).is_some())
+                {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        expr.span,
+                        "expected a module constant, found a local binding",
+                    ));
+                }
+            }
+            self.world.comptime_text(method, args, span, &mut vec![])?
+        };
+        Ok(self.constant_value(ty, value, span))
+    }
 }

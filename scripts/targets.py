@@ -41,10 +41,21 @@ def objects(work):
             raise RuntimeError(f"wrong architecture for {triple}: {info[:200]}")
         if "tep_count_byte" not in run("llvm-nm", dest / "count.o"):
             raise RuntimeError(f"missing C export for {triple}")
-        print(triple, "verified IR and object", flush=True)
+        palette = [TEP, "build", "examples/metaprogramming/wasm.tep", "--lib",
+                   "--target", triple, "--out-dir", dest]
+        run(*palette, "--emit", "ir")
+        run("opt", "-passes=verify", "-disable-output", dest / "wasm.ll")
+        run(*palette, "--emit", "obj")
+        if "quantize" not in run("llvm-nm", dest / "wasm.o"):
+            raise RuntimeError(f"missing constant palette export for {triple}")
+        print(triple, "verified IR and object for C and constant palette exports", flush=True)
 
 
 def browser(work):
+    meta = ROOT / "examples/metaprogramming"
+    run(TEP, "build", meta / "wasm.tep", "--target", "wasm32-unknown-unknown",
+        "--release", "--out-dir", work)
+    print(run("node", meta / "wasm.mjs", work / "wasm.wasm").strip())
     folder = DEMO / "browser"
     run(TEP, "build", "--frozen", "--release", cwd=folder)
     print(run("node", folder / "test.mjs").strip())
@@ -98,6 +109,11 @@ def hosted(t, work, runner, cc, simd_cpu):
             actual = run(TEP, "run", source, *common)
             assert actual == run(TEP, "run", source, "--release"), (t, name, actual)
         print(t, "thread, atomic, parallel and async outputs match native execution", flush=True)
+        for name in ("tree", "matrix", "buffer", "evaluator", "json"):
+            source = f"examples/metaprogramming/{name}.tep"
+            actual = run(TEP, "run", source, *common)
+            assert actual == run(TEP, "interpret", source), (t, name, actual)
+        print(t, "five metaprogramming examples match the interpreter", flush=True)
     if cc:
         run(TEP, "build", DEMO / "shared/stats.tep", "--emit", "cdylib", "--out-dir", work, *common)
         suffix = "dll" if "windows" in t else "dylib" if "apple" in t else "so"

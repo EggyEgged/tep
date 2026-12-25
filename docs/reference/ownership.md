@@ -217,3 +217,23 @@ still use it, even if the eventual result is an integer. Await or drop the
 future before destroying that owner. A borrowed result can extend the loan
 further. The [async guide](../systems/async.md) explains frame stability,
 spawn restrictions and cancellation.
+
+## Generic destruction in 0.7
+
+```tep
+struct Tracked[T]:
+    value: T
+    tag: i32
+
+impl[T] Drop for Tracked[T]:
+    fn drop(&mut self):
+        print(self.tag)
+```
+
+The destructor must cover every instance with the receiver's type
+parameters in order and no extra bounds. Each concrete owner uses its
+specialized destructor before automatic field cleanup. Partial moves and
+record updates on a type with a destructor remain forbidden. Lifetime
+parameters and borrowed generic arguments to such destructors are outside
+this subset. Generic Copy is separate and requires copyable fields and a
+Copy bound on every parameter. See [derivation](derive.md).

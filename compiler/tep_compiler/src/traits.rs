@@ -16,6 +16,7 @@ pub struct ImplDef {
 
 #[derive(Debug, Default, Clone)]
 pub struct Traits {
+    pub(crate) drop_instances: BTreeMap<Ty, String>,
     pub callables: BTreeMap<String, (String, Ty)>,
     pub implementations: BTreeMap<(String, String), Span>,
     pub impls: Vec<ImplDef>,
@@ -216,7 +217,8 @@ impl World {
             let ItemKind::Function(f) = &m.kind else {
                 return Err(error());
             };
-            if !matches!(f.args.first(),Some((n,t)) if n.kind=="self" && matches!(t.kind,TypeKind::Ref(None,_,_)))
+            if !m.params.is_empty()
+                || !matches!(f.args.first(),Some((n,t)) if n.kind=="self" && matches!(t.kind,TypeKind::Ref(None,_,_)))
             {
                 return Err(error());
             }
@@ -245,10 +247,16 @@ impl World {
                 format!("unknown trait '{name}'"),
             ));
         };
-        if !params.is_empty() || items.iter().any(|m| !m.params.is_empty()) {
+        if !params.is_empty()
+            || items.iter().any(|m| {
+                m.params
+                    .iter()
+                    .any(|p| p.name.kind.starts_with('\'') || p.constant || !p.bounds.is_empty())
+            })
+        {
             return Err(Diagnostic::unsupported(
                 span,
-                "generic trait declarations or method-level trait parameters",
+                "constrained generic trait methods",
             ));
         }
         let mut seen = BTreeMap::new();
@@ -427,12 +435,11 @@ impl World {
         }
         let mut supplied = BTreeMap::new();
         for m in members {
-            if m.public || !m.params.is_empty() || supplied.insert(m.name.kind.clone(), m).is_some()
-            {
+            if m.public || supplied.insert(m.name.kind.clone(), m).is_some() {
                 return Err(Diagnostic::new(
                     "E0501",
                     m.span,
-                    "expected a unique trait member without pub or type parameters",
+                    "expected a unique trait member without pub",
                 ));
             }
         }
@@ -514,7 +521,7 @@ impl World {
             let Some(Item {
                 kind: ItemKind::Associated(Some(t)),
                 ..
-            }) = supplied.remove(&r.name.kind)
+            }) = supplied.remove(&r.name.kind).or(Some(r))
             else {
                 return Err(Diagnostic::new(
                     "E0501",
@@ -551,6 +558,30 @@ impl World {
                 )
                 .label(r.span, "required here"));
             }
+            if !r
+                .params
+                .iter()
+                .map(|p| &p.name.kind)
+                .eq(implementation.params.iter().map(|p| &p.name.kind))
+                || implementation
+                    .params
+                    .iter()
+                    .any(|p| !p.bounds.is_empty() || params.contains_key(&p.name.kind))
+                || f.rest
+                || f.defaults.iter().any(Option::is_some)
+                || f.async_
+            {
+                return Err(Diagnostic::new(
+                    "E0501",
+                    implementation.span,
+                    "method parameters do not match the trait declaration",
+                )
+                .label(r.span, "required here"));
+            }
+            let mut params = params.clone();
+            for p in &r.params {
+                params.insert(p.name.kind.clone(), Ty::Param(p.name.kind.clone()));
+            }
             let signature = |f: &Function| -> DResult<_> {
                 let args = f
                     .args
@@ -570,7 +601,7 @@ impl World {
             let key = format!("__impl{impl_id}.{}", r.name.kind);
             let mut actual = implementation.clone();
             actual.public = self.items[&name].public;
-            actual.params = generics.to_vec();
+            actual.params.splice(..0, generics.to_vec());
             if type_has_lifetime(target_ast) {
                 rewrite_method_self(&mut actual, target_ast);
             }
@@ -834,7 +865,12 @@ impl World {
             }
         }
     }
-    fn check_impl_bounds(&self, imp: &ImplDef, subs: &Substitution, depth: usize) -> bool {
+    pub(crate) fn check_impl_bounds(
+        &self,
+        imp: &ImplDef,
+        subs: &Substitution,
+        depth: usize,
+    ) -> bool {
         if depth == 0 {
             return false;
         }

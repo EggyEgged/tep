@@ -1,0 +1,5 @@
+fn add(a: i32, b: i32=22) -> i32:
+    return a + b
+
+fn main():
+    print(add(a=20))

@@ -46,3 +46,38 @@ pops four scalars encoded in ten bytes.
 An interpolated expression can call a function, invoke a method or perform
 arithmetic. See [expression interpolation](../../examples/format_expr.tep)
 for a complete program.
+
+## Raw text, multiple lines and interpolation
+
+```tep
+fn main():
+    let path = r"logs\today"
+    let readings = [10, 20]
+    let mean = 15.0
+    print(f"""{path}
+sum {readings[0] + readings[1]:04X}
+mean {mean:8.2f}""")
+```
+
+The raw prefix preserves backslashes. Triple double quotes permit physical
+newlines and preserve indentation within the literal. A triple-quoted
+literal can take the raw prefix or the interpolation prefix. Use `{{` and
+`}}` for literal braces in interpolated text. A field contains an expression
+and an optional format specification after a top-level colon. Calls, grouped
+arithmetic, member selection and indexing use ordinary evaluation rules.
+Fields are evaluated exactly once in source order and appended to one
+owned String. A user `Display` method can allocate an additional String.
+
+| Specifier | Meaning |
+| --- | --- |
+| `<8`, `>8`, `^8` | Left, right or center in a minimum width of eight Unicode scalars |
+| `06x` | Lowercase hexadecimal with sign-aware zero padding |
+| `b`, `o`, `x`, `X` | Binary, octal, lowercase or uppercase hexadecimal magnitude, with a minus sign for negatives |
+| `.3`, `.3f` | Three digits after the decimal point for a float |
+
+Width is at most 4096. Precision ranges from zero through 18. Width counts
+scalars, independently of screen column width. It never truncates. Integer
+bases and float precision require the corresponding operand type. Scalar
+numbers, booleans and characters also offer `.to_string()` with default
+formatting. These operations need allocation and the target's formatting
+support. In particular the freestanding Wasm formatter lacks float output.

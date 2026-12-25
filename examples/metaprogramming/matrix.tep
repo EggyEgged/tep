@@ -1,0 +1,47 @@
+## The field operations needed by a two-dimensional linear transform.
+trait Scalar:
+    fn plus(self, other: Self) -> Self
+    fn times(self, other: Self) -> Self
+
+impl Scalar for i32:
+    fn plus(self, other: i32) -> i32:
+        return self + other
+
+    fn times(self, other: i32) -> i32:
+        return self * other
+
+impl Scalar for f64:
+    fn plus(self, other: f64) -> f64:
+        return self + other
+
+    fn times(self, other: f64) -> f64:
+        return self * other
+
+@derive(Copy)
+struct Vector[T]:
+    x: T
+    y: T
+
+impl[T: Scalar] Add for Vector[T]:
+    fn add(self, other: Vector[T]) -> Vector[T]:
+        return Vector(x=self.x.plus(other.x), y=self.y.plus(other.y))
+
+impl[T: Scalar] Vector[T]:
+    fn dot(self, other: Vector[T]) -> T:
+        return self.x.times(other.x).plus(self.y.times(other.y))
+
+struct Matrix[T]:
+    row0: Vector[T]
+    row1: Vector[T]
+
+impl[T: Scalar + Copy] Matrix[T]:
+    fn apply(self, v: Vector[T]) -> Vector[T]:
+        return Vector(x=self.row0.dot(v), y=self.row1.dot(v))
+
+fn main():
+    let rotate = Matrix(row0=Vector(x=0, y=-1), row1=Vector(x=1, y=0))
+    let point = Vector(x=3, y=4)
+    let result = rotate.apply(point + point)
+    print(f"rotation: ({result.x}, {result.y})")
+    let unit = Vector(x=0.6, y=0.8)
+    print(f"squared length: {unit.dot(unit):.2f}")

@@ -7,8 +7,9 @@ collections below retain their original allocation and release paths.
 
 ## General-purpose collections
 
-These experimental APIs require the allocation layer. Import each named type or
-trait, for example `import alloc.collections.TreeMap`. The implementation is
+These experimental APIs require the allocation layer. Import each named
+collection, for example `import alloc.collections.TreeMap`. The key traits
+`Eq`, `Hash` and `Ord` come from the prelude. The implementation is
 [ordinary tep](../../library/alloc/collections.tep). The examples
 [collections](../../examples/collections.tep), [ordered](../../examples/ordered.tep),
 [queues](../../examples/queues.tep), [map_entry](../../examples/map_entry.tep)
@@ -27,8 +28,10 @@ Costs below exclude user code and the cost of hashing, comparing and dropping.
 Keys implement `Eq.equals(&self, other: &Self) -> bool` and
 `Hash.hash(&self) -> usize`. Equal keys must always produce equal hashes.
 Equality must be an equivalence relation. Both operations must be stable during
-membership. Implementations exist for i32, usize and String. The deterministic
-hashes can be forced into collisions. Avoid adversarial keys.
+membership. All integer types and String have implementations, as do Vec
+and Option with eligible elements. Boolean and character types lack Hash.
+A record or enum can request [`@derive(Eq, Hash)`](../reference/derive.md).
+The deterministic hashes can be forced into collisions. Avoid adversarial keys.
 
 | HashMap operation | Effect |
 | --- | --- |
@@ -62,8 +65,9 @@ membership operations.
 ## Ordered tables
 
 `Ord.less(&self, other: &Self) -> bool` must be a strict total ordering.
-Two keys represent the same entry when neither is less. i32, usize and
-lexicographic UTF-8 String have implementations. AVL nodes live in an arena.
+Two keys represent the same entry when neither is less. Integers, booleans,
+characters and lexicographic UTF-8 String have implementations. Vec compares
+lexicographically and Option places None before Some. AVL nodes live in an arena.
 Every node stores one plus the greater child height, empty height is zero,
 and the child heights differ by at most one. Rotations repair these invariants
 after insertion and removal. Vacant slots form a free list. Capacity follows

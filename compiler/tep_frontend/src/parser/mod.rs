@@ -1,11 +1,29 @@
 //! Recursive descent with sibling-level recovery and a binding-power expression parser.
+mod collection;
+mod derive;
 mod expr;
 mod items;
+mod macros;
+pub use macros::expanded_source;
+mod spec;
 mod stmt;
 
 use crate::{DResult, Diagnostic, Source, Span, ast::*, lexer::*};
 
 pub fn parse(src: &Source, tokens: &[Token]) -> (Module, Vec<Diagnostic>) {
+    let expanded;
+    let tokens = if tokens
+        .iter()
+        .any(|t| matches!(t.raw.as_str(), "macro" | "!"))
+    {
+        expanded = match macros::expand(src, tokens) {
+            Ok(t) => t,
+            Err(e) => return (Module::default(), vec![e]),
+        };
+        &expanded
+    } else {
+        tokens
+    };
     let mut p = Parser {
         src,
         tokens: tokens
@@ -40,6 +58,9 @@ pub fn parse(src: &Source, tokens: &[Token]) -> (Module, Vec<Diagnostic>) {
                 p.recover(start, true);
             }
         }
+    }
+    if p.errors.is_empty() {
+        derive::expand(&mut module, &mut p.errors);
     }
     (module, p.errors)
 }

@@ -35,7 +35,7 @@ impl Evaluator<'_> {
     }
 
     fn annotation(&mut self, ty: &Type) -> DResult<Ty> {
-        let t = self.world.ty_inner(ty, &Substitution::new(), self.stack)?;
+        let t = self.world.ty_inner(ty, &self.params, self.stack)?;
         self.world.ensure_sized(&t, ty.span)?;
         Ok(t)
     }
@@ -61,6 +61,21 @@ impl Evaluator<'_> {
         let error = |text: &str| Diagnostic::new("E0301", span, text);
         let name = callee.path().map(|n| self.world.canonical(&n, span));
         let name = name.as_deref().unwrap_or("");
+        if let Some((alias, method)) = name.split_once('.')
+            && self.binding(alias).is_none()
+            && let Some(module) = self.world.intrinsics.get(&(span.file, alias.into()))
+        {
+            if module == "core.reflect" {
+                let value =
+                    self.world
+                        .reflect(method, args, span, &Substitution::new(), self.stack)?;
+                self.charge(value.1.cost(), span)?;
+                return Ok(value);
+            }
+            if module == "core.comptime" {
+                return self.text_op(method, args, span);
+            }
+        }
         if self.world.defs.contains_key(name) {
             return self.record(name, args, span, want);
         }
@@ -81,28 +96,20 @@ impl Evaluator<'_> {
             if args.len() != f.args.len() {
                 return Err(error("wrong number of const function arguments"));
             }
-            let mut frame = vec![];
-            for ((arg, t), (_, expr)) in f.args.iter().zip(args) {
-                let ty = self.annotation(t)?;
-                let value = self.expression(expr, Some(&ty))?.1;
-                frame.push(Binding {
-                    name: arg.kind.clone(),
-                    mutable: false,
-                    ty,
-                    value,
-                });
-            }
+            let (frame, params) = self.call_frame(item, f, args, want, span)?;
             if self.stack.iter().any(|s| s == name) || self.stack.len() >= 48 {
                 return Err(error(&format!(
                     "recursive or too deeply nested constant call to '{name}'"
                 )));
             }
             self.stack.push(name.into());
+            let saved_params = std::mem::replace(&mut self.params, params);
             let output = self.annotation(&f.output)?;
             let saved = std::mem::replace(&mut self.locals, frame);
             let result = self
                 .block(body, &output)
                 .map_err(|e| e.label(span, format!("evaluating const fn '{name}'")))?;
+            self.params = saved_params;
             self.locals = saved;
             self.stack.pop();
             return match result {
@@ -129,16 +136,122 @@ impl Evaluator<'_> {
                 Ok((Ty::Unit, Value::Scalar(Constant::Unit)))
             }
             _ => {
-                if let ExprKind::Field(base, field) = &callee.kind
-                    && field.kind == "len"
-                    && args.is_empty()
-                    && let Ty::Array(_, n) = self.expression(base, None)?.0
-                {
-                    return Ok((Ty::USIZE, Value::Scalar(Constant::Int(n as u128))));
+                if let ExprKind::Field(base, field) = &callee.kind {
+                    let method = field.kind.as_str();
+                    let value = self.expression(base, None)?.1;
+                    match (method, args, value) {
+                        ("len" | "is_empty", [], v) => {
+                            let n = match v {
+                                Value::Fields(v) => v.len(),
+                                Value::Scalar(Constant::Text(s)) => s.len(),
+                                _ => return Err(error("expected text or an array")),
+                            };
+                            if method == "is_empty" {
+                                return Ok((Ty::Bool, Value::Scalar(Constant::Bool(n == 0))));
+                            }
+                            return Ok((Ty::USIZE, Value::Scalar(Constant::Int(n as u128))));
+                        }
+                        ("char_count", [], Value::Scalar(Constant::Text(s))) => {
+                            return Ok((
+                                Ty::USIZE,
+                                Value::Scalar(Constant::Int(s.chars().count() as u128)),
+                            ));
+                        }
+                        (
+                            "trim" | "trim_start" | "trim_end",
+                            [],
+                            Value::Scalar(Constant::Text(s)),
+                        ) => {
+                            let space = |c| matches!(c, ' ' | '\t'..='\r');
+                            let trimmed = match method {
+                                "trim_start" => s.trim_start_matches(space),
+                                "trim_end" => s.trim_end_matches(space),
+                                _ => s.trim_matches(space),
+                            };
+                            self.charge(trimmed.len(), span)?;
+                            return Ok((Ty::text(), Value::Scalar(Constant::Text(trimmed.into()))));
+                        }
+                        (
+                            "contains" | "starts_with" | "ends_with",
+                            [(_, arg)],
+                            Value::Scalar(Constant::Text(s)),
+                        ) => {
+                            let Value::Scalar(Constant::Text(needle)) =
+                                self.expression(arg, Some(&Ty::text()))?.1
+                            else {
+                                return Err(error("expected text"));
+                            };
+                            let result = match method {
+                                "contains" => s.contains(&needle),
+                                "starts_with" => s.starts_with(&needle),
+                                _ => s.ends_with(&needle),
+                            };
+                            return Ok((Ty::Bool, Value::Scalar(Constant::Bool(result))));
+                        }
+                        _ => (),
+                    }
                 }
                 Err(error("expected a const function or record constructor"))
             }
         }
+    }
+
+    // Bind const slots from the result context and the actual array lengths.
+    // Evaluate each argument in its caller's frame before installing the callee.
+    fn call_frame(
+        &mut self,
+        item: &Item,
+        f: &Function,
+        args: &[(Option<Name>, Expr)],
+        want: Option<&Ty>,
+        span: Span,
+    ) -> DResult<(Vec<Binding>, Substitution)> {
+        use crate::infer::{Class, Inference};
+        fn unresolved(t: &Ty) -> bool {
+            matches!(t, Ty::Var(_)) || t.children().into_iter().any(unresolved)
+        }
+        let mut infer = Inference::default();
+        let mut params = Substitution::new();
+        for p in &item.params {
+            params.insert(format!("#{}", p.name.kind), infer.fresh(Class::Any, span));
+        }
+        if !params.is_empty()
+            && let Some(want) = want
+        {
+            let ret = self.world.ty_inner(&f.output, &params, self.stack)?;
+            infer.unify(&ret, want, span)?;
+        }
+        let mut frame = vec![];
+        for ((arg, t), (_, expr)) in f.args.iter().zip(args) {
+            let formal = self.world.ty_inner(t, &params, self.stack)?;
+            let mut ty = infer.resolve(&formal);
+            if let Ty::BoundArray(_, length) = &ty {
+                let n = match &expr.kind {
+                    ExprKind::List(xs) => Some(Ty::Const(xs.len())),
+                    ExprKind::Repeat(_, n) => {
+                        Some(self.world.length_argument(n, &self.params, self.stack)?)
+                    }
+                    _ => None,
+                };
+                if let Some(n) = n {
+                    infer.unify(length, &n, expr.span)?;
+                    ty = infer.resolve(&ty);
+                }
+            }
+            let (actual, value) = self.expression(expr, (!unresolved(&ty)).then_some(&ty))?;
+            infer.unify(&ty, &actual, expr.span)?;
+            frame.push(Binding {
+                name: arg.kind.clone(),
+                mutable: false,
+                ty: actual,
+                value,
+            });
+        }
+        infer.finish()?;
+        for p in params.values_mut() {
+            *p = infer.resolve(p);
+        }
+        Ok((frame, params))
     }
 
     fn record(
@@ -277,12 +390,36 @@ impl Evaluator<'_> {
                 }
             }
             StmtKind::For(pat, source, body) => {
-                let (PatKind::Bind(name), ExprKind::Binary(op, start, end)) =
-                    (&pat.kind, &source.kind)
-                else {
-                    return Err(error("const for loops require an integer range"));
+                let PatKind::Bind(name) = &pat.kind else {
+                    return Err(error("expected a simple loop binding in const fn"));
                 };
-                if op != ".." {
+                let ExprKind::Binary(op, start, end) = &source.kind else {
+                    if let ExprKind::Call(callee, args) = &source.kind
+                        && args.is_empty()
+                        && let ExprKind::Field(text, field) = &callee.kind
+                        && field.kind == "chars"
+                    {
+                        let Value::Scalar(Constant::Text(s)) =
+                            self.expression(text, Some(&Ty::text()))?.1
+                        else {
+                            return Err(error("expected text"));
+                        };
+                        return self.iterate(
+                            name,
+                            Ty::Char,
+                            s.chars().map(|c| Value::Scalar(Constant::Char(c))),
+                            body,
+                            output,
+                        );
+                    }
+                    let (Ty::Array(element, _), Value::Fields(values)) =
+                        self.expression(source, None)?
+                    else {
+                        return Err(error("expected a constant array, text.chars() or range"));
+                    };
+                    return self.iterate(name, *element, values, body, output);
+                };
+                if !matches!(op.as_str(), ".." | "..=") {
                     return Err(error("expected a range"));
                 }
                 let (ty, init, limit) = if matches!(start.kind, ExprKind::Lit(Literal::Int(_))) {
@@ -303,7 +440,8 @@ impl Evaluator<'_> {
                     return Err(error("expected integer range bounds"));
                 };
                 let ptr = self.world.config.pointer_width;
-                while eval::integer(*n, ptr, "<", i, limit).map_err(error)? == Constant::Bool(true)
+                let cmp = if op == "..=" { "<=" } else { "<" };
+                while eval::integer(*n, ptr, cmp, i, limit).map_err(error)? == Constant::Bool(true)
                 {
                     self.locals.push(Binding {
                         name: name.clone(),
@@ -318,10 +456,39 @@ impl Evaluator<'_> {
                         Flow::Break => break,
                         result => return Ok(result),
                     }
+                    if i == limit {
+                        break;
+                    }
                     i = i.wrapping_add(1) & n.mask(ptr);
                 }
             }
             _ => return Err(error("unsupported statement in const fn")),
+        }
+        Ok(Flow::Next)
+    }
+
+    fn iterate(
+        &mut self,
+        name: &str,
+        ty: Ty,
+        values: impl IntoIterator<Item = Value>,
+        body: &Block,
+        output: &Ty,
+    ) -> DResult<Flow> {
+        for value in values {
+            self.locals.push(Binding {
+                name: name.into(),
+                mutable: false,
+                ty: ty.clone(),
+                value,
+            });
+            let flow = self.block(body, output)?;
+            self.locals.pop();
+            match flow {
+                Flow::Next | Flow::Continue => (),
+                Flow::Break => break,
+                result => return Ok(result),
+            }
         }
         Ok(Flow::Next)
     }

@@ -22,7 +22,7 @@ fn main():
 
 This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
 
-**Status · Experimental compiler 0.6.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+**Status · Experimental compiler 0.7.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
 
 ## Build and run
 
@@ -47,6 +47,33 @@ For an optimized compiler, run `cargo build --release --locked` and use
 `target/release/tep`. The score report reads `scores.txt` relative to the current
 working directory. The [compiler notes](IMPLEMENTATION.md) cover verification,
 the [byte benchmark](benchmarks/count/README.md), and the core-only link example.
+
+## Metaprogramming and ergonomics in 0.7
+
+```tep
+@derive(Eq, Debug)
+struct Sample:
+    value: i32
+    valid: bool = true
+
+fn readings(limit: i32 = 4) -> Vec[Sample]:
+    return [Sample(value=n * n) for n in 1..=limit]
+
+fn main():
+    let samples = readings(limit=6)
+    if let [first, .., last] = &samples:
+        print(f"{first.value} through {last.value}")
+```
+
+This prints `1 through 36`. Try the [tutorial](docs/guide/first-program.md)
+or [ten runnable examples](examples/metaprogramming/README.md).
+The [collection guide](docs/reference/comprehensions.md) explains when a
+loop consumes its input. The [constant evaluator](docs/reference/constants.md)
+and [reflection API](docs/reference/reflection.md) can generate fixed data
+before the program starts. Use [derivation](docs/reference/derive.md) for
+common implementations, including [JSON](docs/systems/structured.md).
+For custom [syntax templates](docs/reference/macros.md), inspect a file with
+`tep expand examples/metaprogramming/testing.tep`.
 
 ## Cross-compilation and WebAssembly in 0.6
 

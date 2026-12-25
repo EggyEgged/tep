@@ -24,6 +24,11 @@ A **draft choice** supplies one rule for writing examples and building prototype
 | D14 | One driver, deterministic manifests and explicit lock updates | Makes build inputs reviewable. The driver must coordinate caches, workspaces and dependency identities. |
 | D15 | No arbitrary package build scripts in edition 1 | Keeps the build graph inspectable. Native or generated sources may require an external preparation step. |
 | D16 | ASCII identifiers for the first grammar | Simplifies early lexical tooling. Review accessibility and internationalization before stabilization. |
+| D17 | File-local templates and fixed compiler derives | Typed syntax fragments and fresh identifiers keep expansion inspectable. Derives can use declaration structure before signature resolution. |
+| D18 | Closed defaults and explicit labels | Evaluate supplied arguments in written order. Construct omitted owners afresh so calls cannot share a mutable default. |
+| D19 | Map an Option with `.?`, propagate with `?` | Keeps the existing meaning of `value?.field`. A lazy `??` produces a payload without introducing null. |
+| D20 | One trait argument tuple per receiver | Normalizing to associated types retains the existing coherence rules. Overloads selected only by trait arguments remain excluded. |
+| D21 | Explicit allocation for dynamic builders | Vector comprehensions and rest parameters use the allocation layer. Fixed arrays and compile-time queries remain available on core-only targets. |
 
 ## Open issues with decision gates
 

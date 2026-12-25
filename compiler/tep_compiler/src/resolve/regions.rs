@@ -107,7 +107,10 @@ impl World {
                     self.named_regions(field, ft, scope, child(i), elision, out, budget)?;
                 }
             }
-            (TypeKind::Array(inner_ast, _), Ty::Array(inner_ty, _) | Ty::Slice(inner_ty)) => {
+            (
+                TypeKind::Array(inner_ast, _),
+                Ty::Array(inner_ty, _) | Ty::BoundArray(inner_ty, _) | Ty::Slice(inner_ty),
+            ) => {
                 self.named_regions(
                     inner_ast,
                     inner_ty,

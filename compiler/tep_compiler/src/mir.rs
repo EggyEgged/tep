@@ -196,7 +196,7 @@ pub enum Builtin {
     Replace,
     Swap,
     BoxNew,
-    FormatAppend,
+    FormatAppend(tep_frontend::ast::FormatSpec),
     Convert,
     TryFrom,
     ScalarFromU32,

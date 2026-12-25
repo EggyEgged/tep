@@ -124,6 +124,9 @@ impl Checker<'_> {
             .find_map(|s| s.guards.get(name).cloned())
     }
     pub(super) fn storage(&mut self, e: &Expr, allow_temp: bool) -> DResult<Storage> {
+        self.storage_mode(e, allow_temp, !allow_temp)
+    }
+    fn storage_mode(&mut self, e: &Expr, allow_temp: bool, write: bool) -> DResult<Storage> {
         let span = e.span;
         match &e.kind {
             ExprKind::Name(name) if self.guard_storage(name).is_some() => {
@@ -149,7 +152,7 @@ impl Checker<'_> {
                     .deref_in(self.world, span, self.unsafe_depth != 0)
             }
             ExprKind::Field(base, field) if !self.is_static_path(e) => {
-                let mut obj = self.storage(base, allow_temp)?.auto(span)?;
+                let mut obj = self.storage_mode(base, allow_temp, write)?.auto(span)?;
                 let index = if let Ty::Tuple(ts) = &obj.ty {
                     field.kind.parse().ok().filter(|i: &usize| *i < ts.len())
                 } else {
@@ -189,7 +192,20 @@ impl Checker<'_> {
                 Ok(obj)
             }
             ExprKind::Index(base, index) => {
-                let mut seq = self.storage(base, allow_temp)?.auto(span)?;
+                let mut seq = self.storage_mode(base, allow_temp, write)?.auto(span)?;
+                if seq.ty.sequence_item().is_none()
+                    && matches!(seq.ty, Ty::Adt(..) | Ty::Param(_))
+                    && !seq.ty.is_adt("String")
+                {
+                    let (interface, method) = if write {
+                        ("IndexMut", "index_mut")
+                    } else {
+                        ("Index", "index")
+                    };
+                    let key = self.resolve_method_for_ty(&seq.ty, method, Some(interface), span)?;
+                    let value = self.invoke(&key, Some(seq), &[(None, (**index).clone())], span)?;
+                    return Storage::temp(value, self.ty(value)).deref(span, false);
+                }
                 let Some(item) = seq.ty.sequence_item().cloned() else {
                     let mut err =
                         Diagnostic::new("E0301", span, format!("cannot index '{}'", seq.ty));
@@ -286,7 +302,7 @@ impl Checker<'_> {
                 span,
             ));
         }
-        let s = self.storage(x, true)?;
+        let s = self.storage_mode(x, true, m)?;
         self.borrow_storage(s, m, inner, span)
     }
     pub(super) fn trait_vtable(

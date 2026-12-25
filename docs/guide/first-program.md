@@ -126,3 +126,22 @@ The answer is `2`. Try passing an empty list with type `Vec[i32]`. The second br
 | Return the index of the first positive score | Use `0..values.len()` and return `Option[usize]` |
 
 Continue with the [report tool](report.md) for a complete multi-function example. The [ownership chapter](../reference/ownership.md) explains why a borrowed list can be used again.
+
+## Build a filtered list
+
+```tep
+fn readings(limit: i32 = 5) -> Vec[i32]:
+    return [n * n for n in 1..=limit if n % 2 == 0]
+
+fn main():
+    let squares = readings(limit=6)
+    if let [first, .., last] = &squares:
+        print(f"first {*first}, last {*last}")
+```
+
+The upper bound is inclusive. The loop visits 1 through 6, keeps even
+numbers and stores 4, 16 and 36 in a new vector. The pattern borrows the
+first and last entries when there are at least two. You should see
+`first 4, last 36`. Replace `readings(limit=6)` with `readings()` to use
+the default. Now the last entry is 16. Try the
+[measurement analysis](../../examples/metaprogramming/analysis.tep) next.

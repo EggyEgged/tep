@@ -5,17 +5,23 @@
   "patterns": [
     {"name": "comment.line.documentation.tep", "match": "##.*$"},
     {"name": "comment.line.number-sign.tep", "match": "#.*$"},
+    {"name": "string.quoted.triple.tep", "begin": "[fr]?\"\"\"", "end": "\"\"\""},
+    {"name": "string.quoted.raw.tep", "begin": "r\"", "end": "\"|$"},
+    {"name": "entity.name.function.macro.tep", "match": "\\b[A-Za-z_][A-Za-z_0-9]*!(?=\\s*\\()"},
     {"name": "string.quoted.double.tep", "begin": "f?\"", "end": "\"|$", "patterns": [
       {"name": "constant.character.escape.tep", "match": "\\\\(?:u\\{[0-9a-fA-F]+\\}|.)"}
     ]},
     {"name": "string.quoted.single.tep", "match": "'(?:\\\\u\\{[0-9a-fA-F]+\\}|\\\\.|[^'\\\\])'"},
     {"name": "entity.name.type.lifetime.tep", "match": "'[A-Za-z_][A-Za-z_0-9]*"},
+    {"name": "keyword.operator.range.tep", "match": "\\.\\.=?"},
+    {"name": "keyword.operator.option.tep", "match": "\\.\\?|\\?\\??"},
+    {"name": "entity.name.function.tep", "match": "(?<=\\bmacro )[A-Za-z_][A-Za-z_0-9]*"},
     {"name": "storage.modifier.tep", "match": "@[A-Za-z_][A-Za-z_0-9]*"},
     {"name": "entity.name.function.tep", "match": "(?<=\\bfn )[A-Za-z_][A-Za-z_0-9]*"},
     {"name": "constant.language.tep", "match": "\\b(true|false|None)\\b"},
     {"name": "constant.numeric.tep", "match": "\\b(0[xX][\\da-fA-F_]+|0b[01_]+|0o[0-7_]+|[0-9][\\d_]*(?:\\.[\\d_]+)?(?:[eE][+-]?[\\d_]+)?)\\b"},
     {"name": "storage.type.tep", "match": "\\b([iu](8|16|32|64|128|size)|bool|char|str|f32|f64|String|Vec|Box|Option|Result)\\b"},
-    {"name": "keyword.control.tep", "match": "\\b(and|as|break|case|const|continue|dyn|elif|else|enum|extern|fn|for|if|impl|import|in|let|match|move|mut|or|not|pass|pub|return|self|struct|test|trait|type|unsafe|var|while)\\b"},
+    {"name": "keyword.control.tep", "match": "\\b(and|as|async|await|macro|break|case|const|continue|dyn|elif|else|enum|extern|fn|for|if|impl|import|in|let|match|move|mut|or|not|pass|pub|return|self|struct|test|trait|type|unsafe|var|while)\\b"},
     {"name": "entity.name.type.tep", "match": "\\b[A-Z][A-Za-z_0-9]*\\b"}
   ]
 }

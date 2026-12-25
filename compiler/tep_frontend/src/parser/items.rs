@@ -11,6 +11,20 @@ impl Parser<'_> {
                 return Err(Diagnostic::new("E0103", name.span, "duplicate attribute"));
             }
             let value = match name.kind.as_str() {
+                "derive" => {
+                    self.require("(")?;
+                    let traits = self.comma_list(")", Self::name)?;
+                    if traits.is_empty() {
+                        return Err(Diagnostic::new("E0110", name.span, "empty derive list"));
+                    }
+                    Some(
+                        traits
+                            .into_iter()
+                            .map(|n| n.kind)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )
+                }
                 "repr" => {
                     self.require("(")?;
                     let value = self.name()?;
@@ -62,6 +76,13 @@ impl Parser<'_> {
             name = Name::new(format!("assert@{}", start.start), start);
             self.require("(")?;
             let condition = self.expr()?;
+            if self.eat(",") {
+                let msg = self.take(Kind::Text, "a constant assertion message")?;
+                attrs.push(Attribute {
+                    name: Name::new("assertion_message".into(), msg.span),
+                    value: Some(msg.value().to_owned()),
+                });
+            }
             self.require(")")?;
             let callee = Expr::new(ExprKind::Name("core.mem.assert".into()), start);
             let value = Expr::new(
@@ -70,7 +91,10 @@ impl Parser<'_> {
             );
             self.nl()?;
             ItemKind::Constant(Type::unit(start), value)
-        } else if context == Context::Module && self.look(1).raw != "fn" && self.eat("const") {
+        } else if matches!(context, Context::Module | Context::Impl)
+            && self.look(1).raw != "fn"
+            && self.eat("const")
+        {
             name = self.name()?;
             self.require(":")?;
             let ty = self.ty()?;
@@ -86,7 +110,11 @@ impl Parser<'_> {
                     self.require("=")?;
                     ItemKind::Alias(self.ty()?)
                 }
-                Context::Trait => ItemKind::Associated(None),
+                Context::Trait => ItemKind::Associated(if self.eat("=") {
+                    Some(self.ty()?)
+                } else {
+                    None
+                }),
                 Context::Impl => {
                     self.require("=")?;
                     ItemKind::Associated(Some(self.ty()?))
@@ -118,6 +146,31 @@ impl Parser<'_> {
             let mut fields = vec![];
             while !self.done() {
                 let doc = self.doc();
+                let mut rename = None;
+                let mut ignore = false;
+                while self.eat("@") {
+                    let attr = self.name()?;
+                    match attr.kind.as_str() {
+                        "rename" if rename.is_none() && !ignore => {
+                            self.require("(")?;
+                            rename = Some(
+                                self.take(Kind::Text, "a JSON member name")?
+                                    .value()
+                                    .to_string(),
+                            );
+                            self.require(")")?;
+                        }
+                        "ignore" if !ignore && rename.is_none() => ignore = true,
+                        _ => {
+                            return Err(Diagnostic::new(
+                                "E0110",
+                                attr.span,
+                                "expected one field attribute, @rename or @ignore",
+                            ));
+                        }
+                    }
+                    self.nl()?;
+                }
                 let public = self.eat("pub");
                 let name = self.name()?;
                 self.require(":")?;
@@ -128,8 +181,16 @@ impl Parser<'_> {
                 } else {
                     None
                 };
+                let default = if self.eat("=") {
+                    Some(self.expr()?)
+                } else {
+                    None
+                };
                 self.nl()?;
                 fields.push(Field {
+                    default,
+                    rename,
+                    ignore,
                     bits,
                     name,
                     ty,
@@ -240,7 +301,10 @@ impl Parser<'_> {
             params = self.params()?;
             self.require("(")?;
             let mut first = true;
+            let mut defaults = Vec::new();
+            let mut rest = false;
             let args = self.comma_list(")", |p| {
+                if rest { return Err(p.expected("the end of the typed rest parameter list")); }
                 let receiver = std::mem::take(&mut first) && context != Context::Module;
                 if receiver && (p.at("self") || p.at("&")) {
                     let start = p.span();
@@ -257,11 +321,30 @@ impl Parser<'_> {
                     if by_ref {
                         ty = Type::new(TypeKind::Ref(life, mutable, Box::new(ty)), p.since(start))
                     }
+                    defaults.push(None);
                     Ok((Name::new("self".into(), span), ty))
                 } else {
+                    rest = p.eat("..");
                     let name = p.name()?;
                     p.require(":")?;
-                    Ok((name, p.ty()?))
+                    let mut ty = p.ty()?;
+                    if rest {
+                        let span = ty.span;
+                        ty = Type::new(TypeKind::Path(vec![Name::new("Vec".into(),span)],vec![ty]),span);
+                    }
+                    let default = if !rest && p.eat("=") {
+                        Some(p.expr()?)
+                    } else {
+                        if !rest && defaults.iter().any(Option::is_some) {
+                            return Err(Diagnostic::new("E0103", name.span, "required parameters must precede defaults"));
+                        }
+                        None
+                    };
+                    if (rest || default.is_some()) && (context == Context::Trait || abi.is_some() || attrs.iter().any(|a|a.name.kind=="const")) {
+                        return Err(Diagnostic::unsupported(name.span,"defaults and typed rest parameters on trait, const or foreign signatures"));
+                    }
+                    defaults.push(default);
+                    Ok((name, ty))
                 }
             })?;
             let output = if self.eat("->") {
@@ -276,6 +359,8 @@ impl Parser<'_> {
                 Some(self.block()?)
             };
             ItemKind::Function(Function {
+                defaults,
+                rest,
                 args,
                 output,
                 body,
@@ -286,8 +371,12 @@ impl Parser<'_> {
         };
         for attr in &attrs {
             let ok = match attr.name.kind.as_str() {
+                "derive" => matches!(&kind, ItemKind::Struct(_) | ItemKind::Enum(_)),
                 "cfg" | "cfg_not" => context == Context::Module,
-                "const" => matches!(&kind, ItemKind::Function(_)) && params.is_empty(),
+                "const" => {
+                    matches!(&kind, ItemKind::Function(_)) && params.iter().all(|p| p.constant)
+                }
+                "assertion_message" => matches!(&kind, ItemKind::Constant(..)),
                 "opaque" => matches!(&kind,ItemKind::Struct(fields) if fields.is_empty()),
                 "union" | "packed" | "align" => matches!(kind, ItemKind::Struct(_)),
                 "repr" if attr.value.as_deref() == Some("C") => matches!(kind, ItemKind::Struct(_)),
@@ -322,11 +411,17 @@ impl Parser<'_> {
                 ));
             }
         }
-        if !matches!(kind, ItemKind::Alias(_)) && params.iter().any(|p| p.constant) {
+        if params.iter().any(|p| p.constant)
+            && !(context == Context::Module
+                && (matches!(
+                    kind,
+                    ItemKind::Alias(_) | ItemKind::Struct(_) | ItemKind::Enum(_)
+                ) || matches!(&kind, ItemKind::Function(f) if f.abi.is_none())))
+        {
             return Err(Diagnostic::new(
                 "E0103",
                 start,
-                "const parameters require a type alias",
+                "const parameters require a module function, record, enum or type alias",
             ));
         }
         Ok(Item {

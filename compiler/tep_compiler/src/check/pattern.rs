@@ -1,6 +1,6 @@
 use super::place::Storage;
 use super::*;
-use crate::coverage::Shape;
+use crate::coverage::{Domain, Shape};
 
 fn product(columns: Vec<Vec<Shape>>, span: Span) -> DResult<Vec<Vec<Shape>>> {
     let mut rows = vec![vec![]];
@@ -31,6 +31,54 @@ impl Checker<'_> {
         Ok(match &p.kind {
             PatKind::Wild => vec![Shape::Any],
             PatKind::Bind(n) => vec![Shape::Bind(Name::new(n.clone(), span))],
+            PatKind::Range(a, b, inclusive) => {
+                let ty = self.inf.defaulted(t);
+                self.inf.unify(t, &ty, span)?;
+                let domain = match ty {
+                    Ty::Char => Domain::Char,
+                    Ty::Int(i) => Domain::Int(i, self.world.config.pointer_width),
+                    _ => return Err(error()),
+                };
+                let lo = domain.key(a, span)?;
+                let hi = domain.key(b, span)?;
+                if lo > hi || (!inclusive && lo == hi) {
+                    return Err(Diagnostic::new("E0301", span, "empty range pattern"));
+                }
+                vec![Shape::Range(domain, lo, hi - u128::from(!inclusive))]
+            }
+            PatKind::Sequence(ps, rest) => {
+                let Some(item) = t.sequence_item() else {
+                    return Err(error());
+                };
+                if ps.len() > 32 {
+                    return Err(Diagnostic::unsupported(
+                        span,
+                        "more than 32 explicit elements in a sequence pattern",
+                    ));
+                }
+                if let Ty::Array(_, n) = t
+                    && (*n < ps.len() || rest.is_none() && *n != ps.len())
+                {
+                    return Err(Diagnostic::new(
+                        "E0301",
+                        span,
+                        format!("pattern cannot match an array of length {n}"),
+                    ));
+                }
+                let columns = ps
+                    .iter()
+                    .map(|p| self.patterns(p, item))
+                    .collect::<DResult<_>>()?;
+                product(columns, span)?
+                    .into_iter()
+                    .map(|xs| Shape::Sequence(xs, *rest))
+                    .collect()
+            }
+            PatKind::At(name, sub) => self
+                .patterns(sub, t)?
+                .into_iter()
+                .map(|q| Shape::At(name.clone(), Box::new(q)))
+                .collect(),
             PatKind::Lit(v) => {
                 let literal = match v {
                     Literal::Int(raw) => {
@@ -170,6 +218,15 @@ impl Checker<'_> {
         bindings: &mut BTreeMap<String, Ty>,
     ) -> DResult<()> {
         match shape {
+            Shape::At(n, sub) => {
+                self.bindings(&Shape::Bind(n.clone()), ty, bindings)?;
+                self.bindings(sub, ty, bindings)?;
+            }
+            Shape::Sequence(xs, _) => {
+                for p in xs {
+                    self.bindings(p, ty.sequence_item().unwrap(), bindings)?;
+                }
+            }
             Shape::Bind(n) => {
                 if bindings.insert(n.kind.clone(), ty.clone()).is_some() {
                     return Err(Diagnostic::new(

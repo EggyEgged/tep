@@ -174,6 +174,7 @@ impl Document {
                         }
                         None => format!("impl {target_name}"),
                     };
+                    let label = i.attr("__derived").unwrap_or(&label);
                     let children: Vec<_> = members
                         .iter()
                         .map(|m| {
@@ -203,7 +204,7 @@ impl Document {
                                 children.push(json!({
                                     "name": f.name.kind,
                                     "kind": 8,
-                                    "detail": &self.src.text[f.ty.span.start..f.ty.span.end],
+                                    "detail": &self.src.text[f.ty.span.start..f.default.as_ref().map_or(f.ty.span.end,|e|e.span.end).max(f.ty.span.start)],
                                     "range": self.range(f.name.span.join(f.ty.span)),
                                     "selectionRange": self.range(f.name.span),
                                 }));
@@ -314,6 +315,11 @@ impl Document {
                     && let Some(at) = self.src.offset(line as usize, character as usize)
                 {
                     results.extend(cu.local_completions(file, at));
+                }
+                for pair in self.tokens.windows(2) {
+                    if pair[0].raw == "macro" && pair[1].kind == Kind::Name {
+                        results.push(json!({"label":format!("{}!",pair[1].raw),"kind":3,"detail":self.src.line_text(self.src.line(pair[0].span.start)).trim()}));
+                    }
                 }
                 results.extend(lexer::KEYWORDS.iter().map(|k| json!({"label":k,"kind":14})));
                 return Ok(Value::Array(results));

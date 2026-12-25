@@ -299,10 +299,24 @@ impl Emitter<'_> {
                 self.declare(format!("double @{symbol}({types})"));
                 return Ok(self.reg(format!("call double @{symbol}({params})")));
             }
-            Builtin::Print(stderr) => self.print(body.ty(args[0]), &value, *stderr, None)?,
-            Builtin::FormatAppend => {
+            Builtin::Print(stderr) => {
+                self.print(body.ty(args[0]), &value, *stderr, None, Default::default())?
+            }
+            Builtin::FormatAppend(spec) => {
                 let arg = self.load(body, args[1]);
-                self.print(body.ty(args[1]), &arg, false, Some(&value))?
+                let start = (spec.width > 0).then(|| {
+                    let slot = self.reg(format!(
+                        "getelementptr {{ ptr, {word}, {word} }}, ptr {value}, i32 0, i32 1"
+                    ));
+                    self.reg(format!("load {word}, ptr {slot}"))
+                });
+                self.print(body.ty(args[1]), &arg, false, Some(&value), *spec)?;
+                if let Some(start) = start {
+                    self.declare(format!(
+                        "void @tep_rt_fmt_pad(ptr, {word}, {int_arg}, {int_arg})"
+                    ));
+                    self.line(format!("  call void @tep_rt_fmt_pad(ptr {value}, {word} {start}, {int_arg} {}, {int_arg} {})",spec.width,spec.align));
+                }
             }
             Builtin::Swap | Builtin::Replace => {
                 let Ty::Ref(_, inner) = body.ty(args[0]) else {
@@ -575,7 +589,14 @@ impl Emitter<'_> {
         }
         Ok("zeroinitializer".into())
     }
-    fn print(&mut self, t: &Ty, x: &str, stderr: bool, buffer: Option<&str>) -> Result<()> {
+    fn print(
+        &mut self,
+        t: &Ty,
+        x: &str,
+        stderr: bool,
+        buffer: Option<&str>,
+        spec: tep_frontend::ast::FormatSpec,
+    ) -> Result<()> {
         let int_arg = self.runtime_arg("i32");
         let word = self.word();
         let (prefix, head, sink) = if let Some(buffer) = buffer {
@@ -591,7 +612,7 @@ impl Emitter<'_> {
         match t {
             Ty::Ref(_, inner) if inner.sized() => {
                 let value = self.reg(format!("load {}, ptr {x}", self.ty(inner)));
-                self.print(inner, &value, stderr, buffer)?;
+                self.print(inner, &value, stderr, buffer, spec)?;
             }
             Ty::Adt(name, _) if name == "IoError" => {
                 self.declare(format!("void @{prefix}_io_error({head}, {int_arg})"));
@@ -618,6 +639,13 @@ impl Emitter<'_> {
                 let low = self.reg(format!("trunc i128 {magnitude} to i64"));
                 let high = self.reg(format!("lshr i128 {magnitude}, 64"));
                 let high = self.reg(format!("trunc i128 {high} to i64"));
+                if spec.base != 0 {
+                    self.declare(format!(
+                        "void @tep_rt_fmt_radix(ptr, i64, i64, {int_arg}, {int_arg})"
+                    ));
+                    self.line(format!("  call void @tep_rt_fmt_radix({sink}, i64 {low}, i64 {high}, {int_arg} {neg}, {int_arg} {})",spec.base));
+                    return Ok(());
+                }
                 self.declare(format!("void @{prefix}_int({head}, i64, i64, {int_arg})"));
                 self.line(format!(
                     "  call void @{prefix}_int({sink}, i64 {low}, i64 {high}, {int_arg} {neg})"
@@ -630,6 +658,13 @@ impl Emitter<'_> {
                 } else {
                     x.to_string()
                 };
+                if let Some(n) = spec.precision {
+                    self.declare(format!("void @tep_rt_fmt_fixed(ptr, double, {int_arg})"));
+                    self.line(format!(
+                        "  call void @tep_rt_fmt_fixed({sink}, double {v}, {int_arg} {n})"
+                    ));
+                    return Ok(());
+                }
                 self.declare(format!("void @{prefix}_float({head}, double, {int_arg})"));
                 self.line(format!(
                     "  call void @{prefix}_float({sink}, double {v}, {int_arg} {single})"

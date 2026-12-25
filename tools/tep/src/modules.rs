@@ -63,6 +63,9 @@ fn remap_item(item: &mut Item, file: FileId) {
             for f in fields {
                 f.name.span.file = file;
                 remap_ty(&mut f.ty, file);
+                if let Some(e) = &mut f.default {
+                    remap_expr(e, file);
+                }
             }
         }
         ItemKind::Enum(variants) => {
@@ -77,6 +80,9 @@ fn remap_item(item: &mut Item, file: FileId) {
             for (n, t) in &mut func.args {
                 n.span.file = file;
                 remap_ty(t, file);
+            }
+            for default in func.defaults.iter_mut().flatten() {
+                remap_expr(default, file);
             }
             remap_ty(&mut func.output, file);
             if let Some(body) = &mut func.body {
@@ -218,12 +224,16 @@ fn remap_pat(pat: &mut Pattern, file: FileId) {
                 remap_pat(p, file);
             }
         }
-        PatKind::Tuple(ps) | PatKind::Or(ps) => {
+        PatKind::Sequence(ps, _) | PatKind::Tuple(ps) | PatKind::Or(ps) => {
             for p in ps {
                 remap_pat(p, file);
             }
         }
-        PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_) => {}
+        PatKind::At(n, p) => {
+            n.span.file = file;
+            remap_pat(p, file);
+        }
+        PatKind::Range(..) | PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_) => {}
     }
 }
 fn remap_expr(expr: &mut Expr, file: FileId) {
@@ -233,6 +243,10 @@ fn remap_expr(expr: &mut Expr, file: FileId) {
             for x in xs {
                 remap_expr(x, file);
             }
+        }
+        ExprKind::Repeat(x, n) => {
+            n.span.file = file;
+            remap_expr(x, file);
         }
         ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::Await(x) => remap_expr(x, file),
         ExprKind::Match(subj, cases) => {
@@ -247,7 +261,7 @@ fn remap_expr(expr: &mut Expr, file: FileId) {
         }
         ExprKind::Format(items) => {
             for item in items {
-                if let FormatItem::Expr(e) = item {
+                if let FormatItem::Expr(e, _) = item {
                     remap_expr(e, file);
                 }
             }
@@ -549,11 +563,14 @@ impl Loader<'_> {
                             | "core.arch"
                             | "core.arch.x86_64"
                             | "core.bytes"
+                            | "core.comptime"
+                            | "core.reflect"
                             | "core.simd"
                     ) =>
                 {
                     let module = dotted(path);
                     let source = match module.as_str() {
+                        "core.reflect" => Some(include_str!("../../../library/core/reflect.tep")),
                         "core.simd" => Some(include_str!("../../../library/core/simd.tep")),
                         "std.fs" => Some(include_str!("../../../library/std/fs.tep")),
                         "std.io" => Some(include_str!("../../../library/std/io.tep")),
@@ -804,6 +821,8 @@ impl Loader<'_> {
                     self.unit.tests.push((label, key.clone()));
                     item.name.kind = key;
                     item.kind = ItemKind::Function(Function {
+                        defaults: vec![],
+                        rest: false,
                         args: vec![],
                         output: Type::unit(span),
                         body: Some(body.clone()),

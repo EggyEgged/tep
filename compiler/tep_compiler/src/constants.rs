@@ -1,6 +1,7 @@
 //! Bounded, effect-free evaluation. Operations reuse the oracle's target-width rules.
 use crate::{World, eval, mir::Constant, types::*};
 mod function;
+mod reflect;
 use tep_frontend::{DResult, Diagnostic, Span, ast::*};
 
 #[derive(Clone, Debug)]
@@ -21,24 +22,102 @@ impl World {
         span: Span,
         stack: &mut Vec<String>,
     ) -> DResult<(Ty, Value)> {
-        let mut context = Evaluator {
+        self.evaluator(stack).named(name, span)
+    }
+    fn evaluator<'a>(&'a self, stack: &'a mut Vec<String>) -> Evaluator<'a> {
+        Evaluator {
             world: self,
             stack,
+            params: Substitution::new(),
             budget: 65_536,
             locals: vec![],
             depth: 0,
-        };
-        context.named(name, span)
+        }
+    }
+    pub(crate) fn comptime_text(
+        &self,
+        method: &str,
+        args: &[(Option<Name>, Expr)],
+        span: Span,
+        stack: &mut Vec<String>,
+    ) -> DResult<(Ty, Value)> {
+        self.evaluator(stack).text_op(method, args, span)
     }
 }
 struct Evaluator<'a> {
     world: &'a World,
     stack: &'a mut Vec<String>,
+    params: Substitution,
     budget: usize,
     locals: Vec<function::Binding>,
     depth: usize,
 }
 impl Evaluator<'_> {
+    fn charge(&mut self, cost: usize, span: Span) -> DResult<()> {
+        self.budget = self.budget.checked_sub(cost).ok_or_else(|| {
+            Diagnostic::new(
+                "E0301",
+                span,
+                "constant evaluation memory or execution limit exceeded",
+            )
+        })?;
+        Ok(())
+    }
+    fn text_op(
+        &mut self,
+        method: &str,
+        args: &[(Option<Name>, Expr)],
+        span: Span,
+    ) -> DResult<(Ty, Value)> {
+        let error = |msg: &str| Diagnostic::new("E0301", span, msg);
+        if !matches!(method, "upper" | "lower" | "concat") {
+            return Err(error(&format!(
+                "unknown core.comptime operation '{method}'"
+            )));
+        }
+        if args.is_empty()
+            || (method != "concat" && args.len() != 1)
+            || args.iter().any(|(n, _)| n.is_some())
+        {
+            return Err(error(
+                "expected positional text arguments (one for upper or lower)",
+            ));
+        }
+        let mut result = String::new();
+        for (_, expr) in args {
+            if !matches!(expr.kind, ExprKind::Lit(Literal::Text(_)))
+                && expr.path().is_none_or(|n| {
+                    self.binding(&n).is_some()
+                        || !matches!(
+                            self.world
+                                .items
+                                .get(&self.world.canonical(&n, expr.span))
+                                .map(|it| &it.kind),
+                            Some(ItemKind::Constant(..))
+                        )
+                })
+            {
+                return Err(Diagnostic::new(
+                    "E0301",
+                    expr.span,
+                    "expected a text literal or module constant",
+                ));
+            }
+            let (_, Value::Scalar(Constant::Text(t))) = self.expression(expr, Some(&Ty::text()))?
+            else {
+                return Err(error("expected text"));
+            };
+            self.charge(t.len(), span)?;
+            result.push_str(&t);
+        }
+        if method == "upper" {
+            result.make_ascii_uppercase()
+        }
+        if method == "lower" {
+            result.make_ascii_lowercase()
+        }
+        Ok((Ty::text(), Value::Scalar(Constant::Text(result))))
+    }
     fn named(&mut self, name: &str, span: Span) -> DResult<(Ty, Value)> {
         let Some(Item {
             kind: ItemKind::Constant(annotation, e),
@@ -51,6 +130,11 @@ impl Evaluator<'_> {
                 format!("unknown constant '{name}'"),
             ));
         };
+        let item = &self.world.items[name];
+        if !item.public && item.span.file != span.file {
+            return Err(Diagnostic::new("E0210", span, "constant is private")
+                .label(item.name.span, "declared here"));
+        }
         if self.stack.len() >= 48 || self.stack.iter().any(|s| s == name) {
             return Err(Diagnostic::new(
                 "E0301",
@@ -65,7 +149,16 @@ impl Evaluator<'_> {
         self.world.ensure_sized(&ty, annotation.span)?;
         // Named constants never capture an evaluating function's bindings.
         let locals = std::mem::take(&mut self.locals);
-        let (_, value) = self.expression(e, Some(&ty))?;
+        let params = std::mem::take(&mut self.params);
+        let (_, value) = self.expression(e, Some(&ty)).map_err(|mut error| {
+            if error.message == "compile-time assertion failed"
+                && let Some(msg) = self.world.items[name].attr("assertion_message")
+            {
+                error.message.push_str(&format!(": {msg}"));
+            }
+            error
+        })?;
+        self.params = params;
         self.locals = locals;
         self.stack.pop();
         Ok((ty, value))
@@ -123,7 +216,10 @@ impl Evaluator<'_> {
                 }
                 Literal::Char(c) => (Ty::Char, Value::Scalar(Constant::Char(*c))),
                 Literal::Bool(b) => (Ty::Bool, Value::Scalar(Constant::Bool(*b))),
-                Literal::Text(s) => (Ty::text(), Value::Scalar(Constant::Text(s.clone()))),
+                Literal::Text(s) => {
+                    self.charge(s.len(), span)?;
+                    (Ty::text(), Value::Scalar(Constant::Text(s.clone())))
+                }
             },
             ExprKind::Name(name) if self.binding(name).is_some() => {
                 let local = &self.locals[self.binding(name).unwrap()];
@@ -133,7 +229,13 @@ impl Evaluator<'_> {
                     .ok_or_else(|| error("constant evaluation limit exceeded"))?;
                 (local.ty.clone(), local.value.clone())
             }
-            ExprKind::Name(name) => self.named(&self.world.canonical(name, span), span)?,
+            ExprKind::Name(name) => {
+                if let Some(Ty::Const(n)) = self.params.get(&format!("#{name}")) {
+                    (Ty::USIZE, Value::Scalar(Constant::Int(*n as u128)))
+                } else {
+                    self.named(&self.world.canonical(name, span), span)?
+                }
+            }
             ExprKind::Field(base, field) => {
                 if let Some(Ty::Int(i)) = base.path().as_deref().and_then(Ty::primitive)
                     && matches!(field.kind.as_str(), "MIN" | "MAX")
@@ -216,6 +318,24 @@ impl Evaluator<'_> {
                 let result =
                     eval::binary(&ty, ptr, op, &scalar(left)?, &scalar(right)?).map_err(error)?;
                 (if cmp { Ty::Bool } else { ty }, Value::Scalar(result))
+            }
+            ExprKind::Repeat(item, count) => {
+                let Ty::Const(n) = self
+                    .world
+                    .length_argument(count, &self.params, self.stack)?
+                else {
+                    return Err(error("expected a concrete array length"));
+                };
+                let expected = match want {
+                    Some(Ty::Array(t, _)) => Some(t.as_ref()),
+                    _ => None,
+                };
+                let (ty, value) = self.expression(item, expected)?;
+                if n > 1 && !self.world.copy(&ty) {
+                    return Err(error("array repetition requires a Copy element"));
+                }
+                self.charge(value.cost().saturating_mul(n), span)?;
+                (Ty::Array(Box::new(ty), n), Value::Fields(vec![value; n]))
             }
             ExprKind::Tuple(items) | ExprKind::List(items) => {
                 let mut values = vec![];
