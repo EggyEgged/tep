@@ -1,0 +1,26 @@
+import core.ptr
+
+extern "C" fn observe(data: *const u8, len: usize)
+
+fn expose(values: &[usize]):
+    unsafe:
+        let data: *const u8 = ptr.cast(values.as_ptr())
+        observe(data, values.len() * size_of(usize))
+
+@export("construction")
+pub extern "C" fn construction(which: usize, n: usize, seed: usize) -> usize:
+    var total: usize = 0
+    if which == 0:
+        for i in 0..n:
+            let record: Vec[usize] = [i, seed, i + seed, i ^ seed, 7, 11, 13, 17]
+            expose(&record)
+            total += record[i % 8]
+        return total
+    let parts: [&str; 3] = ["é", "record", "λ,🐍,水"]
+    for i in 0..n:
+        let copy = String.from(parts[(i + seed) % 3])
+        let bytes = copy.as_str().bytes()
+        unsafe:
+            observe(bytes.as_ptr(), bytes.len())
+        total += usize.from(bytes[0]) + bytes.len()
+    return total

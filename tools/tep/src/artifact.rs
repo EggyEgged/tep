@@ -11,6 +11,11 @@ use std::{
 /// An opaque driver or a custom search path may select untracked inputs.
 pub fn can_reuse(common: &super::Common, kind: tep_llvm::Artifact) -> bool {
     use tep_llvm::Artifact;
+    // CPU features, external profile bytes, LLVM linker and local runtime
+    // headers are outside the trusted installation snapshot.
+    if common.optimizations.external_inputs() {
+        return false;
+    }
     let linked = matches!(
         kind,
         Artifact::Executable | Artifact::Shared | Artifact::Static

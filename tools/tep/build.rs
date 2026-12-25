@@ -4,6 +4,8 @@ use std::{env, fs, path::Path};
 
 #[path = "src/installation.rs"]
 mod installation;
+#[path = "src/link_plan.rs"]
+mod link_plan;
 
 fn input(hash: &mut blake3::Hasher, path: &Path) {
     if path.is_dir() {
@@ -23,15 +25,19 @@ fn input(hash: &mut blake3::Hasher, path: &Path) {
 }
 
 fn main() {
-    let tools = native_inputs().unwrap_or_default().join("\n");
+    let out = env::var_os("OUT_DIR").unwrap();
+    let mut inputs = native_inputs().unwrap_or_default();
+    let plan = link_plan::discover(Path::new(&out), &mut inputs).unwrap_or_default();
+    let tools = inputs.join("\n");
     let id = installation::system_snapshot(&tools)
         .map(|h| h.to_hex().to_string())
         .unwrap_or_default();
     println!("cargo:rerun-if-env-changed=TEP_CLANG");
     println!("cargo:rustc-env=TEP_SYSTEM_SNAPSHOT={id}");
-    let out = env::var_os("OUT_DIR").unwrap();
+    fs::write(Path::new(&out).join("link-plan.txt"), &plan).unwrap();
     fs::write(Path::new(&out).join("native.txt"), tools).unwrap();
     let mut hash = blake3::Hasher::new();
+    hash.update(plan.as_bytes());
     for name in [
         "src",
         "build.rs",

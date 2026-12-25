@@ -1,0 +1,25 @@
+import core.slice
+
+fn sum(values: &[i32], initial: i64) -> i64:
+    var total = initial
+    for i in 0..values.len():
+        total += i64.from(values[i])
+    return total
+
+# The harness supplies a nonnull, aligned and initialized read-only region.
+@export("wide_sum")
+pub unsafe extern "C" fn wide_sum(data: *const i32, n: usize, initial: i64) -> i64:
+    unsafe:
+        let view: &[i32] = slice.from_raw_parts(data, n)
+        return sum(view, initial)
+
+# The views can overlap. Neither is mutated.
+@export("ordered_dot")
+pub unsafe extern "C" fn ordered_dot(a: *const f64, b: *const f64, n: usize) -> f64:
+    unsafe:
+        let x: &[f64] = slice.from_raw_parts(a, n)
+        let y: &[f64] = slice.from_raw_parts(b, n)
+        var sum = 0.0
+        for i in 0..n:
+            sum += x[i] * y[i]
+        return sum

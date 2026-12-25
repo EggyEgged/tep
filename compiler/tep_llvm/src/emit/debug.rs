@@ -28,7 +28,7 @@ fn quote(text: &str) -> String {
 }
 
 impl<'a> DebugInfo<'a> {
-    pub(super) fn new(world: &'a World, sources: &'a Sources) -> Self {
+    pub(super) fn new(world: &'a World, sources: &'a Sources, optimized: bool) -> Self {
         let mut info = Self {
             world,
             sources,
@@ -42,7 +42,7 @@ impl<'a> DebugInfo<'a> {
         info.file(0);
         // Use C expressions in debuggers until tep gets a DW_LANG code.
         info.node(format!(
-            r#"distinct !DICompileUnit(language: DW_LANG_C11, file: !0, producer: "tep {}", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, nameTableKind: None)"#,
+            r#"distinct !DICompileUnit(language: DW_LANG_C11, file: !0, producer: "tep {}", isOptimized: {optimized}, runtimeVersion: 0, emissionKind: FullDebug, nameTableKind: None)"#,
             env!("CARGO_PKG_VERSION")
         ));
         info.node(r#"!{i32 2, !"Dwarf Version", i32 4}"#.into());
@@ -314,10 +314,14 @@ impl Emitter<'_> {
     }
 
     pub(super) fn debug_location(&mut self, inst: &Instruction) {
-        if let Some(info) = &mut self.debug
-            && matches!(inst.kind, Op::Set(..) | Op::Bounds(..))
-        {
-            let location = info.location(inst.span);
+        if matches!(inst.kind, Op::Set(..) | Op::Bounds(..)) {
+            self.debug_span(inst.span);
+        }
+    }
+
+    pub(super) fn debug_span(&mut self, span: Span) {
+        if let Some(info) = &mut self.debug {
+            let location = info.location(span);
             info.marks.push((self.code.len(), location));
         }
     }

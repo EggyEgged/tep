@@ -1,6 +1,6 @@
 # tep implementation status
 
-**2026-12-25 UTC · 0.9.0-dev.2 · edition 1 · compiler performance and incremental builds**
+**2026-12-25 UTC · 0.9.0-dev.3 · edition 1 · native execution**
 
 This is a development checkpoint — **not** a stable release. The language,
 bundled interfaces, and private ABI can still change, and no independent
@@ -14,7 +14,35 @@ longer-term designs. Commit `eb84842` is the 0.3.0-dev.2 baseline,
 
 ## 0.9 performance checkpoint
 
-The workspace reports `0.9.0-dev.2`. The implementation started at dev.1
+The workspace reports `0.9.0-dev.3`. The starting dev.2 working tree
+and driver were preserved before editing. The Rust compiler, LLVM
+backend, ownership model, edition and library layers remain in place.
+
+[Native study](docs/performance/DEV3.md) · [Runtime dashboard](benchmarks/v09/reports/linux-x64-dev3/index.html) · [Reproduction](benchmarks/v09/dev3/README.md) · [Roadmap](docs/performance/OPTIMIZATION_PLAN.md)
+
+- The compiler emits a guarded version of eligible range loops. It can
+  check a widened integer reduction against the entire prefix budget and
+  let LLVM vectorize the proven path.
+- Direct vector construction and removal reduce runtime calls. Local
+  headers can stay in registers and growth keeps the allocator contract.
+- CPU tuning, LTO and PGO are explicit [release options](docs/performance/MODES.md).
+  Linux development links can avoid repeated Clang driver startup.
+- On the measured x86-64 host, 211 of 516 comparisons improved against
+  dev.2, 22 regressed and 283 were unresolved. The fastest GCC, Clang
+  or Rust control lost 31, led 385 and had 100 unresolved comparisons.
+  The first unchanged build slowed by 108 µs. The fresh file build met
+  40 ms while a private edit took 36.53 ms against a 30 ms budget.
+- [Validation](docs/performance/DEV3.md#validation) passed 289 workspace
+  tests in each profile, 17 target object checks and the four emulated
+  Linux guests. Windows and macOS compilers were cross-built on Linux.
+- The next work includes allocation per yield, address-sensitive branches,
+  scalar parsing and the remaining private-edit build budget. Physical
+  cross-target performance and native installation on macOS and Windows
+  still need independent measurements.
+
+### Previous compiler checkpoint
+
+The dev.2 implementation started at dev.1
 `dc2dc0ab5a8f0ffa6a28225b235168853105e698`. The original 0.8 and dev.1
 measurements remain available. Edition 1, the Rust compiler, the native
 LLVM backend, core/alloc/std and the 17 target descriptions are retained.

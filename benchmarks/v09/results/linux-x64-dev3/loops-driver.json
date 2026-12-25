@@ -1,0 +1,23 @@
+{
+  "seed": 90317,
+  "cases": 495,
+  "outcomes": {
+    "success": 252,
+    "integer overflow": 78,
+    "allocation failed": 95,
+    "shift count out of range": 26,
+    "division by zero": 7,
+    "index out of bounds": 37
+  },
+  "versioned_loops": 11,
+  "bulk_copy": {
+    "cases": 288,
+    "outcomes": {
+      "success": 144,
+      "allocation failed": 144
+    },
+    "sites": 1
+  },
+  "candidate": "83adde7a0e6b0e7b5cdc0996b0661bf40043a7e56d90b842d4b4af42a1f0608d",
+  "baseline": "f0fcd0e01d5eb7029f38ccfa93c6c6c23fc685b9cd65af4bacb6e590a54f39e8"
+}

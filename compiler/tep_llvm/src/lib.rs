@@ -1,7 +1,9 @@
 //! Native emission from checked MIR. Clang consumes LLVM IR directly.
 mod emit;
 use anyhow::{Context, Result, bail};
-pub use emit::{emit_entry, llvm_ir, llvm_ir_for, llvm_ir_with_debug};
+pub use emit::{
+    EmitOptions, emit_entry, llvm_ir, llvm_ir_for, llvm_ir_with_debug, llvm_ir_with_options,
+};
 use std::{env, fs, path::Path, process::Command};
 
 pub const HOST: &str = env!("TEP_HOST");
@@ -63,4 +65,4 @@ pub fn compile_linked(
 }
 
 mod toolchain;
-pub use toolchain::{Image, Link, RUNTIME, Toolchain, find};
+pub use toolchain::{Codegen, Image, Link, Lto, Pgo, RUNTIME, Toolchain, find};

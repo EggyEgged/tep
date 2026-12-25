@@ -1,12 +1,20 @@
 use super::*;
 impl Emitter<'_> {
     pub(super) fn copy_bytes(&mut self, dst: &str, src: &str, bytes: &str) {
+        self.memory_intrinsic("memcpy.p0.p0", "ptr", dst, src, bytes)
+    }
+
+    pub(super) fn move_bytes(&mut self, dst: &str, src: &str, bytes: &str) {
+        self.memory_intrinsic("memmove.p0.p0", "ptr", dst, src, bytes)
+    }
+
+    fn memory_intrinsic(&mut self, op: &str, arg: &str, dst: &str, src: &str, bytes: &str) {
         let word = self.word();
         self.declare(format!(
-            "void @llvm.memcpy.p0.p0.{word}(ptr, ptr, {word}, i1 immarg)"
+            "void @llvm.{op}.{word}(ptr, {arg}, {word}, i1 immarg)"
         ));
         self.line(format!(
-            "  call void @llvm.memcpy.p0.p0.{word}(ptr {dst}, ptr {src}, {word} {bytes}, i1 false)"
+            "  call void @llvm.{op}.{word}(ptr {dst}, {arg} {src}, {word} {bytes}, i1 false)"
         ));
     }
 
@@ -204,20 +212,8 @@ different:
                 ));
             }
             Copy => self.copy_bytes(&vals[0], &vals[1], &vals[2]),
-            Move | Fill => {
-                let (intrinsic, src) = if matches!(op, Move) {
-                    ("memmove.p0.p0", "ptr")
-                } else {
-                    ("memset.p0", "i8")
-                };
-                self.declare(format!(
-                    "void @llvm.{intrinsic}.{word}(ptr, {src}, {word}, i1)"
-                ));
-                self.line(format!(
-                    "  call void @llvm.{intrinsic}.{word}(ptr {}, {src} {}, {word} {}, i1 false)",
-                    vals[0], vals[1], vals[2]
-                ));
-            }
+            Move => self.move_bytes(&vals[0], &vals[1], &vals[2]),
+            Fill => self.memory_intrinsic("memset.p0", "i8", &vals[0], &vals[1], &vals[2]),
         }
         "zeroinitializer".into()
     }

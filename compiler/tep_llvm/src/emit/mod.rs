@@ -10,6 +10,7 @@ mod data;
 mod debug;
 mod ffi;
 mod par;
+mod ranges;
 mod runtime;
 mod sync;
 mod systems;
@@ -20,6 +21,14 @@ use std::fmt::Write;
 use tep_compiler::{mir::*, types::*};
 use tep_frontend::{Sources, Span};
 
+/// Debug metadata and release transformations are independent. Host
+/// release builds retain source locations on the optimized path.
+#[derive(Clone, Copy)]
+pub struct EmitOptions {
+    pub debug: bool,
+    pub optimize: bool,
+}
+
 pub fn llvm_ir(program: &Program, sources: &Sources) -> Result<String> {
     emit_entry(
         program,
@@ -28,7 +37,17 @@ pub fn llvm_ir(program: &Program, sources: &Sources) -> Result<String> {
     )
 }
 pub fn emit_entry(program: &Program, sources: &Sources, entry: Option<&str>) -> Result<String> {
-    emit_target(program, sources, entry, None, None, false)
+    emit_target(
+        program,
+        sources,
+        entry,
+        None,
+        None,
+        EmitOptions {
+            debug: false,
+            optimize: true,
+        },
+    )
 }
 pub fn llvm_ir_for(
     program: &Program,
@@ -45,13 +64,31 @@ pub fn llvm_ir_with_debug(
     panic: Option<&str>,
     debug: bool,
 ) -> Result<String> {
+    llvm_ir_with_options(
+        program,
+        sources,
+        cpu,
+        panic,
+        EmitOptions {
+            debug,
+            optimize: !debug,
+        },
+    )
+}
+pub fn llvm_ir_with_options(
+    program: &Program,
+    sources: &Sources,
+    cpu: Option<&str>,
+    panic: Option<&str>,
+    options: EmitOptions,
+) -> Result<String> {
     emit_target(
         program,
         sources,
         program.world.config.executable.then_some("main"),
         cpu,
         panic,
-        debug,
+        options,
     )
 }
 fn emit_target(
@@ -60,7 +97,7 @@ fn emit_target(
     entry: Option<&str>,
     cpu: Option<&str>,
     panic: Option<&str>,
-    debug: bool,
+    options: EmitOptions,
 ) -> Result<String> {
     let _phase = tep_frontend::profile::scope("llvm_ir");
     let target = program.world.config.target;
@@ -100,8 +137,9 @@ fn emit_target(
         attributes.push_str(&format!(r#" "target-features"="{}""#, features.join(",")));
     }
     let mut emitter = Emitter {
-        debug: (debug && !sources.0.is_empty())
-            .then(|| debug::DebugInfo::new(&program.world, sources)),
+        optimize: options.optimize,
+        debug: (options.debug && !sources.0.is_empty())
+            .then(|| debug::DebugInfo::new(&program.world, sources, options.optimize)),
         attributes,
         program,
         sources,
@@ -109,6 +147,7 @@ fn emit_target(
         decls: BTreeSet::new(),
         code: String::new(),
         scratch: String::new(),
+        local_buffers: BTreeSet::new(),
         next: 0,
         drops: BTreeMap::new(),
     };
@@ -220,6 +259,7 @@ fn emit_target(
 }
 
 struct Emitter<'a> {
+    optimize: bool,
     debug: Option<debug::DebugInfo<'a>>,
     attributes: String,
     program: &'a Program,
@@ -228,6 +268,7 @@ struct Emitter<'a> {
     decls: BTreeSet<String>,
     code: String,
     scratch: String,
+    local_buffers: BTreeSet<Local>,
     next: usize,
     drops: BTreeMap<Ty, usize>,
 }
@@ -469,6 +510,17 @@ impl Emitter<'_> {
             self.section(&body.name)
         ));
         self.line("entry:");
+        if self.optimize
+            && let Some((item, span)) = ranges::reserved_copy(body)
+        {
+            self.debug_span(span);
+            let (src, count) = self.view("%a1");
+            self.append("%a0", &src, &count, &self.stride(item), span);
+            self.line("  ret {} zeroinitializer");
+            self.line("}");
+            self.debug_instructions();
+            return Ok(());
+        }
         for flag in 0..body.drop_flags {
             self.line(format!("  %flag{flag} = alloca i1"));
         }
@@ -483,34 +535,24 @@ impl Emitter<'_> {
         let stack = self.code.len();
         self.line("  br label %bb0");
         let reachable = body.reachable();
+        let mut fallback_latches = BTreeSet::new();
         for (id, block) in body.blocks.iter().enumerate() {
             if !reachable[id] {
                 continue;
             }
             self.line(format!("bb{id}:"));
             for inst in &block.stmts {
-                self.debug_location(inst);
-                match &inst.kind {
-                    Op::Set(dst, value) => {
-                        let ty = self.program.world.place_ty(body, dst);
-                        let rhs = self.rvalue(body, &ty, value, inst.span)?;
-                        self.store_place(body, dst, &ty, &rhs);
-                    }
-                    Op::Bounds(p, i) => {
-                        let (_, len) = self.sequence(body, p);
-                        let index = self.load(body, *i);
-                        let size = self.ty(&Ty::USIZE);
-                        let bad = self.reg(format!("icmp uge {size} {index}, {len}"));
-                        self.guard(&bad, inst.span, "index out of bounds");
-                    }
-                    Op::Flag(flag, value) => {
-                        self.line(format!("  store i1 {value}, ptr %flag{flag}"))
-                    }
-                    Op::Destroy(p, flag) => self.destroy(body, p, *flag),
-                    Op::End(_) | Op::Reserve(_) | Op::Release(_) => {}
-                }
+                self.instruction(body, inst)?;
+            }
+            if self.optimize && self.version_loop(body, id, &mut fallback_latches)? {
+                continue;
             }
             match block.term {
+                // Enter the preflight only once. The original latch goes
+                // straight back to the original test on the checked path.
+                Term::Goto(to) if fallback_latches.contains(&id) => {
+                    self.line(format!("  br label %slow{to}"));
+                }
                 Term::Goto(to) => self.line(format!("  br label %bb{to}")),
                 Term::If(test, yes, no) => {
                     let value = self.load(body, test);
@@ -528,6 +570,40 @@ impl Emitter<'_> {
         self.debug_instructions();
         self.code.insert_str(stack, &self.scratch);
         self.scratch.clear();
+        self.local_buffers.clear();
+        Ok(())
+    }
+    fn instruction(&mut self, body: &Body, inst: &Instruction) -> Result<()> {
+        self.debug_location(inst);
+        self.lower_instruction(body, inst)
+    }
+    fn lower_instruction(&mut self, body: &Body, inst: &Instruction) -> Result<()> {
+        match &inst.kind {
+            Op::Set(dst, value) => {
+                // Profitability hint only. A local Vec header can be promoted
+                // if reserve sees a temporary instead of its address.
+                if let Rvalue::Borrow(true, p) = value
+                    && self.optimize
+                    && p.path.is_empty()
+                    && body.ty(p.base).is_adt("Vec")
+                {
+                    self.local_buffers.insert(dst.base);
+                }
+                let ty = self.program.world.place_ty(body, dst);
+                let rhs = self.rvalue(body, &ty, value, inst.span)?;
+                self.store_place(body, dst, &ty, &rhs);
+            }
+            Op::Bounds(p, i) => {
+                let (_, len) = self.sequence(body, p);
+                let index = self.load(body, *i);
+                let size = self.ty(&Ty::USIZE);
+                let bad = self.reg(format!("icmp uge {size} {index}, {len}"));
+                self.guard(&bad, inst.span, "index out of bounds");
+            }
+            Op::Flag(flag, value) => self.line(format!("  store i1 {value}, ptr %flag{flag}")),
+            Op::Destroy(p, flag) => self.destroy(body, p, *flag),
+            Op::End(_) | Op::Reserve(_) | Op::Release(_) => {}
+        }
         Ok(())
     }
     fn rvalue(&mut self, body: &Body, out: &Ty, value: &Rvalue, span: Span) -> Result<String> {

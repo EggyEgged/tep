@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### 0.9.0-dev.3 · native execution
+
+- Added guarded loop versions for proven index, capacity and integer
+  ranges, including sums widened from narrower integers. Preserved
+  checked execution for other inputs.
+- Kept local vector headers in registers through common insertions.
+  Lowered literal initialization, buffer copies, pop, ordered removal
+  and swap removal directly to LLVM operations.
+- Added explicit [native release options](docs/performance/MODES.md) for
+  O2/O3, host instruction selection, ThinLTO, full LTO and PGO.
+- Reduced development link overhead on supported Linux installations.
+  Compiler and linker compatibility checks guard the shortcut.
+- Added a [seven-way native comparison](docs/performance/DEV3.md),
+  [code generation study](docs/performance/CODEGEN.md) and
+  [offline dashboard](benchmarks/v09/reports/linux-x64-dev3/index.html).
+
 ### 0.9.0-dev.2 · compiler and incremental builds
 
 - Moved validation of the standard prelude into the toolchain build for

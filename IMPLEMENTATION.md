@@ -10,6 +10,28 @@ Use stable Rust with Cargo, rustfmt and Clippy. The initial host is x86-64 Linux
 Clang/LLVM 23 and a system C toolchain. Use `cargo test --workspace --locked` as the
 workspace test command. Keep new code formatted and add a regression test for each fix.
 
+## 0.9.0-dev.3 native code
+
+The release path in `compiler/tep_llvm/src/emit/ranges.rs` inspects the
+typed MIR at a half-open loop header. Its non-trapping preflight can
+select an additional bounded loop. The original MIR still supplies the
+ordinary path with its panic sites, drops and evaluation order. Development
+and test builds keep the original loop. Release builds can optimize while
+emitting DWARF. See
+[proof rules](docs/performance/LLVM_OPTIMIZATIONS.md) and the
+[linked code comparison](docs/performance/CODEGEN.md).
+
+`emit/alloc.rs` shares tail writes across growth and proven capacity.
+It also lowers vector literals, known-length buffer copies and ownership
+transfers from pop and removal. Keep the hosted runtime as the authority
+on allocation failure and growth. The tests include zero-sized elements,
+failed allocations and user-defined destructors.
+
+The native [build policy](docs/performance/MODES.md) lives in the LLVM
+toolchain module and the CLI. Host-specific release outputs have stricter
+reuse rules. Development links on compatible Linux systems can use a
+validated Clang link command. The fallback delegates to the driver.
+
 ## 0.9.0-dev.2 compiler work
 
 ### Validation and metadata

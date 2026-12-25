@@ -390,6 +390,7 @@ mod tests {
             board: None,
             tools: Default::default(),
             target_cpu: None,
+            optimizations: Default::default(),
             release: false,
             profile: None,
             message_format: "human".into(),

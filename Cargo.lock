@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "tep"
-version = "0.9.0-dev.2"
+version = "0.9.0-dev.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "tep-playground"
-version = "0.9.0-dev.2"
+version = "0.9.0-dev.3"
 dependencies = [
  "serde_json",
  "tep_compiler",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "tep_compiler"
-version = "0.9.0-dev.2"
+version = "0.9.0-dev.3"
 dependencies = [
  "bincode",
  "serde",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "tep_frontend"
-version = "0.9.0-dev.2"
+version = "0.9.0-dev.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "tep_llvm"
-version = "0.9.0-dev.2"
+version = "0.9.0-dev.3"
 dependencies = [
  "anyhow",
  "tempfile",

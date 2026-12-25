@@ -6,8 +6,9 @@ These are experiment priorities. The expected ranges are engineering
 hypotheses for named local tests, **not measured improvements**. Every
 checkpoint should retain the 0.8 reference and add the last accepted
 candidate. Rank by repeated cost and reach, then by confidence, engineering
-effort and the chance of changing behavior. The next action is to measure
-how much of the fixed check cost comes from prelude checking.
+effort and the chance of changing behavior. The prelude and first set of loop
+experiments have been completed. See the [compiler results](DEV2.md)
+and [native results](DEV3.md) for measured outcomes.
 
 | Checkpoint | First experiment and measured reason | Expected local gain | Confidence | Effort | Correctness risk | Depends on |
 |---|---|---|---|---|---|---|
@@ -69,7 +70,29 @@ failed analysis as a successful one.
    values, strict alignment on bare targets, object generation on the
    full matrix, Wasm traps and actual AArch64 board execution.
 
+### Dev.3 findings and carryover
+
+The [guarded loop work](LLVM_OPTIMIZATIONS.md) cut portable vector-add
+instructions from 173k to 67k. Accommodating another version increases
+the size of hot functions. Start future loop work by partitioning
+the costs of initialization, arithmetic and ordered observation. A
+single-arm unswitch reduced sequential scan instructions but slowed
+random reads. Measure both before extending the proof to joins.
+
+The [development linker](MODES.md) moved the fresh build below 40 ms.
+The 36.53 ms private edit still needs another 6.53 ms to reach 30 ms.
+Compare exact affected-object reuse with the cost of a smaller module
+and a second link. Require debug parity, complete dependencies and
+correct specialization and symbol invalidation before enabling reuse.
+
 ## 0.9.0-dev.4 · Allocation and layout
+
+Prioritize allocation-heavy operations that remain visible in applications.
+Check per-yield allocations and cancellation first. Then measure contiguous
+CSV field handling, hash-table metadata probes and branch history across
+layouts. Repeat the 2,048-entry hash-set case on a second physical CPU.
+Use the [complete ledger](../../benchmarks/v09/reports/linux-x64-dev3/REPORT.md)
+to gate regressions against dev.3. Keep all previous references.
 
 1. In `runtime/async.inc` and `compiler/tep_llvm/src/emit/async_sm.rs`,
    test a yield state inside a proven stationary parent frame. Preserve

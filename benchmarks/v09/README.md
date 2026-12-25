@@ -1,5 +1,9 @@
 # tep performance lab
 
+## Native execution · 0.9.0-dev.3
+
+[Reproduction](dev3/README.md) · [Results and limits](../../docs/performance/DEV3.md) · [Interactive dashboard](reports/linux-x64-dev3/index.html) · [Regression ledger](reports/linux-x64-dev3/REPORT.md) · [CSV](results/linux-x64-dev3/measurements.csv) · [Trials](results/linux-x64-dev3/raw.json.gz)
+
 ## Compiler and incremental builds · 0.9.0-dev.2
 
 [Reproduce the compiler comparison](dev2/README.md) · [Results and limits](../../docs/performance/DEV2.md) · [Interactive dashboard](reports/linux-x64-dev2/index.html) · [Tables](reports/linux-x64-dev2/REPORT.md) · [CSV](results/linux-x64-dev2/measurements.csv) · [Trials](results/linux-x64-dev2/raw.json.gz)

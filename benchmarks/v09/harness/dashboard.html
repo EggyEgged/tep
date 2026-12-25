@@ -39,12 +39,42 @@ button{border:0;padding:0;background:transparent;font:inherit;color:inherit;curs
 #blocks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:12px}
 #blocks article{padding:15px;background:#f4f8f8;border-radius:6px}
 #blocks .measure{grid-template-columns:108px 1fr 75px;font-size:12px}
+header a{color:#99e6d7;margin-left:15px}
+#caseStudy{margin-bottom:20px;padding:14px 18px;background:#e6f1ef;border-left:3px solid #0b8267}
+#caseStudy p{margin:4px 0 10px}
+#caseStudy button{padding:6px 10px;border:1px solid #abc6c1;background:#fff;color:#174942;border-radius:5px;margin:3px 4px 0 0;font-size:13px}
+#caseStudy button:hover{border-color:#007459}
+#model{margin-top:8px;color:#245b51}
+#model:empty{display:none}
+#detail h3{margin-bottom:4px}
+#links{display:flex;gap:8px;flex-wrap:wrap}
+#links a{margin:0 6px 0 0}
+#machineView{margin-top:17px;padding:18px}
+#machineView .head{padding:0 0 12px;margin-bottom:12px}
+#machineView .head select{margin:0}
+#machineView .head h2{margin-right:auto}
+#panes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(395px,100%),1fr));gap:14px;margin-top:14px}
+#panes article{min-width:0}
+#panes pre{padding:14px 12px;border-radius:5px;background:#102c37;color:#c6f4ea;overflow:auto;margin:10px 0 0;font:13px/1.55 monospace}
 </style>
-<header><h1><b>tep</b>Performance laboratory</h1><span>0.9.0-dev.1 &nbsp; / &nbsp; Linux x86-64 &nbsp; · &nbsp; Offline results</span><a style="color:#99e6d7" href="../linux-x64-dev2/index.html">Compiler performance ↗</a></header>
+<header><h1><b>tep</b>Performance laboratory</h1><span><b id="version">0.9.0-dev.1</b> &nbsp; / &nbsp; Linux x86-64 &nbsp; · &nbsp; Offline results</span><nav id="links"><a href="../linux-x64-dev2/index.html">Compiler performance ↗</a><a id="next" href="../linux-x64-dev3/index.html">Native execution ↗</a></nav></header>
 <main>
+<div id="caseStudy" hidden>
+<h2>Native execution</h2>
+<!--STUDY-->
+<p>Each row compares four tep versions, two C compilers and Rust on the same input. Ratios above 1 favor dev.3. Small leads need independent confirmation across placements. Select a workload for simultaneous intervals, instructions, memory and scaling.</p>
+<button data-search="vector_add">Vector addition</button>
+<button data-search="matrix">Matrix multiply</button>
+<button data-search="vec_">Vector traversal</button>
+<button data-search="sequential_read">Sequential scans</button>
+<button data-search="heap">Heap operations</button>
+<button data-filter="time">Regressions vs dev.2</button>
+<button data-search="">Reset all</button>
+<button id="jumpCode" hidden>Linked assembly ↓</button>
+</div>
 <div class="filters">
 <label>Workload<input type="search" id="search" placeholder="Search by name or group"></label>
-<label>Run<select id="run"></select></label>
+<label><span id="scope">Run</span><select id="run"></select></label>
 <label>Build<select id="profile"></select></label>
 <label>Category<select id="category"></select></label>
 <label>Compare with<select id="rival"><option value="best">Fastest C or Rust</option><option>C</option><option>Rust</option><option value="previous">tep 0.8</option></select></label>
@@ -55,50 +85,84 @@ button{border:0;padding:0;background:transparent;font:inherit;color:inherit;curs
 <section>
 <div class="head"><h2>Workloads</h2>
 <select id="order" aria-label="Sort by"><option value="gap">Largest timing gaps</option><option value="gain">Largest leads</option><option value="change">Slowdowns vs 0.8</option><option value="progress">Gains vs 0.8</option><option value="name">Workload name</option><option value="time">Longest tep time</option></select></div>
-<div class="scroll"><table><thead><tr><th>Workload</th><th>N</th><th>tep time</th><th>Rival / tep</th><th>Decision</th><th>0.8 / tep</th></tr></thead><tbody id="list"></tbody></table></div>
+<div class="scroll"><table><thead><tr><th>Workload</th><th>N</th><th>tep time</th><th>Rival / tep</th><th>Decision</th><th id="prior">0.8 / tep</th></tr></thead><tbody id="list"></tbody></table></div>
 </section>
 <aside id="detail"></aside>
 </div>
+<section id="machineView" hidden>
+<div class="head"><h2>Linked machine code</h2>
+<select id="operation" aria-label="Loop"><option value="construction">Vector construction</option><option value="vector_add">Packed vector addition</option><option value="simd_u32x4">Packed lane rotation</option></select>
+<select id="isa" aria-label="Code profile"><option>portable</option><option>native</option></select>
+<select id="reference" aria-label="Compare code with"></select></div>
+<p>Static excerpts from final x86-64 executables. Each spans a backward branch, including any exits. Blocks can process different numbers of elements. Addresses are relative to the linked image. The stack estimate adds pushes and explicit stack subtraction before the first control transfer. Runtime counts are available above.</p>
+<div id="panes"></div>
+</section>
 <section id="history" hidden>
 <div class="head"><h2>Optimization history</h2><select id="work" aria-label="Checkpoint experiment"></select></div>
 <div id="blocks"></div><p>Each panel is one independent 20-trial comparison. Every bar includes a median interval. Stages 6 and 7 reduced allocation counts but slowed down replacement. Both were discarded.</p></section>
-<footer><p>Ratios above 1 favor tep. Bars show lower-is-better measurements. Dark whiskers bound each median at ≥99% confidence. Comparisons use simultaneous bounds within each row. Counts refer to the filtered rows, including separately labeled repeats. No across-suite error correction. C uses the faster observed compiler on this workload. Wasm uses Clang only. The winning rival label identifies the fastest observed median. A dash means unavailable. See REPORT.md for the full table.</p></footer>
+<footer><p>Ratios above 1 favor tep. Bars show the selected metric. Shorter times are faster. Dark whiskers bound each median at ≥99% confidence. Comparisons use simultaneous bounds within each row. Counts refer to the filtered rows, including separately labeled repeats. No across-suite error correction. C uses the faster observed compiler on this workload. Wasm uses Clang only. The winning rival label identifies the fastest observed median. A dash means unavailable. See REPORT.md for the full table.</p></footer>
 </main>
 <script id="data" type="application/json">__DATA__</script>
 <script id="stages" type="application/json">__STAGES__</script>
+<!--MACHINE-->
 <script>
 const data=JSON.parse(document.getElementById('data').textContent);
 const $=id=>document.getElementById(id), val=id=>$(id).value;
 const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
-const labels={tep:'tep 0.9',tep08:'tep 0.8',rust:'Rust',clang:'Clang',gcc:'GCC',inconclusive:'Unclear',unavailable:'—'};
+const nativeStudy=data.some(r=>r.comparisons.dev2);
+const priorName=nativeStudy?'dev.2':'0.8';
+const labels={tep:nativeStudy?'dev.3':'tep 0.9',dev1:'dev.1',dev2:'dev.2',tep08:'tep 0.8',rust:'Rust',clang:'Clang',gcc:'GCC',inconclusive:'Unclear',unavailable:'—'};
 const names={A:'Idiomatic',B:'Matched',C:'Optimized',D:'Applications',E:'Deployment',F:'Toolchain'};
 const metrics={median:'Median time',cold_ns:'First call',peak_kib:'Peak RSS (KiB)',allocations:'Allocation calls',allocated_bytes:'Requested bytes',binary_bytes:'Executable bytes',stripped_bytes:'Stripped bytes',staticlib_bytes:'Static archive bytes',build_ns:'Kernel build time',cycles:'Cycles',instructions:'Instructions',branch_misses:'Branch misses',cache_misses:'Cache misses',event_p50:'Request p50',event_p95:'Request p95',event_p99:'Request p99',startup_ns:'Server startup',setup_ns:'Wasm setup',wall_ns:'Process wall time'};
-const langs=['tep','tep08','clang','gcc','rust'];
+const langs=['tep','dev2','dev1','tep08','clang','gcc','rust'];
+const comparisons=[['C','C'],['Rust','Rust'],['best','Fastest rival'],['previous','tep 0.8']];
+if(nativeStudy){
+  $('version').textContent='0.9.0-dev.3';
+  $('caseStudy').hidden=false;
+  $('scope').textContent='Group';
+  $('prior').textContent='dev.2 / tep';
+  $('next').href='../linux-x64-dev1/index.html';
+  $('next').textContent='Earlier results ↗';
+  for(const [title,url] of [['Generated code','../../../../docs/performance/CODEGEN.md'],['All tables','REPORT.md']]){
+    const link=document.createElement('a');
+    link.href=url;link.textContent=title+' ↗';$('links').append(link);
+  }
+  const extra=[['GCC','GCC'],['Clang','Clang'],['dev2','tep dev.2'],['dev1','tep dev.1']];
+  for(const [value,text] of extra)$('rival').add(new Option(text,value));
+  comparisons.push(...extra);
+  for(const [value,text] of [['dev2','dev.2 wins'],['dev1','dev.1 wins'],['onlyC','Beats C only'],['onlyRust','Beats Rust only']])
+    $('filter').add(new Option(text,value));
+  for(const o of $('order').options)o.textContent=o.textContent.replace('0.8','dev.2');
+  $('order').value='progress';
+  Object.assign(metrics,{ipc:'Instructions per cycle',counter_samples:'Valid counter samples',logical_GB_s:'Logical GB/s',p95:'Batch average p95',p99:'Batch average p99'});
+}
+const field=k=>nativeStudy&&k==='run'?'group':k;
 const num=x=>x==null?'—':x.toLocaleString('en',{maximumSignificantDigits:4});
 const size=x=>x.toLocaleString('en');
 const time=x=>x==null?'—':x<1e3?num(x)+' ns':x<1e6?num(x/1e3)+' µs':x<1e9?num(x/1e6)+' ms':num(x/1e9)+' s';
-const fmt=(x,m)=>m==='median'||m.endsWith('_ns')||m.startsWith('event_')?time(x):num(x);
-const ratio=x=>x==null?'—':Number(x).toPrecision(3)+'×';
-const color=x=>x==='tep'?'win':['C','Rust','tep08'].includes(x)?'loss':'muted';
+const fmt=(x,m)=>['median','p95','p99'].includes(m)||m.endsWith('_ns')||m.startsWith('event_')?time(x):num(x);
+const ratio=x=>x==null?'—':Number(x).toPrecision(nativeStudy?4:3)+'×';
+const color=x=>x==='tep'?'win':['C','Rust','tep08','dev2','dev1'].includes(x)?'loss':'muted';
 let selected,metric='median',shown=[];
 for(const key of ['run','profile','category']){
   $(key).add(new Option('All',''));
-  for(const v of [...new Set(data.map(r=>r[key]))].sort())$(key).add(new Option(key==='category'?v+' · '+names[v]:v,v));
+  for(const v of [...new Set(data.map(r=>r[field(key)]))].sort())$(key).add(new Option(key==='category'?v+' · '+names[v]:v,v));
 }
 function show(row){
   selected=row;
   for(const tr of $('list').rows)tr.setAttribute('aria-selected',shown[tr.rowIndex-1]===row);
   if(!row){$('detail').textContent='No matches. Clear a filter to explore results.';return}
   const samples=row.results, tep=samples.tep;
-  const pairs=[['C','C'],['Rust','Rust'],['best','Fastest rival'],['previous','tep 0.8']].map(([key,text])=>{
+  const pairs=comparisons.map(([key,text])=>{
     const c=row.comparisons[key];
     return '<div><span class="eyebrow">'+text+' / tep</span><b class="'+color(c.decision)+'">'+ratio(c.ratio)+'</b><small>'+
       (c.interval?c.interval.map(ratio).join(' – '):'No interval')+'</small></div>';
   }).join('');
-  $('detail').innerHTML='<span class="eyebrow">'+esc(row.run)+(row.run===row.profile?'':' · '+esc(row.profile))+' · '+esc(row.category)+'</span>'+
+  $('detail').innerHTML='<span class="eyebrow">'+esc(nativeStudy?row.group:row.run)+(row.run===row.profile?'':' · '+esc(row.profile))+' · '+esc(row.category)+'</span>'+
     '<h2>'+esc(row.name)+'</h2><p>N = '+size(row.n)+' · '+tep.trials+' trials per implementation</p>'+
-    (row.flags.length?'<p class="warn">Review '+esc(row.flags.join(', '))+'</p>':'')+
-    '<label>Measurement<select id="metric"></select></label><div id="bars"></div><p id="note"></p><hr>'+
+    (row.source_run&&row.source_run!==row.run?'<p>Identical linked binaries · samples from '+esc(row.source_run)+'</p>':'')+
+    (row.flags.length?'<p class="warn">Review '+esc(row.flags.map(f=>f==='time'?'time vs '+priorName:f).join(', '))+'</p>':'')+
+    '<label>Measurement<select id="metric"></select></label><div id="bars"></div><p id="note"></p><p id="model"></p><hr><h3>Time ratios and intervals</h3>'+
     '<div class="pairs">'+pairs+'</div><hr><h3>Scaling by input size</h3><div id="scale"></div>';
   const available=Object.keys(metrics).filter(m=>Object.values(samples).some(s=>s[m]!=null));
   if(!available.includes(metric))metric='median';
@@ -116,35 +180,77 @@ function draw(){
     return '<div class="measure"><span>'+labels[k]+'</span><div class="track"><div class="bar" style="width:'+100*(x||0)/max+'%;background:'+({tep:'#078469',tep08:'#487082'}[k]||'#95a9bb')+'"></div>'+w+'</div><span>'+fmt(x,m)+'</span></div>';
   }).join('');
   $('note').textContent= m==='median'?'tep median absolute deviation '+time(v.tep.mad)+' · '+num(v.tep.calls_s)+' calls/s':
-    m==='build_ns'?'One setup build per kernel suite. Use Toolchain for repeated compiler trials.':
+    m==='build_ns'?'One setup build per group. See Compiler performance for repeated trials.':
+    ['instructions','ipc','branch_misses','cache_misses','cycles','counter_samples'].includes(m)?'User mode on the calling thread only. Worker CPU is excluded.':
+    ['p95','p99'].includes(m)?'Percentiles of per-process batch averages. Individual call latencies may differ.':
     m.includes('bytes')||m==='allocations'?'File sizes and direct allocator requests are single observations. Kernel executables contain the whole group.':
     m==='peak_kib'?'Median process peak. Small values may reflect loader and page accounting.':
     m.startsWith('event_')?'Individual loopback HTTP requests across all trials.':'See the methodology for measurement scope.';
+  if(nativeStudy&&v.dev2[m]>0&&v.tep[m]!=null&&m!=='counter_samples'){
+    const change=100*(v.tep[m]/v.dev2[m]-1);
+    $('note').textContent+=' Change vs dev.2 '+(change>0?'+':'')+num(change)+'%.';
+  }
+  $('model').textContent=m==='median'&&r.estimate_ns?'Estimated partial budget '+time(r.estimate_ns)+
+    ' at 4.6 GHz assuming '+r.model+'. Total time is '+ratio(v.tep.median/r.estimate_ns)+
+    ' this budget. Setup and other work remain.':'';
   const related=data.filter(x=>x.run===r.run&&x.name===r.name&&x.profile===r.profile).sort((a,b)=>a.n-b.n);
   $('scale').innerHTML='<table><thead><tr><th>N</th>'+keys.map(k=>'<th>'+labels[k]+'</th>').join('')+'</tr></thead><tbody>'+
     related.map(x=>'<tr><td><button>'+size(x.n)+'</button></td>'+keys.map(k=>'<td>'+fmt(x.results[k]?.[m],m)+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
   $('scale').querySelectorAll('button').forEach((b,i)=>b.onclick=()=>show(related[i]));
 }
 function render(){
-  const compare=r=>r.comparisons[val('rival')], prior=r=>r.comparisons.previous;
+  const compare=r=>r.comparisons[val('rival')], prior=r=>nativeStudy?r.comparisons.dev2:r.comparisons.previous;
   const q=val('search').trim().toLowerCase().replaceAll(' ','_'), f=val('filter');
-  shown=data.filter(r=>[r.name,r.group].some(x=>x.includes(q))&&['run','profile','category'].every(k=>!val(k)||r[k]===val(k))&&
-    (!f||compare(r).decision===f||f==='time'&&r.flags.includes('time')||f==='resources'&&r.flags.some(k=>k!=='time')));
+  shown=data.filter(r=>[r.name,r.group].some(x=>x.includes(q))&&['run','profile','category'].every(k=>!val(k)||r[field(k)]===val(k))&&
+    (!f||compare(r).decision===f||f==='time'&&r.flags.includes('time')||f==='resources'&&r.flags.some(k=>!k.startsWith('time'))||
+      f==='onlyC'&&r.comparisons.C.decision==='tep'&&r.comparisons.Rust.decision!=='tep'||
+      f==='onlyRust'&&r.comparisons.Rust.decision==='tep'&&r.comparisons.C.decision!=='tep'));
   const score=r=>({gap:compare(r).ratio,gain:-compare(r).ratio,change:prior(r).ratio,progress:-prior(r).ratio,time:-r.results.tep.median}[val('order')]);
   shown.sort((a,b)=>(Number.isFinite(score(a))?score(a):Infinity)-(Number.isFinite(score(b))?score(b):Infinity)||a.name.localeCompare(b.name)||a.n-b.n);
   const count=key=>shown.filter(r=>compare(r).decision===key).length;
-  const cards=[['Rows',shown.length],['tep wins',count('tep'),'win'],['Rival wins',count('C')+count('Rust')+count('tep08'),'loss'],['Unclear',count('inconclusive')],['Unavailable',count('unavailable')],['Slower vs 0.8',shown.filter(r=>r.flags.includes('time')).length,'loss']];
+  const cards=[['Rows',shown.length],['tep wins',count('tep'),'win'],['Rival wins',count('C')+count('Rust')+count('tep08')+count('dev1')+count('dev2'),'loss'],['Unclear',count('inconclusive')],['Unavailable',count('unavailable')],['Slower vs '+priorName,shown.filter(r=>r.flags.includes('time')).length,'loss']];
   $('cards').innerHTML=cards.map(([name,n,c])=>'<div><span class="eyebrow">'+name+'</span><strong class="'+(c||'')+'">'+n+'</strong></div>').join('');
   $('list').innerHTML=shown.map(r=>{
     const c=compare(r),old=prior(r);
-    return '<tr><td><button>'+esc(r.name)+'</button><small>'+esc(r.category+' · '+r.profile+(r.run===r.profile?'':' · '+r.run))+'</small></td><td>'+size(r.n)+'</td><td>'+time(r.results.tep.median)+'</td><td>'+ratio(c.ratio)+'</td><td class="'+color(c.decision)+'">'+(labels[c.decision]||esc(c.decision))+'</td><td class="'+color(old.decision)+'">'+ratio(old.ratio)+'</td></tr>';
+    return '<tr><td><button>'+esc(r.name)+'</button><small>'+esc(r.category+' · '+r.profile+(nativeStudy?' · '+r.group:r.run===r.profile?'':' · '+r.run))+'</small></td><td>'+size(r.n)+'</td><td>'+time(r.results.tep.median)+'</td><td>'+ratio(c.ratio)+'</td><td class="'+color(c.decision)+'">'+(labels[c.decision]||esc(c.decision))+'</td><td class="'+color(old.decision)+'">'+ratio(old.ratio)+'</td></tr>';
   }).join('');
   Array.from($('list').rows).forEach((tr,i)=>tr.onclick=()=>show(shown[i]));
   $('list').closest('.scroll').scrollTop=0;
   show(shown[0]);
 }
 for(const id of ['search','profile','category','rival','filter','run','order'])$(id).oninput=render;
+for(const b of document.querySelectorAll('#caseStudy button'))b.onclick=()=>{
+  for(const id of ['profile','category','run'])$(id).value='';
+  $('search').value=b.dataset.search||'';
+  $('rival').value=b.dataset.filter?'dev2':'best';
+  $('filter').value=b.dataset.filter||'';
+  $('order').value=b.dataset.filter?'change':'progress';
+  render();
+};
 render();
+const machine=JSON.parse($('machine')?.textContent||'{}');
+function showCode(){
+  const get=k=>machine[val('isa')+'/'+k]?.[val('operation')];
+  const old=val('reference');
+  $('reference').replaceChildren();
+  for(const k of langs.slice(1))if(get(k))$('reference').add(new Option(labels[k],k));
+  if(get(old))$('reference').value=old;
+  $('panes').innerHTML=['tep',val('reference')].map(k=>{
+    const loop=get(k);
+    if(!loop)return '<article><p>No matching excerpt.</p></article>';
+    const offset=addr=>'0x'+addr.toString(16)+' (+'+(addr%64)+' in 64 B)';
+    return '<article><h3>'+labels[k]+' · '+esc(loop.symbol)+'</h3><p>Symbol '+offset(loop.address)+
+      ' · '+size(loop.size)+' B · '+loop.prologue_bytes+' B stack estimate</p><p>Block '+offset(loop.begin)+
+      ' · '+loop.bytes+' B · '+loop.instructions+' static instructions</p><pre>'+esc(loop.code)+'</pre></article>';
+  }).join('');
+}
+if(Object.keys(machine).length){
+  $('machineView').hidden=false;
+  $('jumpCode').hidden=false;
+  $('jumpCode').onclick=()=>$('machineView').scrollIntoView();
+  for(const k of ['operation','isa','reference'])$(k).oninput=showCode;
+  showCode();
+}
 const experiments=JSON.parse($('stages').textContent);
 function checkpoints(){
   $('blocks').innerHTML=experiments.filter(r=>r.name===val('work')).map(r=>{

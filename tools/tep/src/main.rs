@@ -179,6 +179,8 @@ enum Action {
     Build {
         #[command(flatten)]
         common: Common,
+        #[command(flatten)]
+        optimizations: target::Optimizations,
         #[arg(long)]
         emit: Option<Emit>,
         #[arg(long)]
@@ -280,7 +282,9 @@ struct Common {
     board: Option<target::Board>,
     #[command(flatten)]
     tools: target::Settings,
-    /// Minimum CPU or SIMD feature for this target.
+    #[arg(skip)]
+    optimizations: target::Optimizations,
+    /// Minimum CPU or SIMD feature. Use native for a release build on this host.
     #[arg(long)]
     target_cpu: Option<String>,
     #[arg(long, conflicts_with = "profile")]
@@ -528,6 +532,14 @@ fn execute_one(mut action: Action) -> Result<i32> {
         }
         return Ok(code);
     }
+    if let Action::Build {
+        common,
+        optimizations,
+        ..
+    } = &mut action
+    {
+        common.optimizations = std::mem::take(optimizations);
+    }
     let execution = matches!(action, Action::Run { .. } | Action::Test { .. });
     match &mut action {
         Action::Build { common, .. }
@@ -678,6 +690,7 @@ fn execute_one(mut action: Action) -> Result<i32> {
             emit,
             out_dir,
             output,
+            ..
         } => (common, emit, out_dir, output, None, false),
         Action::Run { common, args } => (common, None, None, None, Some(args), false),
         Action::Tokens(c) => (c, Some(Emit::Tokens), None, None, None, false),
@@ -827,6 +840,9 @@ impl BuildPlan<'_> {
             Some(Emit::Asm) => Artifact::Assembly,
             _ => Artifact::Executable,
         };
+        common
+            .optimizations
+            .validate_output(planned_kind, planned_emit)?;
         let planned_path = if let Some(g) = graph {
             let dir = common
                 .project
@@ -1066,12 +1082,15 @@ impl BuildPlan<'_> {
         let ir = if emit == Some(Emit::Header) {
             program.world.header()
         } else {
-            tep_llvm::llvm_ir_with_debug(
+            tep_llvm::llvm_ir_with_options(
                 &program,
                 &db,
                 common.target_cpu.as_deref(),
                 board.as_ref().and_then(|t| t.panic_handler.as_deref()),
-                emit != Some(Emit::Ir) && t.triple == HOST,
+                tep_llvm::EmitOptions {
+                    debug: emit != Some(Emit::Ir) && t.triple == HOST,
+                    optimize: common.profile() == "release",
+                },
             )?
         };
         for (src, path) in db.0.iter_mut().zip(original) {
@@ -1145,7 +1164,7 @@ impl BuildPlan<'_> {
                 fs::write(temp, &ir)?;
                 Ok(())
             } else {
-                common.compile(&ir, temp, kind, &program)
+                common.compile_product(&ir, temp, kind, &program, reuse)
             }
         })?;
         if browser && kind == Artifact::Executable && emit.is_none() {

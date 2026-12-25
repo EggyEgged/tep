@@ -1,0 +1,116 @@
+# Adversarial loops for the dev.3 differential oracle. Keep the ordinary
+# scalar bodies separate from recording results and triggering allocation faults.
+fn affine(i: usize, offset: usize) -> usize:
+    return 3 * i + offset
+
+fn masked(i: usize) -> usize:
+    return i & 3
+
+fn shifted(i: usize) -> usize:
+    return i >> 1
+
+fn intermediate(i: usize, offset: usize) -> usize:
+    return ((i + offset) * 5) & 7
+
+fn bad_shift(i: usize) -> usize:
+    return i >> 64
+
+@export("loops")
+pub extern "C" fn loops(mode: usize, start: usize, stop: usize, cap: usize, seed: usize):
+    print(start)
+    if mode == 7 or mode == 8:
+        let signed: [i64; 4] = [0, i64.MAX, 0, i64.MIN]
+        var output: Vec[i64] = Vec.with_capacity(cap)
+        if mode == 7:
+            for i in start..stop:
+                output.push(signed[i] + 1)
+        else:
+            for i in start..stop:
+                output.push(signed[i] - 1)
+        for x in &output:
+            print(*x)
+        return
+
+    var values: Vec[usize] = Vec.with_capacity(cap)
+    if mode == 0:
+        for i in start..stop:
+            values.push(affine(i, seed))
+    elif mode == 1:
+        for i in start..stop:
+            values.push(masked(i) * 3)
+    elif mode == 2:
+        for i in start..stop:
+            values.push(shifted(i) * 3)
+    elif mode == 3:
+        for i in start..stop:
+            values.push(intermediate(i, seed))
+    elif mode == 4:
+        for i in start..stop:
+            values.push(bad_shift(i))
+    elif mode == 5:
+        for i in start..stop:
+            values.push(seed / i)
+    elif mode == 6:
+        let data: [usize; 4] = [0, 11, 22, usize.MAX]
+        for i in start..stop:
+            values.push(data[i])
+    elif mode == 9:
+        for i in start..stop:
+            match values.try_push(i):
+                case Err((_, item)):
+                    print(item)
+                case Ok(_):
+                    pass
+    elif mode == 10:
+        for i in start..stop:
+            print(i)
+            values.push(i + seed)
+    elif mode == 11:
+        values.push(seed)
+        for i in start..stop:
+            values.push(i * 7)
+    elif mode == 13:
+        for i in start..stop:
+            let x = i * 3
+            if seed == 0:
+                values.push(x + 1)
+            else:
+                print(x)
+                values.push(x + seed)
+    elif mode == 14:
+        var selector = seed
+        for i in start..stop:
+            if selector == 0:
+                values.push(i)
+                selector = 1
+            else:
+                print(i)
+                values.push(i + selector)
+                selector = 0
+    elif mode == 15:
+        for i in start..stop:
+            var x = i
+            if seed == 1:
+                x = i * 5 + 1
+            else:
+                print(x)
+            values.push(x)
+    elif mode == 16:
+        if seed != 0:
+            values.push(seed)
+        print(values.len())
+        print(values.capacity())
+        let src: [usize; 8] = [17, 0, 3, usize.MAX, 23, 41, 2, 11]
+        append_items(&mut values, &src[start..stop])
+        print(values.len())
+        print(values.capacity())
+    else:
+        for i in start..stop:
+            values.push(i)
+    for x in &values:
+        print(*x)
+
+fn append_items(out: &mut Vec[usize], items: &[usize]):
+    out.reserve(items.len())
+    for item in items:
+        out.push(*item)

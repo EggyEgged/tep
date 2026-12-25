@@ -1,0 +1,195 @@
+{
+  "date_utc": "2026-12-25",
+  "host": "linux-x86_64",
+  "driver_sha256": "83adde7a0e6b0e7b5cdc0996b0661bf40043a7e56d90b842d4b4af42a1f0608d",
+  "workspace_tests_per_profile": 289,
+  "ignored": 0,
+  "validation_runs": [
+    {
+      "suite": "fmt",
+      "exit": 0
+    },
+    {
+      "suite": "pytests",
+      "exit": 0
+    },
+    {
+      "suite": "pyharness",
+      "exit": 0
+    },
+    {
+      "suite": "pytests2",
+      "exit": 0
+    },
+    {
+      "suite": "debug_bin",
+      "exit": 0
+    },
+    {
+      "suite": "decimals",
+      "exit": 0
+    },
+    {
+      "suite": "text",
+      "exit": 0
+    },
+    {
+      "suite": "targets",
+      "exit": 0
+    },
+    {
+      "suite": "differential",
+      "exit": 0
+    },
+    {
+      "suite": "equivalence",
+      "exit": 0
+    },
+    {
+      "suite": "edits",
+      "exit": 0
+    },
+    {
+      "suite": "release_objects",
+      "exit": 0
+    },
+    {
+      "suite": "sanitize",
+      "exit": 0
+    },
+    {
+      "suite": "kernels",
+      "exit": 0
+    },
+    {
+      "suite": "playground",
+      "exit": 0
+    },
+    {
+      "suite": "playground_node",
+      "exit": 0
+    },
+    {
+      "suite": "browser",
+      "exit": 1
+    },
+    {
+      "suite": "modes",
+      "exit": 0
+    },
+    {
+      "suite": "concurrency",
+      "exit": 0
+    },
+    {
+      "suite": "debug",
+      "exit": 101
+    },
+    {
+      "suite": "apps_sanitize",
+      "exit": 0
+    },
+    {
+      "suite": "clippy",
+      "exit": 0
+    },
+    {
+      "suite": "kernel",
+      "exit": 0
+    },
+    {
+      "suite": "aarch64-unknown-linux-gnu",
+      "exit": 0
+    },
+    {
+      "suite": "boards",
+      "exit": 0
+    },
+    {
+      "suite": "release",
+      "exit": 0
+    },
+    {
+      "suite": "templates",
+      "exit": 0
+    },
+    {
+      "suite": "freestanding",
+      "exit": 0
+    },
+    {
+      "suite": "windows",
+      "exit": 0
+    },
+    {
+      "suite": "book",
+      "exit": 0
+    },
+    {
+      "suite": "ffi",
+      "exit": 0
+    },
+    {
+      "suite": "ecosystem",
+      "exit": 0
+    },
+    {
+      "suite": "editor",
+      "exit": 0
+    },
+    {
+      "suite": "i686-unknown-linux-gnu",
+      "exit": 0
+    },
+    {
+      "suite": "apps_release",
+      "exit": 0
+    },
+    {
+      "suite": "riscv64-unknown-linux-gnu",
+      "exit": 0
+    },
+    {
+      "suite": "apps",
+      "exit": 0
+    },
+    {
+      "suite": "armv7",
+      "exit": 0
+    },
+    {
+      "suite": "dist",
+      "exit": 0
+    },
+    {
+      "suite": "install",
+      "exit": 0
+    },
+    {
+      "suite": "wine",
+      "exit": 0
+    },
+    {
+      "suite": "verify_aux",
+      "exit": 0
+    },
+    {
+      "suite": "browser_repeat",
+      "exit": 0
+    },
+    {
+      "suite": "supplement",
+      "exit": 0
+    },
+    {
+      "suite": "debug_repeat",
+      "exit": 0
+    }
+  ],
+  "notes": [
+    "The concurrent browser run read Ready before Exit 0. Three isolated reruns passed.",
+    "The debug vector removal test saw ETXTBSY. After serializing this test helper, the full debug workspace and release fixture passed.",
+    "The initial concurrent Windows build failed during the API change. The consistent source cross-build passed.",
+    "See docs/performance/DEV3.md for scope, limitations and independent measurements."
+  ]
+}

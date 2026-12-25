@@ -1,0 +1,27 @@
+# Keep construction visible to the optimizer as well as the observer.
+import core.ptr
+
+extern "C" fn observe(data: *const u8, len: usize)
+
+@export("removal")
+pub extern "C" fn removal(which: usize, n: usize, seed: usize) -> usize:
+    var values: Vec[usize] = Vec.with_capacity(n)
+    for i in 0..n:
+        values.push(i ^ seed)
+    if n != 0:
+        unsafe:
+            let data: *const u8 = ptr.cast(values.as_ptr())
+            observe(data, n * size_of(usize))
+    if which == 0:
+        values.truncate(seed % (n / 2 + 1))
+        if values.is_empty():
+            return 0
+        return values.len() ^ values[values.len() - 1]
+    var total: usize = 0
+    while true:
+        match values.pop():
+            case Some(x):
+                total += (values.len() + 1) * x
+            case None:
+                return total
+    return total

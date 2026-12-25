@@ -8,6 +8,38 @@ use tep_compiler::target::Target;
 
 include!(concat!(env!("OUT_DIR"), "/runtime.rs"));
 
+#[derive(Clone, Copy, Debug)]
+pub enum Lto {
+    Thin,
+    Full,
+}
+
+impl Lto {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Thin => "-flto=thin",
+            Self::Full => "-flto=full",
+        }
+    }
+}
+
+pub enum Pgo<'a> {
+    Generate,
+    Use(&'a Path),
+}
+
+/// Driver-provided code generation decisions. The default retains the normal
+/// toolchain selected by the profile and target.
+#[derive(Default)]
+pub struct Codegen<'a> {
+    /// A validated Clang linker plan, one argument per line.
+    pub development_link: Option<&'a str>,
+    pub release_o2: bool,
+    pub native: bool,
+    pub lto: Option<Lto>,
+    pub pgo: Option<Pgo<'a>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Toolchain {
     pub target: Target,
@@ -135,8 +167,12 @@ impl Toolchain {
     }
 
     pub fn runtime(&self, output: &Path) -> Result<()> {
+        self.runtime_with_lto(output, None)
+    }
+
+    pub fn runtime_with_lto(&self, output: &Path, lto: Option<Lto>) -> Result<()> {
         let _phase = tep_frontend::profile::scope("native_runtime");
-        if self.embedded() {
+        if self.embedded() && lto.is_none() {
             return Ok(fs::write(output, HOST_OBJECT)?);
         }
         let dir = tempfile::tempdir()?;
@@ -174,6 +210,19 @@ impl Toolchain {
         )?;
         let mut cmd = self.driver()?;
         cmd.arg("-include").arg(&probe);
+        if let Some(mode) = lto {
+            // Keep fallible allocation calls visible even if whole-program
+            // inlining exposes a matching, otherwise dead destruction.
+            cmd.arg(mode.flag()).args([
+                "-fno-builtin-malloc",
+                "-fno-builtin-realloc",
+                "-fno-builtin-calloc",
+                "-fno-builtin-free",
+                "-fno-builtin-posix_memalign",
+                "-ffp-contract=off",
+                "-fno-strict-aliasing",
+            ]);
+        }
         if browser {
             cmd.args(["-ffreestanding", "-fno-builtin", "-nostdlib"]);
         }
@@ -201,12 +250,34 @@ impl Toolchain {
         profile: &str,
         link: &Link<'_>,
     ) -> Result<()> {
+        self.compile_with(ir, output, kind, profile, link, &Codegen::default())
+    }
+
+    pub fn compile_with(
+        &self,
+        ir: &str,
+        output: &Path,
+        kind: Artifact,
+        profile: &str,
+        link: &Link<'_>,
+        codegen: &Codegen<'_>,
+    ) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut source = dir.path().join("module.ll");
         {
             let _phase = tep_frontend::profile::scope("ir_write");
             tep_frontend::profile::count("ir_bytes", ir.len() as u64);
-            fs::write(&source, ir)?;
+            if codegen.pgo.is_some() {
+                // LLVM prefixes internal profile names with the IR filename.
+                // A random temporary directory would orphan those counters
+                // on every rebuild. Debug locations live in the DI metadata.
+                use std::io::Write;
+                let mut module = fs::File::create(&source)?;
+                writeln!(module, r#"source_filename = "tep""#)?;
+                module.write_all(ir.as_bytes())?;
+            } else {
+                fs::write(&source, ir)?;
+            }
         }
         let object = dir.path().join("module.o");
         let t = self.target;
@@ -263,7 +334,31 @@ impl Toolchain {
                 cmd.args(["-mcmodel=medany", "-march=rv64imac", "-mabi=lp64"]);
             }
         }
+        if codegen.native {
+            cmd.arg("-march=native");
+        }
+        if let Some(mode) = codegen.lto {
+            cmd.arg(mode.flag());
+        }
+        match codegen.pgo {
+            Some(Pgo::Generate) => {
+                cmd.arg("-fprofile-generate");
+            }
+            Some(Pgo::Use(path)) => {
+                let mut flag = std::ffi::OsString::from("-fprofile-use=");
+                flag.push(path);
+                cmd.arg(flag).args([
+                    "-mllvm",
+                    "-pgo-warn-missing-function",
+                    "-Werror=backend-plugin",
+                    "-Werror=profile-instr-out-of-date",
+                    "-Werror=profile-instr-unprofiled",
+                ]);
+            }
+            None => {}
+        }
         cmd.arg(match profile {
+            "release" if codegen.release_o2 => "-O2",
             "release" => "-O3",
             "size" => "-Oz",
             _ => "-O0",
@@ -368,6 +463,36 @@ impl Toolchain {
         } else {
             products.join("program")
         };
+        if let Some(plan) = codegen.development_link
+            && let Some(runtime) = link.runtime
+            && profile == "dev"
+            && kind == Artifact::Executable
+            && self.embedded()
+            && t.triple == "x86_64-pc-linux-gnu"
+            && link.libraries.is_empty()
+        {
+            let mut ld = Command::new("/usr/bin/ld");
+            for arg in plan.lines() {
+                ld.arg(match arg {
+                    "module.o" => &object,
+                    "runtime.o" => runtime,
+                    "program" => &binary,
+                    _ => Path::new(arg),
+                });
+            }
+            tep_frontend::profile::count("link_plan_hits", 1);
+            run_tool("link", &mut ld).context("linking with the host Clang plan failed")?;
+            fs::copy(binary, output)?;
+            return Ok(());
+        }
+        if let Some(mode) = codegen.lto {
+            cmd.arg(mode.flag())
+                .arg("-fuse-ld=lld")
+                .arg(if codegen.release_o2 { "-O2" } else { "-O3" });
+        }
+        if matches!(codegen.pgo, Some(Pgo::Generate)) {
+            cmd.arg("-fprofile-generate");
+        }
         if kind == Artifact::Shared
             && t.env == "msvc"
             && link.runtime.is_none()

@@ -137,6 +137,10 @@ Reject flags that conflict or do not apply to the selected command. Unknown flag
 
 All profiles keep checked arithmetic, bounds checks, assertions and abort-on-panic semantics. A proven redundant check may disappear. An optimizer cannot change a defined error into undefined behavior. Link-time optimization and CPU tuning are separate options. Portable release builds must not inherit host-specific instructions without an explicit request.
 
+See [native build modes](../performance/MODES.md) for release O2 and O3,
+host CPU tuning, ThinLTO, full LTO and LLVM profile collection and use.
+The guide also describes the development linker and cache restrictions.
+
 ### Output tree
 
 ```text

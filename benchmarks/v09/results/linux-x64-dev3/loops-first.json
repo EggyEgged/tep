@@ -1,0 +1,15 @@
+{
+  "seed": 90317,
+  "cases": 423,
+  "outcomes": {
+    "success": 205,
+    "integer overflow": 61,
+    "allocation failed": 87,
+    "shift count out of range": 26,
+    "division by zero": 7,
+    "index out of bounds": 37
+  },
+  "versioned_loops": 11,
+  "candidate": "1655c4f1cc2175283fcbb8117cd1129190924b96c556be7a8f8a96ccbf6b44a2",
+  "baseline": "f0fcd0e01d5eb7029f38ccfa93c6c6c23fc685b9cd65af4bacb6e590a54f39e8"
+}

@@ -206,6 +206,67 @@ pub fn manage(op: Operation) -> Result<i32> {
     Ok(0)
 }
 
+#[derive(Clone, Debug, Default, Args)]
+pub struct Optimizations {
+    /// Override release optimization (default 3).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=3))]
+    opt_level: Option<u8>,
+    /// Link the program and hosted runtime as bitcode (Linux host, LLD).
+    #[arg(long, value_parser = ["thin", "full"])]
+    lto: Option<String>,
+    /// Instrument a hosted release executable for LLVM profile collection.
+    #[arg(long, conflicts_with = "pgo_use")]
+    pgo_generate: bool,
+    /// Use an indexed LLVM IR profile for a hosted release executable.
+    #[arg(long, value_name = "PROFILE")]
+    pgo_use: Option<PathBuf>,
+    #[arg(skip)]
+    pub native: bool,
+}
+
+impl Optimizations {
+    fn needs_link(&self) -> bool {
+        self.lto.is_some() || self.pgo_generate || self.pgo_use.is_some()
+    }
+    pub fn external_inputs(&self) -> bool {
+        self.native || self.needs_link()
+    }
+    fn enabled(&self) -> bool {
+        self.opt_level.is_some() || self.external_inputs()
+    }
+    pub fn validate_output(&self, kind: Artifact, emit: Option<Emit>) -> Result<()> {
+        if self.enabled()
+            && !matches!(
+                emit,
+                None | Some(Emit::Obj | Emit::Asm | Emit::Staticlib | Emit::Cdylib)
+            )
+        {
+            bail!("release optimization switches require machine code output");
+        }
+        if self.needs_link() && kind != Artifact::Executable {
+            bail!("LTO and PGO require a linked executable");
+        }
+        Ok(())
+    }
+    fn codegen(&self) -> tep_llvm::Codegen<'_> {
+        tep_llvm::Codegen {
+            native: self.native,
+            release_o2: self.opt_level == Some(2),
+            lto: self.lto.as_deref().map(|mode| match mode {
+                "thin" => tep_llvm::Lto::Thin,
+                "full" => tep_llvm::Lto::Full,
+                _ => unreachable!("validated by Clap"),
+            }),
+            pgo: if self.pgo_generate {
+                Some(tep_llvm::Pgo::Generate)
+            } else {
+                self.pgo_use.as_deref().map(tep_llvm::Pgo::Use)
+            },
+            ..Default::default()
+        }
+    }
+}
+
 impl Common {
     pub fn spec(&self) -> Target {
         self.project
@@ -250,6 +311,23 @@ impl Common {
         {
             bail!("unknown profile {profile}");
         }
+        if self.target_cpu.as_deref() == Some("native") {
+            // Host tuning affects instruction selection only. The explicit ISA
+            // tiers continue to be the source of target_feature guarantees.
+            if t.triple != HOST || t.arch != "x86_64" {
+                bail!("--target-cpu native requires the x86-64 host target");
+            }
+            if self.optimizations.lto.is_some() {
+                // The LTO plugin receives the CPU name without Clang's full
+                // list of disabled host features on some installations.
+                bail!("choose an explicit CPU tier with LTO");
+            }
+            self.optimizations.native = true;
+            self.target_cpu = None;
+        }
+        if self.optimizations.enabled() && self.profile() != "release" {
+            bail!("optimization switches require the release profile");
+        }
         self.cfg.extend(project.cfg);
         self.config()?;
         self.tools.runner = self.tools.runner.take().or(project.runner).or(local.runner);
@@ -260,6 +338,14 @@ impl Common {
             .take()
             .or(project.sysroot)
             .or(local.sysroot);
+        if self.optimizations.needs_link() && (t.os != "linux" || !self.driver().embedded()) {
+            bail!("LTO and PGO require the default Linux host driver and sysroot");
+        }
+        if let Some(path) = &self.optimizations.pgo_use
+            && !path.is_file()
+        {
+            bail!("missing LLVM profile {}", path.display());
+        }
         Ok(())
     }
 
@@ -291,8 +377,9 @@ impl Common {
     pub fn identity(&self) -> Identity {
         let (fingerprint, native) = fingerprint(&self.driver());
         let key = format!(
-            "{} {:?} {:?} {:?} reproducible={}",
+            "{} {:?} {:?} {:?} {:?} reproducible={}",
             fingerprint,
+            self.optimizations,
             self.cfg,
             self.target_cpu,
             self.spec(),
@@ -332,8 +419,20 @@ impl Common {
         kind: Artifact,
         program: &tep_compiler::Program,
     ) -> Result<()> {
+        self.compile_product(ir, path, kind, program, false)
+    }
+
+    pub fn compile_product(
+        &self,
+        ir: &str,
+        path: &Path,
+        kind: Artifact,
+        program: &tep_compiler::Program,
+        reusable: bool,
+    ) -> Result<()> {
         let driver = self.driver();
         let t = driver.target;
+        let mut codegen = self.optimizations.codegen();
         let hosted = program.world.config.layer != tep_compiler::Layer::Core || t.os == "unknown";
         let local = tempfile::tempdir()?;
         let runtime = if t.os != "none"
@@ -346,7 +445,7 @@ impl Common {
             // can select headers that the driver cannot enumerate, so keep
             // its object private to this invocation.
             let path = local.path().join("runtime.o");
-            driver.runtime(&path)?;
+            driver.runtime_with_lto(&path, codegen.lto)?;
             Some(path)
         } else {
             None
@@ -357,7 +456,11 @@ impl Common {
             .values()
             .filter_map(|s| s.export.clone())
             .collect();
-        driver.compile(
+        // An executable qualifies for reuse only on the exact package-managed
+        // installation and with no custom driver, SDK, search path or libraries.
+        let plan = include_str!(concat!(env!("OUT_DIR"), "/link-plan.txt"));
+        codegen.development_link = (reusable && !plan.is_empty()).then_some(plan);
+        driver.compile_with(
             ir,
             path,
             kind,
@@ -373,6 +476,7 @@ impl Common {
                     heap_provider: b.heap_provider.as_deref(),
                 }),
             },
+            &codegen,
         )
     }
 }

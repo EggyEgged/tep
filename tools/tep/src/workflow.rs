@@ -42,6 +42,7 @@ pub fn watch(mut task: Action) -> Result<i32> {
             let opts = common.clone();
             task = Action::Build {
                 common: opts.clone(),
+                optimizations: Default::default(),
                 output: None,
                 out_dir: None,
                 emit: None,
@@ -130,8 +131,12 @@ pub fn bench(mut common: Common, warmup: u16, samples: u16, args: &[OsString]) -
             times.push(ms)
         }
     }
-    let key = blake3::hash(format!("{args:?} {:?} {:?}", common.cfg, common.target_cpu).as_bytes())
-        .to_hex();
+    let cpu = if common.optimizations.native {
+        Some("native")
+    } else {
+        common.target_cpu.as_deref()
+    };
+    let key = blake3::hash(format!("{args:?} {:?} {cpu:?}", common.cfg).as_bytes()).to_hex();
     let history = root.join(format!("{stem}-{}.json", &key[..12]));
     let previous = if artifact::matches_receipt(&history, None)? {
         serde_json::from_slice::<serde_json::Value>(&fs::read(&history)?)?["median_ms"].as_f64()

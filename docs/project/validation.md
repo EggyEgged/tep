@@ -6,6 +6,27 @@ The first [byte-counting experiment](../../benchmarks/count/README.md) covers on
 
 ## Reproducing the 0.9 performance checkpoint
 
+For dev.3 see the [seven-way comparison](../../benchmarks/v09/dev3/README.md),
+[compiler modes](../performance/MODES.md) and [validation record](../performance/DEV3.md#validation).
+The loop checks compare exact results and first failures. Run the
+placement and memory studies separately from validation and compilation.
+
+The [additional studies](../../benchmarks/v09/dev3/STUDIES.md) compare
+the driver's host objects against the verified IR route. Run the following
+from a locked checkout with a release compiler and the dev.2 snapshot.
+
+```sh
+cargo test --locked -p tep --test optimization
+python3 benchmarks/v09/dev3/check_targets.py
+python3 benchmarks/v09/dev3/loops.py
+python3 benchmarks/v09/dev2/competition_oracle.py --baseline target/dev3/dev2/tep \
+  --candidate target/release/tep --out target/dev3/edits-local.json
+python3 benchmarks/v09/harness/sanitize.py --fuzz 4
+bash benchmarks/v09/dev3/check_modes.sh
+python3 scripts/dist.py linux-x64
+bash scripts/test-dist.sh
+```
+
 For dev.2 use the [compiler comparison protocol](../../benchmarks/v09/dev2/README.md)
 and [recorded validation](../performance/DEV2.md#validation). It preserves
 0.8 and dev.1 and exercises clean and incremental outcomes at the same
