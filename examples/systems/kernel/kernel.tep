@@ -1,0 +1,209 @@
+import core.arch
+import core.arch.x86_64
+import core.ptr
+import core.mmio
+
+extern "C" fn tick_address() -> *mut u64
+
+extern "C" fn cursor_address() -> *mut usize
+
+extern "C" fn frame_address(page: usize) -> *mut u64
+
+unsafe fn send(port: u16, value: u8):
+    unsafe:
+        arch.asm("outb $0, $1", "{al},{dx}", value, port)
+
+unsafe fn receive(port: u16) -> u8:
+    unsafe:
+        return arch.asm("inb $1, $0", "={al},{dx}", port)
+
+# One writer, non-nested IRQ on one CPU. The foreground masks IRQs to read.
+
+@interrupt("pit_handler")
+pub unsafe fn timer():
+    unsafe:
+        let p = tick_address()
+        ptr.write_volatile(p, ptr.read_volatile(p).wrapping_add(1))
+        send(0x20, 0x20)
+
+fn ticks() -> u64:
+    unsafe:
+        arch.asm("cli", "")
+        let count = ptr.read_volatile(tick_address())
+        arch.asm("sti", "")
+        return count
+
+fn start_timer():
+    unsafe:
+        # Remap PICs, mask all but IRQ0 and divide the PIT clock to ~100 Hz.
+        send(0x20, 0x11)
+        send(0xa0, 0x11)
+        send(0x21, 32)
+        send(0xa1, 40)
+        send(0x21, 4)
+        send(0xa1, 2)
+        send(0x21, 1)
+        send(0xa1, 1)
+        send(0x21, 0xfe)
+        send(0xa1, 0xff)
+        send(0x43, 0x36)
+        send(0x40, 0x9c)
+        send(0x40, 0x2e)
+        arch.asm("sti", "")
+
+# The platform identity maps the 80x25 VGA text window. A single CPU
+# writes the console, with no output in the timer interrupt.
+
+fn draw(cell: usize, glyph: u8):
+    if cell < 2000:
+        unsafe:
+            var vga = mmio.Bank16.map(0xb8000, 2000).expect("VGA mapping")
+            vga.write(cell, 0x0f00 + u16.from(glyph))
+
+fn put(byte: u8):
+    unsafe:
+        while (receive(0x3fd) & 32) == 0:
+            pass
+        send(0x3f8, byte)
+        let cursor = cursor_address()
+        var cell = ptr.read_volatile(cursor)
+        if byte == 10:
+            cell += 80 - cell % 80
+        else:
+            draw(cell, byte)
+            cell += 1
+        cell %= 2000
+        if cell % 80 == 0:
+            for i in 0..80:
+                draw(cell + i, 32)
+        ptr.write_volatile(cursor, cell)
+
+fn text(s: &str):
+    for b in s.bytes():
+        put(*b)
+
+fn number(n: u64):
+    if n >= 10:
+        number(n / 10)
+    put(48 + (n % 10).truncate_u8())
+
+# A stack of four 4 KiB frames reserved by boot.S. No pointer escapes
+# the page operations. A volatile tick stamp demonstrates real memory use.
+
+struct Frames:
+    used: usize
+
+impl Frames:
+    fn allocate(&mut self):
+        if self.used == 4:
+            text("out of pages\n")
+            return
+        unsafe:
+            let p = frame_address(self.used)
+            ptr.write_volatile(p, ticks())
+            text("page at ")
+            number(ptr.address(p).truncate_u64())
+            text("\n")
+        self.used += 1
+
+    fn release(&mut self):
+        if self.used == 0:
+            text("no pages\n")
+            return
+        self.used -= 1
+        unsafe:
+            let p = frame_address(self.used)
+            text("page age ")
+            number(ticks().wrapping_sub(ptr.read_volatile(p)))
+            text("\n")
+            ptr.write_volatile(p, 0)
+
+struct Line:
+    data: [u8; 8]
+    used: usize
+
+impl Line:
+    fn matches(&self, command: &str) -> bool:
+        if self.used != command.len():
+            return false
+        for i in 0..self.used:
+            if self.data[i] != command.bytes()[i]:
+                return false
+        return true
+
+    fn execute(&self, frames: &mut Frames):
+        if self.matches("ticks"):
+            text("ticks ")
+            number(ticks())
+            text("\n")
+        elif self.matches("alloc"):
+            frames.allocate()
+        elif self.matches("free"):
+            frames.release()
+        elif self.matches("panic"):
+            panic("keyboard panic test")
+        else:
+            text("commands: ticks alloc free help panic\n")
+
+# Set 1 make codes for three letter rows. Ignore breaks and modifiers.
+
+fn letter(code: u8) -> u8:
+    if code >= 16 and code <= 25:
+        return "qwertyuiop".bytes()[usize.from(code - 16)]
+    if code >= 30 and code <= 38:
+        return "asdfghjkl".bytes()[usize.from(code - 30)]
+    if code >= 44 and code <= 50:
+        return "zxcvbnm".bytes()[usize.from(code - 44)]
+    return 0
+
+fn shell():
+    var frames = Frames(used=0)
+    var line = Line(data=[0, 0, 0, 0, 0, 0, 0, 0], used=0)
+    text("type help\n> ")
+    while true:
+        unsafe:
+            arch.asm("hlt", "")
+            while (receive(0x64) & 1) != 0:
+                let code = receive(0x60)
+                if code == 28:
+                    text("\n")
+                    line.execute(&mut frames)
+                    line.used = 0
+                    text("> ")
+                else:
+                    let b = letter(code)
+                    if b != 0 and line.used < 8:
+                        put(b)
+                        line.data[line.used] = b
+                        line.used += 1
+
+@export("kernel_panic")
+pub extern "C" fn fail():
+    unsafe:
+        arch.asm("cli", "")
+        text("panic\n")
+        while true:
+            arch.asm("hlt", "")
+
+@section(".kernel.start")
+@export("kernel_main")
+pub unsafe extern "C" fn start():
+    unsafe:
+        send(0x3f9, 0)
+        send(0x3fb, 0x80)
+        send(0x3f8, 1)
+        send(0x3f9, 0)
+        send(0x3fb, 3)
+        send(0x3fc, 3)
+        for i in 0..2000:
+            draw(i, 32)
+        text("tep x86-64\n")
+        if x86_64.has("sse2"):
+            text("sse2\n")
+        start_timer()
+        while ticks() < 3:
+            arch.asm("hlt", "")
+        text("ticks ")
+        number(ticks())
+        text("\n")
+        shell()

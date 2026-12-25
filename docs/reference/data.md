@@ -31,6 +31,8 @@ print(p.on_axis())
 
 A mutable binding permits changing accessible fields. A shared reference permits reads. Field selection follows references automatically. A type can protect invariants by keeping at least one field private and exposing a validated constructor. Record identity is nominal. Matching the fields of another record does not make the two types interchangeable.
 
+The [explicit layout rules](../systems/layout.md) cover packed records, minimum alignment, single-word bitfields and unions. A union constructor selects exactly one member. Accessing a union member requires an unsafe block. An `opaque struct Handle` declaration introduces an incomplete [C tag](../systems/c-interop.md#opaque-handles-and-variadic-imports) usable only behind a raw pointer.
+
 ## Enums
 
 ```tep
@@ -57,6 +59,18 @@ fn describe(message: &Message) -> &str:
 Exactly one variant is active. A payload belongs to that variant and is initialized and destroyed with it. Use a struct payload when fields need names. Variants are qualified by their enum except the four prelude constructors `Some`, `None`, `Ok` and `Err`. A payload-free variant has no parentheses.
 
 The function matches a shared reference. Its payload bindings borrow fields. `text` and `reason` are `&String` and can be returned as `&str` tied to `message`. The other arms use static text, which can be shortened to the same lifetime.
+
+### Explicit discriminants
+
+```tep
+@repr(u16)
+enum Code:
+    Ready = 200
+    Created
+    Missing = 404
+```
+
+A fieldless enum with `@repr(u8)`, `@repr(u16)`, `@repr(u32)` or `@repr(u64)` may give a variant an unsigned integer literal. Omitting the first value gives zero. Each subsequent implicit value is one greater than the previous value. Duplicate or out-of-range values are errors. `Code.Created.discriminant()` yields the `u16` value 201. Patterns still name the variant. External integer data must be validated before mapping it to a variant.
 
 ## Pattern rules
 

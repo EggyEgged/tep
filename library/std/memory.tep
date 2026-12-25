@@ -1,0 +1,149 @@
+import core.ptr
+
+## Owned, aligned, initially uninitialized storage. Only its initialized prefix
+## is readable. Every successful allocation has exactly one matching release.
+pub struct ByteVec:
+    data: *mut u8
+    used: usize
+    limit: usize
+
+impl Drop for ByteVec:
+    fn drop(&mut self):
+        unsafe:
+            ptr.deallocate(self.data)
+
+impl ByteVec:
+    pub fn new(size: usize, alignment: usize) -> Option[ByteVec]:
+        let data = ptr.allocate(size, alignment)
+        if data.is_null():
+            return None
+        return Some(ByteVec(data=data, used=0, limit=size))
+
+    ## Transfer sole ownership of a fresh allocation from ptr.allocate_in.
+    ## No outstanding users or aliases may access it after transfer.
+    pub unsafe fn adopt(data: *mut u8) -> Option[ByteVec]:
+        let size = ptr.remaining(data)
+        if size == 0:
+            return None
+        return Some(ByteVec(data=data, used=0, limit=size))
+
+    pub fn len(&self) -> usize:
+        return self.used
+
+    pub fn capacity(&self) -> usize:
+        return self.limit
+
+    pub fn push(&mut self, value: u8) -> bool:
+        if self.used == self.limit:
+            return false
+        unsafe:
+            ptr.write(ptr.add(self.data, self.used), value)
+        self.used += 1
+        return true
+
+    pub fn append(&mut self, src: &[u8]) -> bool:
+        if src.len() > self.limit - self.used:
+            return false
+        if src.len() != 0:
+            unsafe:
+                ptr.copy(ptr.add(self.data, self.used), src.as_ptr(), src.len())
+            self.used += src.len()
+        return true
+
+    pub fn get(&self, index: usize) -> Option[u8]:
+        if index >= self.used:
+            return None
+        unsafe:
+            return Some(ptr.read(ptr.add(self.data, index)))
+
+    pub fn pop(&mut self) -> Option[u8]:
+        if self.used == 0:
+            return None
+        self.used -= 1
+        unsafe:
+            return Some(ptr.read(ptr.add(self.data, self.used)))
+
+## A fixed-capacity arena. Allocation returns an offset into the current epoch.
+pub struct Arena:
+    storage: ByteVec
+
+impl Arena:
+    pub fn new(capacity: usize, alignment: usize) -> Option[Arena]:
+        let storage = ByteVec.new(capacity, alignment)?
+        return Some(Arena(storage=storage))
+
+    pub fn reserve(&mut self, count: usize, align: usize) -> Option[usize]:
+        if count == 0 or align == 0 or (align & (align - 1)) != 0:
+            return None
+        let addr = ptr.address(self.storage.data) + self.storage.used
+        let pad = (align - addr % align) % align
+        let left = self.storage.limit - self.storage.used
+        if pad > left or count > left - pad:
+            return None
+        let start = self.storage.used + pad
+        unsafe:
+            ptr.fill(ptr.add(self.storage.data, self.storage.used), 0, pad + count)
+        self.storage.used = start + count
+        return Some(start)
+
+    pub fn write(&mut self, offset: usize, value: u8) -> bool:
+        if offset >= self.storage.used:
+            return false
+        unsafe:
+            ptr.write(ptr.add(self.storage.data, offset), value)
+        return true
+
+    pub fn get(&self, offset: usize) -> Option[u8]:
+        return self.storage.get(offset)
+
+    pub fn reset(&mut self):
+        self.storage.used = 0
+
+## Reusable equal-sized zeroed slots. Indices never confer unchecked access.
+pub struct Pool:
+    data: ByteVec
+    free: u64
+    width: usize
+
+impl Pool:
+    pub fn new(width: usize) -> Option[Pool]:
+        let size = width.checked_mul(64)?
+        let data = ByteVec.new(size, 1)?
+        return Some(Pool(data=data, free=u64.MAX, width=width))
+
+    pub fn acquire(&mut self) -> Option[u32]:
+        var i: u32 = 0
+        while i < 64:
+            let bit: u64 = 1
+            let mask = bit << i
+            if (self.free & mask) != 0:
+                self.free -= mask
+                unsafe:
+                    ptr.fill(ptr.add(self.data.data, usize.from(i) * self.width), 0, self.width)
+                return Some(i)
+            i += 1
+        return None
+
+    fn live(&self, slot: u32) -> bool:
+        let bit: u64 = 1
+        return slot < 64 and (self.free & (bit << slot)) == 0
+
+    pub fn release(&mut self, slot: u32) -> bool:
+        if not self.live(slot):
+            return false
+        let bit: u64 = 1
+        self.free += bit << slot
+        return true
+
+    pub fn read(&self, slot: u32, index: usize) -> Option[u8]:
+        if not self.live(slot) or index >= self.width:
+            return None
+        unsafe:
+            return Some(ptr.read(ptr.add(self.data.data, usize.from(slot) * self.width + index)))
+
+    pub fn write(&mut self, slot: u32, index: usize, value: u8) -> bool:
+        if not self.live(slot) or index >= self.width:
+            return false
+        unsafe:
+            ptr.write(ptr.add(self.data.data, usize.from(slot) * self.width + index), value)
+        return true

@@ -9,7 +9,7 @@ pub(super) enum Root {
 }
 impl Root {
     pub fn is_static(&self) -> bool {
-        matches!(self, Self::Static)
+        matches!(self, Self::Static) || matches!(self, Self::Input(_, life) if life == "'static")
     }
     pub fn allows_scope(&self, outside_owners: &BTreeSet<Local>) -> bool {
         match self {
@@ -50,6 +50,9 @@ pub(super) struct Origin {
     pub target: Target,
     /// Path within the value carrying this loan, distinct from the referent.
     pub stored: Vec<usize>,
+    /// The loan refers through a local reference slot. Do not put this
+    /// marker in the referent path, where it could split alias checks.
+    pub slot_reborrow: bool,
     pub mutable: bool,
     pub loan: Local,
     pub parents: BTreeSet<Local>,
@@ -60,6 +63,7 @@ impl Origin {
         Self {
             target: Target { root, path: vec![] },
             stored: vec![],
+            slot_reborrow: false,
             mutable,
             loan,
             parents: BTreeSet::new(),
@@ -208,11 +212,9 @@ impl State {
             } else if world.has_ref(&local.ty) {
                 let inputs = &sig.inputs[id];
                 for (path, life) in inputs {
-                    let root = if life == "'static" {
-                        Root::Static
-                    } else {
-                        Root::Input(id, life.clone())
-                    };
+                    // Even a static exclusive argument has its own loan
+                    // identity. Reborrows must suspend its parent as usual.
+                    let root = Root::Input(id, life.clone());
                     if let Some(sub_ty) = ty_at_region_path(world, &local.ty, path) {
                         let mut leaves = vec![];
                         let mut active = BTreeSet::new();

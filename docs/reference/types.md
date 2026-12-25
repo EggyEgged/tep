@@ -1,5 +1,10 @@
 # Values and types
 
+[Explicit layout](../systems/layout.md) specifies storage attributes and
+[vector operations](../systems/hardware.md) specify arithmetic and mask
+semantics on fixed arrays. The [byte transfer rules](../systems/allocators.md)
+cover raw pointers, byte order and unaligned integer loads and stores.
+
 [Handbook](../../README.md) · [Grammar](grammar.md) · [Memory](../systems/memory.md)
 
 A binding has one static type. Each integer type exposes `MIN` and `MAX` constants, including `usize.MAX` for target-sized length calculations. The compiler may infer that type from its initializer and uses. No operation silently changes the type of a stored value. The target determines pointer width and natural alignment.
@@ -35,7 +40,7 @@ struct Port:
 const HEADER: usize = 8
 ```
 
-Constants require a declared type. The initial constant evaluator supports primitive literals, named constants, tuples, array literals with fixed length, arithmetic, comparisons and boolean operators. Reject cycles, invalid operations and overflow at compile time. No user function calls, allocations or side effects. Constants denote values and have no guaranteed address identity.
+Constants require a declared type. The [constant evaluator](constants.md) supports primitive literals, named constants, tuples, plain records, fixed arrays, arithmetic, comparisons, boolean operators, layout queries and bounded calls to effect-free `const fn` bodies. Cycles, invalid operations and integer overflow are compile-time errors. Constants denote values and have no guaranteed address identity.
 
 ## Inference
 

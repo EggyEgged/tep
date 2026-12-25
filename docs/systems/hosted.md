@@ -1,4 +1,4 @@
-# Files, streams and processes in 0.3.0-dev.2
+# Files, streams and processes
 
 These experimental APIs require native std on x86-64 Linux with glibc.
 They block the calling thread. Below, host results are written as their
@@ -52,6 +52,10 @@ lexical operations without filesystem access, alongside `is_absolute`,
 `is_relative`, `parent`, `file_name`, `file_stem`, `extension`, and
 `components()`. `canonicalize()` resolves an existing path into a fallible
 owned `PathBuf`. See [path.tep](../../library/std/path.tep).
+
+### Parse a binary file
+
+Run `tep run examples/systems/binary.tep -- picture.bmp` on a bottom-up, uncompressed 24-bit BMP with a 40-byte information header. The [parser](../../examples/systems/binary.tep) uses `fs.read_bytes_limited` with a 16 MiB limit. It checks that four bytes remain before forming each raw pointer and reading an unaligned little-endian integer. The pixel loop validates row stride and image extent before counting nonwhite pixels. Padding bytes never count as pixels. Unsupported or malformed inputs exit with status 1. The [integration test](../../tools/tep/tests/compile_time.rs) generates a two-row fixture and checks malformed inputs in both native profiles.
 
 ## std.io and buffered files
 

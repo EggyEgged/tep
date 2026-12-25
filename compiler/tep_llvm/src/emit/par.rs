@@ -89,7 +89,7 @@ impl Emitter<'_> {
         let val = match f_ty {
             Ty::Fn(..) => {
                 let fn_ptr = self.reg(format!("load ptr, ptr {env_ptr}"));
-                self.reg(format!("call {ret_ll} {fn_ptr}({})", extra_args.join(", ")))
+                self.pointer_call(&fn_ptr, &extra_args.join(", "), ret_ty)
             }
             Ty::Closure(env) => {
                 let mut call_args = Vec::with_capacity(env.fields.len() + extra_args.len());

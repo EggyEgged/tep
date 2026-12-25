@@ -1,0 +1,58 @@
+import core.buffer
+import std.memory
+import core.ptr
+
+extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut u8
+
+extern "C" fn free(address: *mut u8)
+
+# A bounded allocation policy. Refuse requests larger than one page.
+
+fn page(size: usize, alignment: usize) -> *mut u8:
+    if size == 0 or size > 4096 or alignment > 4096:
+        return ptr.null_mut()
+    unsafe:
+        return aligned_alloc(4096, 4096)
+
+unsafe fn release(data: *mut u8) -> i32:
+    unsafe:
+        free(data)
+    return 0
+
+fn main():
+    unsafe:
+        ptr.set_allocator(page, release)
+    assert(memory.ByteVec.new(4097, 1).is_none())
+    var arena = memory.Arena.new(128, 64).expect("arena")
+    ptr.reset_allocator()
+    let first = arena.reserve(7, 1).expect("header")
+    let second = arena.reserve(16, 32).expect("aligned payload")
+    assert(first == 0 and second == 32)
+    assert(arena.write(second, 42))
+    assert(arena.reserve(128, 1).is_none())
+    print(arena.get(second).expect("payload"))
+    arena.reset()
+    assert(arena.get(first).is_none())
+    unsafe:
+        let raw = ptr.allocate_in(4, 16, page, release)
+        var list = memory.ByteVec.adopt(raw).expect("custom allocator")
+        assert(list.get(0).is_none())
+        assert(list.append("tep".bytes()))
+        assert(list.push(33))
+        assert(not list.push(0))
+        print(list.pop().expect("last"))
+    var pool = memory.Pool.new(8).expect("fixed slots")
+    let slot = pool.acquire().expect("slot")
+    assert(pool.write(slot, 7, 99))
+    assert(pool.release(slot))
+    assert(not pool.release(slot))
+    let next = pool.acquire().expect("recycle")
+    assert(next == slot)
+    print(pool.read(next, 7).expect("zeroed"))
+    var stack: [u8; 4] = [0, 0, 0, 0]
+    var fixed = buffer.FixedBuffer.new(&mut stack)
+    let pair = fixed.take(2).expect("pair")
+    pair[1] = 8
+    assert(fixed.take(3).is_none())
+    fixed.reset()
+    print(fixed.take(4).expect("whole")[1])

@@ -99,6 +99,35 @@ impl Checker<'_> {
             && self.lookup(alias).is_none()
             && let Some(module) = self.world.intrinsics.get(&(span.file, alias.into()))
         {
+            if module == "core.simd" {
+                return self.simd_call(method, args, span);
+            }
+            if matches!(
+                module.as_str(),
+                "core.arch" | "core.arch.x86_64" | "core.bytes"
+            ) || (module == "core.ptr"
+                && matches!(
+                    method,
+                    "write_volatile"
+                        | "read_volatile"
+                        | "write_unaligned"
+                        | "read_unaligned"
+                        | "cast"
+                        | "address"
+                        | "copy"
+                        | "move_bytes"
+                        | "fill"
+                        | "compare"
+                        | "allocate"
+                        | "deallocate"
+                        | "remaining"
+                        | "allocate_in"
+                        | "set_allocator"
+                        | "reset_allocator"
+                ))
+            {
+                return self.system_call(module, method, args, expected, span);
+            }
             if module.starts_with("std.") {
                 return self.host_call(module, method, args, span);
             }
@@ -192,9 +221,10 @@ impl Checker<'_> {
                         arity(args.len(), 2, span)?;
                         let ptr = self.expr(&args[0].1, None)?;
                         let raw_ty = self.ty(ptr);
-                        if !matches!(&raw_ty, Ty::Raw(..)) {
+                        let Ty::Raw(_, elem) = &raw_ty else {
                             return Err(Diagnostic::new("E0301", span, "expected a raw pointer"));
-                        }
+                        };
+                        self.world.ensure_sized(elem, span)?;
                         let count = self.expr(&args[1].1, Some(&Ty::USIZE))?;
                         return Ok(self.value(
                             raw_ty,
@@ -471,7 +501,14 @@ impl Checker<'_> {
             return Ok(self.value(out, Rvalue::Builtin(builtin, vec![a, b]), span));
         }
         if let Some(op @ ("size_of" | "align_of" | "offset_of")) = path.as_deref() {
-            return self.query_layout(op, args, span);
+            let number = self
+                .world
+                .layout_query(op, args, span, &self.sig.params, &mut vec![])?;
+            return Ok(self.constant(Ty::USIZE, Constant::Int(u128::from(number)), span));
+        }
+        if path.as_deref() == Some("cfg") {
+            let enabled = self.world.config.query_flag(args, span)?;
+            return Ok(self.constant(Ty::Bool, Constant::Bool(enabled), span));
         }
         if !qualified && let ExprKind::Field(base, field) = &callee.kind {
             if let Some(name) = base.path()
@@ -544,7 +581,10 @@ impl Checker<'_> {
                 "associated function has no receiver",
             ));
         }
-        arity(args.len(), sig.args.len() - skip, span)?;
+        let variadic = sig.import.is_some() && self.world.items[name].attr("variadic").is_some();
+        if !variadic || args.len() < sig.args.len() {
+            arity(args.len(), sig.args.len() - skip, span)?;
+        }
         if sig.unsafe_ && self.unsafe_depth == 0 {
             return Err(Diagnostic::new(
                 "E0601",
@@ -604,6 +644,28 @@ impl Checker<'_> {
             } else {
                 values.push(self.expr(e, Some(&expected))?)
             }
+        }
+        if variadic {
+            for (_, e) in &args[sig.args.len()..] {
+                let id = self.expr(e, None)?;
+                let t = self.inf.defaulted(&self.ty(id));
+                if !matches!(t, Ty::Float(_) | Ty::Raw(..))
+                    && !matches!(t,Ty::Int(i) if i.bits != 128)
+                {
+                    return Err(Diagnostic::new(
+                        "E0610",
+                        e.span,
+                        "C variadic arguments require integers up to 64 bits, floats or raw pointers",
+                    ));
+                }
+                self.expect(id, &t, e.span)?;
+                values.push(id);
+            }
+            return Ok(self.value(
+                sig.output.clone(),
+                Rvalue::Builtin(Builtin::System(SystemOp::Variadic(name.into())), values),
+                span,
+            ));
         }
         let ret_ty = sig.output.substitute(&substitutions);
         let result_ty = if sig.async_ {
@@ -925,6 +987,14 @@ impl Checker<'_> {
                 return Ok(self.value(sig.output.clone(), Rvalue::Call(key, values), span));
             }
         }
+        if name == "discriminant"
+            && let Some((def, _)) = self.world.def(&ty)
+            && def.is_enum()
+            && let Some(tag) = def.repr.as_deref().and_then(Ty::primitive)
+        {
+            arity(args.len(), 0, span)?;
+            return Ok(self.value(tag, Rvalue::Tag(obj.place), span));
+        }
         if ty.is_adt("Vec") && name == "contains" {
             arity(args.len(), 1, span)?;
             return self.contains_item(obj, &args[0].1, span);
@@ -1008,53 +1078,6 @@ impl Checker<'_> {
             field.span,
             format!("'{ty}' has no method '{name}'"),
         ))
-    }
-    fn query_layout(
-        &mut self,
-        op: &str,
-        args: &[(Option<Name>, Expr)],
-        span: Span,
-    ) -> DResult<Local> {
-        arity(args.len(), if op == "offset_of" { 2 } else { 1 }, span)?;
-        let expr = &args[0].1;
-        let name = expr
-            .path()
-            .ok_or_else(|| Diagnostic::new("E0301", expr.span, "expected a named type"))?;
-        let annotation = Type::named(Name::new(name, expr.span));
-        let ty = self.world.value_with(&annotation, &self.sig.params)?;
-        let layout = self.world.layout(&ty, expr.span)?;
-        let number = match op {
-            "size_of" => layout.size,
-            "align_of" => layout.align,
-            _ => {
-                let field = &args[1].1;
-                let Some((def, _)) = self.world.def(&ty) else {
-                    return Err(Diagnostic::new(
-                        "E0301",
-                        expr.span,
-                        "expected a record type",
-                    ));
-                };
-                let ExprKind::Name(n) = &field.kind else {
-                    return Err(Diagnostic::new(
-                        "E0301",
-                        field.span,
-                        "expected a field name",
-                    ));
-                };
-                let i = def
-                    .fields
-                    .iter()
-                    .position(|m| m.name == *n)
-                    .ok_or_else(|| unknown(n, field.span))?;
-                let member = &def.fields[i];
-                if !member.public && member.span.file != span.file {
-                    return Err(Diagnostic::new("E0210", field.span, "field is private"));
-                }
-                layout.offsets[i]
-            }
-        };
-        Ok(self.constant(Ty::USIZE, Constant::Int(u128::from(number)), span))
     }
     fn primitive_fn(
         &mut self,

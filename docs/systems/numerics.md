@@ -1,4 +1,12 @@
-# Math, random values and time in 0.3.0-dev.2
+# Vectors, math, random values and time
+
+For fixed-width numerical work, [core.simd](hardware.md) uses ordinary fixed
+arrays, checked lane access, comparisons, masks, shuffles and reductions.
+The [dot product](../../examples/systems/simd.tep) handles four lanes and
+a scalar tail. Integer vector addition, subtraction, multiplication and sum
+wrap at the lane width. Use [core.bytes](allocators.md) for byte order.
+
+## Hosted numeric modules
 
 These experimental modules require the std layer. [numeric.tep](../../examples/numeric.tep)
 and [datetime.tep](../../examples/datetime.tep) run with both the interpreter

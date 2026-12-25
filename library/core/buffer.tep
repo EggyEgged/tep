@@ -1,0 +1,18 @@
+## Bump allocation from caller-provided initialized bytes, including stack arrays.
+pub struct FixedBuffer['a]:
+    buffer: &'a mut [u8]
+    next: usize
+
+impl['a] FixedBuffer['a]:
+    pub fn new(buffer: &'a mut [u8]) -> FixedBuffer['a]:
+        return FixedBuffer(buffer=buffer, next=0)
+
+    pub fn take(&mut self, count: usize) -> Option[&mut [u8]]:
+        if count > self.buffer.len() - self.next:
+            return None
+        let start = self.next
+        self.next += count
+        return Some(&mut self.buffer[start..self.next])
+
+    pub fn reset(&mut self):
+        self.next = 0

@@ -233,3 +233,78 @@ int main(void) {
     );
     success(&mut Command::new(d.join("cb_probe")));
 }
+
+#[test]
+fn independent_systems_layout_probe() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/ffi");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    for profile in ["dev", "release"] {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_tep"))
+                .args([
+                    "build",
+                    "--profile",
+                    profile,
+                    "--emit",
+                    "staticlib",
+                    "--out-dir",
+                ])
+                .arg(path)
+                .arg(fixtures.join("representation.tep")),
+        );
+        success(
+            Command::new("gcc")
+                .args(["-std=c17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-I"])
+                .arg(path)
+                .arg(fixtures.join("representation.c"))
+                .arg(path.join("representation.a"))
+                .arg("-o")
+                .arg(path.join("probe")),
+        );
+        success(&mut Command::new(path.join("probe")));
+    }
+}
+
+#[test]
+fn representation_oracle_and_native() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/systems/layout.tep");
+    for args in [&["interpret"][..], &["run"], &["run", "--release"]] {
+        let output = success(Command::new(env!("CARGO_BIN_EXE_tep")).args(args).arg(&src));
+        assert_eq!(
+            output,
+            b"514\n1\n5\n16\n1065353216\n1065353225\n5\n1\n101\n4294967301\n3\n"
+        );
+    }
+}
+
+#[test]
+fn opaque_sink_callbacks_and_variadic_promotions() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/systems/native");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    for profile in ["dev", "release"] {
+        for (kind, ext) in [("staticlib", "a"), ("cdylib", "so")] {
+            success(
+                Command::new(env!("CARGO_BIN_EXE_tep"))
+                    .args(["build", "--profile", profile, "--emit", kind, "--out-dir"])
+                    .arg(path)
+                    .arg(fixtures.join("transform.tep")),
+            );
+            let header = std::fs::read_to_string(path.join("transform.h")).unwrap();
+            assert!(header.contains("struct Sink;"));
+            assert!(!header.contains("struct Sink {"));
+            success(
+                Command::new("gcc")
+                    .args(["-std=c17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-I"])
+                    .arg(path)
+                    .arg(fixtures.join("driver.c"))
+                    .arg(path.join(format!("transform.{ext}")))
+                    .arg("-o")
+                    .arg(path.join("probe")),
+            );
+            let stdout = success(Command::new(path.join("probe")).arg("Native bytes!"));
+            assert_eq!(stdout, b"NATIVE BYTES!\nstatus=0 bytes=13 weight=1.5\n");
+        }
+    }
+}

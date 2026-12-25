@@ -10,6 +10,7 @@ pub(super) enum Value {
     BoxObject(usize, Ty, Vec<String>),
     VecIntoIter(usize, usize, usize, usize),
     Scalar(Constant),
+    Raw { base: usize, offset: usize },
     Fields(Vec<Value>),
     Enum(usize, Box<Value>),
     Owner(usize),
@@ -265,7 +266,19 @@ impl Machine<'_> {
             return Err(failure(span, "invalid local index"));
         }
         let mut at = Address::new(base + p.base);
-        for part in &p.path {
+        let mut path = p.path.as_slice();
+        if matches!(path.last(), Some(Projection::Field(_))) {
+            self.place_ty_checked(body, p, span)?;
+            if self
+                .program
+                .world
+                .record_field(body, p)
+                .is_some_and(|(d, _)| d.storage.overlaps())
+            {
+                path = &path[..path.len() - 1];
+            }
+        }
+        for part in path {
             at = match part {
                 Projection::Field(i) => at.field(*i),
                 Projection::Variant(i) => at.variant(*i),

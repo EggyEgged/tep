@@ -88,6 +88,7 @@ fn verify_inner(
             for origin in &state.origins[local] {
                 let valid = match &origin.target.root {
                     Root::Static => true,
+                    Root::Input(_, life) if life == "'static" => true,
                     Root::Input(_, life) => {
                         let matches = match_regions(&sig.result_life, &origin.stored);
                         !matches.is_empty() && matches.iter().all(|(_, expected)| life == *expected)
@@ -386,6 +387,25 @@ impl Point<'_> {
 
     fn check_scope_spawn_origins(&self, source: &Origins) -> DResult<()> {
         for origin in source {
+            // A reborrow through a local reference slot keeps the slot live
+            // for conflict checking. The worker receives the pointed-to
+            // value, not the address of the slot. Require a proof for every
+            // reaching definition and never extend this to a raw pointer.
+            if let Root::Owner(slot) = origin.target.root
+                && origin.slot_reborrow
+                && origin.target.path.is_empty()
+                && matches!(self.body.ty(slot), Ty::Ref(..))
+            {
+                let sources = &self.state.origins[slot];
+                if !sources.is_empty()
+                    && sources.iter().all(|inner| {
+                        inner.target.root.allows_scope(self.outside_owners)
+                            && (!origin.mutable || inner.mutable)
+                    })
+                {
+                    continue;
+                }
+            }
             if !origin.target.root.allows_scope(self.outside_owners) {
                 return Err(Diagnostic::new(
                     "E0411",
@@ -473,7 +493,15 @@ impl Point<'_> {
     }
     fn access(&self, p: &Place, access: Access) -> DResult<()> {
         let direct = p.path.iter().all(|x| matches!(x, Projection::Field(_)));
-        if access != Access::End && !(access == Access::Write && direct) {
+        // An overlapping member write may read the rest of the storage word.
+        // It cannot serve as partial re-initialization after moving the owner.
+        let init = access == Access::Write
+            && direct
+            && !self
+                .world
+                .record_field(self.body, p)
+                .is_some_and(|(d, _)| d.storage.overlaps());
+        if access != Access::End && !init {
             for (missing, &moved) in &self.state.missing {
                 if overlaps(p, missing) {
                     let name = self.name(p.base);
@@ -552,9 +580,9 @@ impl Point<'_> {
             ));
         }
         for (target, through) in self.targets(p)? {
-            if matches!(target.root, Root::Raw | Root::Static) {
-                continue;
-            }
+            // Storage lifetime and the permission to write are independent.
+            // A shared outer reference remains shared even when static or
+            // derived from raw storage inside an unsafe wrapper.
             if let Some(authority) = &through
                 && access.mutates()
                 && !authority.mutable
@@ -565,6 +593,9 @@ impl Point<'_> {
                     "cannot write through a shared borrow",
                 )
                 .label(authority.span, "shared borrow here"));
+            }
+            if matches!(target.root, Root::Raw | Root::Static) {
+                continue;
             }
             for ((slot, path), &future) in self.live {
                 for origin in &self.state.origins[*slot] {
@@ -644,6 +675,7 @@ impl Point<'_> {
             origins.insert(Origin {
                 stored: vec![],
                 target,
+                slot_reborrow: false,
                 mutable,
                 loan: dst,
                 parents,
@@ -651,6 +683,23 @@ impl Point<'_> {
             });
         }
         Ok(origins)
+    }
+    // Keep the outer slot as an aliasing and liveness anchor. Mark only
+    // the exact value reborrow, never an ordinary borrow of the slot.
+    fn slot_reborrow(&self, dst: Local, p: &Place, mutable: bool) -> DResult<Origins> {
+        let origins = self.borrow(dst, p, mutable)?;
+        Ok(origins
+            .into_iter()
+            .map(|mut origin| {
+                if let Root::Owner(slot) = origin.target.root
+                    && origin.target.path.is_empty()
+                    && matches!(self.body.ty(slot), Ty::Ref(..))
+                {
+                    origin.slot_reborrow = true;
+                }
+                origin
+            })
+            .collect())
     }
     fn read(&mut self, p: &Place, consume: bool) -> DResult<Origins> {
         let ty = self.world.place_ty(self.body, p);
@@ -702,6 +751,19 @@ impl Point<'_> {
             // that container loan. For a Copy shared reference field (e.g. `&'a T`
             // inside `&mut RefIter['a, T]`), preserve its explicit stored origin
             // when tracked separately behind `DEREF_STEP`.
+            Rvalue::Borrow(m, p)
+                if p.path == [Projection::Deref, Projection::Deref]
+                    && matches!(self.body.ty(p.base), Ty::Ref(_, t) if matches!(t.as_ref(), Ty::Ref(..))) =>
+            {
+                origins = self.slot_reborrow(dst, p, *m)?;
+            }
+            Rvalue::Read(p)
+                if p.path == [Projection::Deref]
+                    && matches!(self.body.ty(p.base), Ty::Ref(..))
+                    && matches!(ty, Ty::Ref(..)) =>
+            {
+                origins = self.slot_reborrow(dst, p, matches!(ty, Ty::Ref(true, _)))?;
+            }
             Rvalue::Read(p)
                 if matches!(ty, Ty::Ref(false, _))
                     && has_non_box_deref(self.world, self.body, p) =>
@@ -815,7 +877,7 @@ impl Point<'_> {
                     }
                     for origin in &source {
                         for (input, life) in match_regions(&sig.inputs[index], &origin.stored) {
-                            if life == "'static" && origin.target.root != Root::Static {
+                            if life == "'static" && !origin.target.root.is_static() {
                                 return Err(Diagnostic::new(
                                     "E0411",
                                     self.span,
@@ -853,7 +915,7 @@ impl Point<'_> {
                                 continue;
                             }
                             for elem_origin in project(&self.state.origins[owner_id], tail) {
-                                if life == "'static" && elem_origin.target.root != Root::Static {
+                                if life == "'static" && !elem_origin.target.root.is_static() {
                                     return Err(Diagnostic::new(
                                         "E0411",
                                         self.span,
@@ -872,7 +934,11 @@ impl Point<'_> {
                     }
                 }
                 for (path, life) in &sig.result_life {
-                    if life == "'static" {
+                    if life == "'static"
+                        && !origins
+                            .iter()
+                            .any(|o| &o.stored == path && o.target.root.is_static())
+                    {
                         let mut o = Origin::new(Root::Static, false, dst, self.span);
                         o.stored = path.clone();
                         origins.insert(o);

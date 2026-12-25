@@ -1,7 +1,7 @@
 //! Native emission from checked MIR. Clang consumes LLVM IR directly.
 mod emit;
 use anyhow::{Context, Result, bail};
-pub use emit::{emit_entry, llvm_ir};
+pub use emit::{emit_entry, llvm_ir, llvm_ir_for};
 use std::{env, fs, path::Path, process::Command};
 
 pub const HOST: &str = "x86_64-pc-linux-gnu";
@@ -107,6 +107,80 @@ pub fn compile_linked(
             }
         }
         execute(&mut linker)?;
+    }
+    Ok(())
+}
+
+/// x86-64 System V data layout, no hosted startup, loader or libraries.
+pub const BARE: &str = "x86_64-unknown-none-elf";
+
+pub fn compile_image(
+    ir: &str,
+    output: &Path,
+    kind: Artifact,
+    profile: &str,
+    entry: &str,
+    startup: &Path,
+    script: &Path,
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("module.ll");
+    fs::write(&source, ir)?;
+    let object = dir.path().join("module.o");
+    let mut cmd = clang();
+    cmd.args([
+        "-target",
+        BARE,
+        "-ffreestanding",
+        "-fno-pic",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-mno-red-zone",
+        match profile {
+            "release" => "-O3",
+            "size" => "-Oz",
+            _ => "-O0",
+        },
+        if kind == Artifact::Assembly {
+            "-S"
+        } else {
+            "-c"
+        },
+    ]);
+    execute(
+        cmd.arg(source)
+            .arg("-o")
+            .arg(if kind == Artifact::Executable {
+                &object
+            } else {
+                output
+            }),
+    )?;
+    if kind == Artifact::Executable {
+        let boot = dir.path().join("startup.o");
+        execute(
+            clang()
+                .args(["-target", BARE, "-x", "assembler", "-c"])
+                .arg(startup)
+                .arg("-o")
+                .arg(&boot),
+        )?;
+        execute(
+            Command::new("ld.lld")
+                .args([
+                    "-static",
+                    "--fatal-warnings",
+                    "--gc-sections",
+                    "-e",
+                    entry,
+                    "-T",
+                ])
+                .arg(script)
+                .arg(&boot)
+                .arg(object)
+                .arg("-o")
+                .arg(output),
+        )?;
     }
     Ok(())
 }

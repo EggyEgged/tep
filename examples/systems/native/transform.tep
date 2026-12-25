@@ -1,0 +1,53 @@
+import core.slice
+
+pub opaque struct Sink
+
+@variadic
+extern "C" fn snprintf(out: *mut u8, n: usize, format: *const u8) -> i32
+
+fn uppercase(byte: u8) -> u8:
+    if byte >= 97 and byte <= 122:
+        return byte - 32
+    return byte
+
+## Returns a stateless mapper callable while this library is loaded.
+@export("tep_uppercase")
+pub extern "C" fn get_uppercase() -> fn(u8) -> u8:
+    return uppercase
+
+## The input must remain readable, initialized and unchanged throughout the call.
+## Pass a live sink and valid callbacks. Neither callback may unwind or retain data.
+@export("tep_transform")
+pub unsafe extern "C" fn transform(
+    data: *const u8,
+    n: usize,
+    sink: *mut Sink,
+    map: fn(u8) -> u8,
+    put: fn(*mut Sink, u8) -> (),
+) -> i32:
+    if n == 0:
+        return 0
+    if sink.is_null() or data.is_null() or n > usize.MAX / 2:
+        return 1
+    unsafe:
+        # The host owns the byte buffer and sink. No borrowed view escapes.
+        let bytes: &[u8] = slice.from_raw_parts(data, n)
+        for byte in bytes:
+            put(sink, map(*byte))
+    return 0
+
+## out must address capacity writable bytes. Result follows snprintf conventions.
+@export("tep_report")
+pub unsafe extern "C" fn report(
+    out: *mut u8,
+    capacity: usize,
+    status: i8,
+    count: u16,
+    weight: f32,
+) -> i32:
+    if out.is_null() and capacity > 0:
+        return -1
+    let format = "status=%d bytes=%d weight=%.1f\0"
+    unsafe:
+        # The literal is terminated, and C promotes i8/u16 to int and f32 to double.
+        return snprintf(out, capacity, format.bytes().as_ptr(), status, count, weight)

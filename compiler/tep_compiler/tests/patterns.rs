@@ -434,3 +434,81 @@ fn run():
     .unwrap_err();
     assert_eq!(err[0].code, "E0502", "{err:?}");
 }
+
+#[test]
+fn special_storage_access_rules() {
+    let word = "union Word:\n    x: u32\n    y: f32\n";
+    for body in [
+        "let v = Word(x=5)\n    print(v.y)",
+        "var v = Word(x=5)\n    v.y = 2.0",
+        "let Word(x=n, ..) = Word(x=5)",
+    ] {
+        reject("E0601", &format!("{word}fn f():\n    {body}"));
+    }
+    for body in [
+        "let v = Word(x=1, y=2.0)",
+        "let v = Word()",
+        "let v = Word(x=5)\n    unsafe:\n        let address = &v.y",
+    ] {
+        reject("E0610", &format!("{word}fn f():\n    {body}"));
+    }
+    reject("E0610", "union Owner:\n    text: String\n    n: u8");
+    reject(
+        "E0610",
+        "@packed\nstruct Packet:\n    x: u8\n    y: u64\nfn f(p: &Packet):\n    let r = &p.y",
+    );
+    reject(
+        "E0610",
+        "struct Bits:\n    n: u8: 3\nfn f(b: &mut Bits):\n    let r = &mut b.n",
+    );
+    reject(
+        "E0401",
+        "struct Bits:\n    n: u8: 3\nfn f():\n    var b = Bits(n=2)\n    drop(b)\n    b.n = 1",
+    );
+}
+
+#[test]
+fn invalid_representations() {
+    for code in [
+        "@align(0)\nstruct Bad:\n    n: u8",
+        "@align(3)\nstruct Bad:\n    n: u8",
+        "@align(32)\nstruct Bad:\n    n: u8",
+        "@packed\n@align(2)\nstruct Bad:\n    n: u8",
+        "struct Bad:\n    n: i8: 3",
+        "struct Bad:\n    n: u8: 0",
+        "struct Bad:\n    n: u8: 4\n    m: u8: 5",
+        "struct Bad:\n    n: u8: 4\n    m: u16: 4",
+        "enum Bad:\n    Unspecified = 7",
+        "@repr(u8)\nenum Bad:\n    A = 255\n    B",
+        "@repr(u8)\nenum Bad:\n    A = 5\n    B\n    C = 6",
+        "@repr(u8)\nenum Bad:\n    A(i32) = 5",
+    ] {
+        reject("E0610", code);
+    }
+}
+
+#[test]
+fn opaque_c_handles_are_pointer_only() {
+    for code in [
+        "fn f(h: Handle):\n    pass",
+        "fn f(h: &Handle):\n    pass",
+        "fn f(h: *mut Handle):\n    unsafe:\n        let x = *h",
+        "fn f(h: *mut Handle):\n    unsafe:\n        let x = ptr.add(h, 1)",
+        "fn f():\n    let x = Handle()",
+        "fn f():\n    print(size_of(Handle))",
+        "struct Bad:\n    h: Handle",
+    ] {
+        reject(
+            "E0610",
+            &format!("import core.ptr\nopaque struct Handle\n{code}"),
+        );
+    }
+    reject(
+        "E0610",
+        "@variadic\nextern \"C\" fn consume(n: usize)\nfn f():\n    unsafe:\n        consume(1, true)",
+    );
+    reject(
+        "E0601",
+        "@variadic\nextern \"C\" fn consume(n: usize)\nfn f():\n    consume(1, 1)",
+    );
+}

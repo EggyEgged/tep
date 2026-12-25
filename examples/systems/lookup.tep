@@ -1,0 +1,27 @@
+## Four-bit population counts, generated at compile time.
+type Table[const N: usize] = [usize; N]
+
+const fn popcount(n: usize) -> usize:
+    var bits = n
+    var count: usize = 0
+    while bits != 0:
+        if bits & 1 != 0:
+            count += 1
+        bits >>= 1
+    return count
+
+const fn lookup() -> Table[16]:
+    var counts: Table[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..counts.len():
+        counts[i] = popcount(i)
+    return counts
+
+const COUNTS: Table[16] = lookup()
+
+const_assert(COUNTS[0] == 0 and COUNTS[15] == 4)
+
+fn main():
+    let counts = COUNTS
+    for n in 0..counts.len():
+        assert(counts[n] == popcount(n))
+        print(counts[n])

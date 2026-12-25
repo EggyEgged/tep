@@ -166,6 +166,7 @@ pub enum Builtin {
     PtrNull,
     PtrFromRef,
     PtrFromAddr,
+    System(SystemOp),
     RawRead,
     PtrAdd,
     IsNull,
@@ -524,3 +525,49 @@ pub const MATH: &[(&str, &str, usize)] = &[
     ("log1p", "log1p", 1),
     ("copysign", "copysign", 2),
 ];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SystemOp {
+    Vector(VectorOp),
+    Variadic(String),
+    Asm {
+        template: String,
+        constraints: String,
+    },
+    Feature {
+        edx: bool,
+        bit: u8,
+    },
+    Fence(bool),
+    Load {
+        volatile: bool,
+    },
+    Store {
+        volatile: bool,
+    },
+    Cast,
+    Address,
+    ByteSwap,
+    Copy,
+    Move,
+    Fill,
+    Compare,
+    Allocate,
+    Deallocate,
+    Remaining,
+    AllocateIn,
+    SetAllocator,
+    ResetAllocator,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VectorOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Lt,
+    Sum,
+    Shuffle(Vec<usize>),
+}

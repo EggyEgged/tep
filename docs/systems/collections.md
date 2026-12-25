@@ -1,4 +1,11 @@
-# Collections in 0.3.0-dev.2
+# Collections
+
+For fixed-capacity bytes, [std.memory.ByteVec](allocators.md) tracks
+initialization and accepts ownership of a custom allocation. The hosted
+allocator selection applies to these explicit storage APIs. Ordinary
+collections below retain their original allocation and release paths.
+
+## General-purpose collections
 
 These experimental APIs require the allocation layer. Import each named type or
 trait, for example `import alloc.collections.TreeMap`. The implementation is

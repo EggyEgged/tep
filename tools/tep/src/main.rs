@@ -5,6 +5,7 @@ mod harness;
 mod lsp;
 mod modules;
 mod package;
+mod target;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use package::Graph;
@@ -171,12 +172,21 @@ impl Project {
 }
 #[derive(Clone, Args)]
 struct Common {
+    /// Enable a compile-time flag (repeatable). Target flags are set by the compiler.
+    #[arg(long, value_parser = parse_flag)]
+    cfg: Vec<String>,
     /// A single UTF-8 .tep source.
     file: Option<PathBuf>,
     #[command(flatten)]
     project: Project,
     #[arg(long)]
     lib: bool,
+    /// Build or check a core-only image using a trusted freestanding target TOML.
+    #[arg(long)]
+    target: Option<PathBuf>,
+    /// Select the minimum x86-64 CPU for generated code.
+    #[arg(long, value_parser=["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"])]
+    target_cpu: Option<String>,
     #[arg(long, conflicts_with = "profile")]
     release: bool,
     #[arg(long,value_parser=["dev","release","test","size"])]
@@ -200,6 +210,17 @@ enum Emit {
     Header,
     Staticlib,
     Cdylib,
+}
+fn parse_flag(key: &str) -> std::result::Result<String, String> {
+    if key.is_empty()
+        || key.starts_with("target_")
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_=-.".contains(&b))
+    {
+        return Err("expected a nonempty flag using letters, digits, _, -, = or . without the reserved target_ prefix".into());
+    }
+    Ok(key.to_owned())
 }
 impl Common {
     fn profile(&self) -> &str {
@@ -301,6 +322,22 @@ fn execute(mut action: Action) -> Result<i32> {
 }
 
 fn execute_one(action: Action) -> Result<i32> {
+    match &action {
+        Action::Doc { common, .. }
+        | Action::Test { common, .. }
+        | Action::Interpret(common)
+        | Action::Lint { common, .. }
+        | Action::Tokens(common)
+        | Action::Ast(common)
+            if common.target.is_some() || common.target_cpu.is_some() =>
+        {
+            bail!("target options are supported for build, check and hosted run")
+        }
+        Action::Run { common, .. } if common.target.is_some() => {
+            bail!("use build for freestanding targets and run images in an emulator")
+        }
+        _ => {}
+    }
     let is_lint = matches!(action, Action::Lint { .. });
     let deny = matches!(
         action,
@@ -450,6 +487,9 @@ fn execute_one(action: Action) -> Result<i32> {
     } else {
         vec![common.file.clone().unwrap()]
     };
+    if common.target.is_some() && graph.is_some() {
+        paths.retain(|p| p.ends_with("main.tep"))
+    }
     if common.lib && graph.is_some() {
         paths.retain(|p| p.ends_with("lib.tep"))
     }
@@ -513,6 +553,16 @@ impl BuildPlan<'_> {
             missing_docs,
             is_lint,
         } = self;
+        let board = common
+            .target
+            .as_deref()
+            .map(target::Board::load)
+            .transpose()?;
+        if board.is_some()
+            && (common.lib || matches!(emit, Some(Emit::Staticlib | Emit::Cdylib | Emit::Header)))
+        {
+            bail!("freestanding targets build images, assembly, IR or objects");
+        }
         // Pre-frontend incremental cache check for builds that write an artifact file.
         let planned_exec = if let Some(g) = graph {
             file == g.root.join("src/main.tep")
@@ -544,7 +594,11 @@ impl BuildPlan<'_> {
             let dir = common
                 .project
                 .build_root(g)
-                .join(HOST)
+                .join(if board.is_some() {
+                    tep_llvm::BARE
+                } else {
+                    HOST
+                })
                 .join(common.profile())
                 .join(if planned_is_lib { "lib" } else { "bin" });
             Some(out_dir.unwrap_or(&dir).join(&g.node().name))
@@ -570,7 +624,9 @@ impl BuildPlan<'_> {
             }
             output.clone().unwrap_or(p)
         });
-        let cache_eligible = !check_only
+        let cache_eligible = board.is_none()
+            && common.target_cpu.is_none()
+            && !check_only
             && !interpret
             && run.is_none()
             && !deny
@@ -649,7 +705,7 @@ impl BuildPlan<'_> {
         if matches!(emit, Some(Emit::Header | Emit::Staticlib | Emit::Cdylib)) {
             config.executable = false
         }
-        let is_lib = !config.executable;
+        let is_lib = !config.executable && board.is_none();
         if is_lib && run.is_some() {
             eprintln!("cannot run a library target");
             return Ok(2);
@@ -704,6 +760,9 @@ impl BuildPlan<'_> {
         if deny && !program.warnings.is_empty() {
             return Ok(1);
         }
+        if board.is_some() && !program.world.libraries().is_empty() {
+            bail!("freestanding images cannot request hosted libraries via @link");
+        }
         if check_only {
             return Ok(0);
         }
@@ -729,7 +788,12 @@ impl BuildPlan<'_> {
         let ir = if emit == Some(Emit::Header) {
             program.world.header()
         } else {
-            tep_llvm::llvm_ir(&program, &db)?
+            tep_llvm::llvm_ir_for(
+                &program,
+                &db,
+                common.target_cpu.as_deref(),
+                board.as_ref().and_then(|t| t.panic_handler.as_deref()),
+            )?
         };
         if emit == Some(Emit::Header) && output.is_none() && out_dir.is_none() {
             print!("{ir}");
@@ -761,7 +825,11 @@ impl BuildPlan<'_> {
             let dir = common
                 .project
                 .build_root(g)
-                .join(HOST)
+                .join(if board.is_some() {
+                    tep_llvm::BARE
+                } else {
+                    HOST
+                })
                 .join(common.profile())
                 .join(if is_lib { "lib" } else { "bin" });
             out_dir.unwrap_or(&dir).join(&g.node().name)
@@ -794,11 +862,23 @@ impl BuildPlan<'_> {
         )?;
         // The system linker chooses the actual file behind each -l input. Until
         // we can fingerprint that resolution, always relink external libraries.
-        let reuse = libs.is_empty() || !matches!(kind, Artifact::Executable | Artifact::Shared);
+        // Linker scripts can include other scripts. Always relink board images.
+        let reuse = board.is_none()
+            && (libs.is_empty() || !matches!(kind, Artifact::Executable | Artifact::Shared));
         let fresh = artifact::publish(&path, &key, reuse, |temp| {
             if matches!(emit, Some(Emit::Ir | Emit::Header)) {
                 fs::write(temp, &ir)?;
                 Ok(())
+            } else if let Some(board) = &board {
+                tep_llvm::compile_image(
+                    &ir,
+                    temp,
+                    kind,
+                    common.profile(),
+                    &board.entry,
+                    &board.startup,
+                    &board.linker_script,
+                )
             } else {
                 tep_llvm::compile_linked(&ir, temp, kind, common.profile(), &libs, hosted)
             }

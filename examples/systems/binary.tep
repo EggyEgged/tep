@@ -1,0 +1,78 @@
+import core.bytes
+import core.ptr
+import std.env
+import std.fs
+
+## BITMAPFILEHEADER plus a 40-byte BITMAPINFOHEADER.
+const HEADER: usize = 54
+
+const LIMIT: usize = 16777216
+
+## Return None on a short input. Never construct a misaligned u32 reference.
+fn word(data: &[u8], at: usize) -> Option[u32]:
+    if at > data.len() or data.len() - at < size_of(u32):
+        return None
+    unsafe:
+        # Four initialized bytes in one live, shared slice. Every u32 bit pattern is valid.
+        let start = ptr.add(data.as_ptr(), at)
+        let p: *const u32 = ptr.cast(start)
+        return Some(bytes.from_le(ptr.read_unaligned(p)))
+
+struct Picture:
+    width: usize
+    height: usize
+    nonwhite: usize
+
+## One plane, 24 bits per pixel, uncompressed, positive dimensions.
+fn inspect(data: &[u8]) -> Option[Picture]:
+    if data.len() < HEADER or data.len() > LIMIT:
+        return None
+    if data[0] != 0x42 or data[1] != 0x4d or usize.from(word(data, 2)?) != data.len():
+        return None
+    if word(data, 14)? != 40 or word(data, 26)? != 0x00180001 or word(data, 30)? != 0:
+        return None
+    let start = usize.from(word(data, 10)?)
+    let width = usize.from(word(data, 18)?)
+    let height = usize.from(word(data, 22)?)
+    if start < HEADER or start > data.len() or width == 0 or height == 0:
+        return None
+    if width > LIMIT or height > LIMIT:
+        return None
+    let stride = ((width * 3 + 3) / 4) * 4
+    if height > (data.len() - start) / stride:
+        return None
+    let image_size = usize.from(word(data, 34)?)
+    if image_size != 0 and image_size != stride * height:
+        return None
+    var ink: usize = 0
+    for y in 0..height:
+        let row = start + y * stride
+        for x in 0..width:
+            let i = row + 3 * x
+            if data[i] != 255 or data[i + 1] != 255 or data[i + 2] != 255:
+                ink += 1
+    return Some(Picture(width=width, height=height, nonwhite=ink))
+
+fn main() -> i32:
+    let args = match env.args():
+        case Ok(values):
+            values
+        case Err(error):
+            eprint(error)
+            return 2
+    if args.len() != 2:
+        eprint("usage: binary FILE.bmp")
+        return 2
+    let data = match fs.read_bytes_limited(&args[1], LIMIT):
+        case Ok(contents):
+            contents
+        case Err(error):
+            eprint(error)
+            return 1
+    match inspect(&data):
+        case Some(image):
+            print(f"{image.width}x{image.height} nonwhite={image.nonwhite}")
+            return 0
+        case None:
+            eprint("invalid or unsupported 24-bit BMP")
+            return 1

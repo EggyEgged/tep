@@ -8,6 +8,12 @@ The `tep` executable owns the developer workflow. This page sets the target cont
 
 The current build supports single files and local packages on x86-64 Linux.
 Use `tep help` and `tep help COMMAND` to check implemented options.
+For core-only board images, pass `--target path/to/board.toml` to `build` or
+`check`. See [freestanding builds](../systems/embedded.md#build-and-boot-the-x86-64-demonstrations).
+Use `--target-cpu x86-64` or `x86-64-v2`, `x86-64-v3`, `x86-64-v4` on
+`build` or hosted `run` to select a minimum CPU for LLVM code generation.
+Ensure the destination supports all selected instructions and register state.
+This flag does not insert runtime dispatch.
 In a package, `tep add math --path ../math --requirement '^0.1'` adds a local
 library and `tep remove math` removes it. The path is relative to the invoking
 directory and is recorded relative to the manifest. Resolution precedes both edits.
@@ -125,6 +131,10 @@ build/
 ```
 
 Generated headers accompany C library artifacts. Write completed outputs by atomic replacement when supported. A failed build must never mark an incomplete artifact fresh. A prior executable may remain on disk, but `tep run` never launches it after a build failure.
+
+### Compile-time flags
+
+Repeat `--cfg NAME` to enable [conditional declarations](../reference/constants.md). For example, `tep check app.tep --cfg wide --cfg trace` enables both flags. Built-in target facts use a reserved `target_` prefix. Changing the flag list invalidates the pre-frontend cache.
 
 ### Incremental builds
 

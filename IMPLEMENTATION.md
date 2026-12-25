@@ -10,6 +10,75 @@ Use stable Rust with Cargo, rustfmt and Clippy. The initial host is x86-64 Linux
 Clang/LLVM 23 and a system C toolchain. Use `cargo test --workspace --locked` as the
 workspace test command. Keep new code formatted and add a regression test for each fix.
 
+## 0.5.0-dev.1 systems implementation
+
+The [systems examples](examples/systems/README.md) exercise the full pipeline.
+The [validation guide](docs/project/validation.md) includes the hosted suites
+and the GRUB/QEMU test. See [current constraints](PROGRESS.md) before
+extending a representation or exporting a new type.
+
+### Checking, layout and constant evaluation
+
+The frontend records contextual declarations and representation metadata on
+items, with explicit bit widths and discriminants. `data.rs` validates
+storage combinations. `layout.rs` computes extents and offsets. LLVM and the
+interpreter have separate projection implementations in `emit/data.rs` and
+`interpreter/representation.rs`. A packed field can be read or assigned
+without forming a typed reference. An overlapping field cannot be used to
+partially initialize a moved owner. Review the borrow, match and cleanup
+paths together when adding a new storage mode.
+
+`check/constants.rs` checks the entire constant expression and the MIR
+effects of constant functions. `constants/function.rs` evaluates local scopes,
+assignments, branches and loops under a budget. Layout and length dependencies
+share the expansion stack. The driver resolves conditional imports before
+loading their files. Changes to flags are covered by a cache regression.
+
+`resolve/regions.rs` ties direct scoped handles with elided inputs to all
+such arguments. In `borrowck` a direct nested reborrow retains its local
+slot as an aliasing anchor. The worker capture check follows every reaching
+definition of that slot. A static input still has its own loan identity.
+`runtime/async.inc` drops task frames outside the task mutex, publishes
+cleanup with an atomic state transition and releases join wakers. The pool
+leaves unstarted jobs to shutdown cleanup once the stop flag is set.
+
+### Intrinsics and storage
+
+`check/systems.rs` produces typed `SystemOp` and `VectorOp` instructions.
+The LLVM emitter uses validated register constraints and escapes template
+bytes as LLVM strings. It emits conservative memory clobbers and explicit
+volatile operations. The x86-64 CPUID path is isolated from portable
+operations. Vector values retain the array ABI. The emitter packs lanes
+into LLVM vector registers and unpacks results, including boolean lanes.
+`--cfg simd_scalar` emits scalar operations. The interpreter uses the Rust
+scalar evaluator and explicit modular integer arithmetic.
+
+`library/std/memory.tep` owns byte storage and controls the readable prefix.
+`library/core/buffer.tep` borrows a caller-provided array. The hosted
+allocation registry takes a snapshot of the default callback pair under
+a mutex. It records base, extent and release routine for each allocation
+and invokes callbacks outside the lock. The registry is linear in live
+explicit blocks for queries and release. The Rust oracle uses distinct
+virtual bases with byte initialization tracking. Its negative tests never
+execute invalid addresses on the host. Rust unsafe code remains forbidden.
+
+### ABI and platform integration
+
+`emit/ffi.rs` emits named C bridges and address-taken thunks for void and
+narrow callback types. Variadic imports lower at the call site after default
+promotions. `tests/ffi/representation.c` defines independent C types and
+compares them with generated headers and observed tep behavior.
+
+`tools/tep/src/target.rs` loads a trusted TOML board file. The driver selects
+core and omits hosted entry generation. `tep_llvm::compile_image` uses a
+freestanding Clang object, separately assembles startup and links with
+`ld.lld` using the specified script and entry. The backend disables the
+red zone, validates the panic export and emits `x86_intrcc` interrupt
+wrappers. The startup in `examples/systems/kernel/boot.S` enters long mode,
+sets up a stack and installs the PIT gate. tep handles the timer, keyboard,
+page allocator and console. `scripts/kernel.py` builds GRUB images entirely
+in temporary directories and checks QEMU TCG output without host boot access.
+
 ## Native scalar path
 
 `tep_frontend` lexes original bytes and preserves trivia separately from AST nodes.

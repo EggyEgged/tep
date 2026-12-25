@@ -108,3 +108,91 @@ void tep_rt_fmt_float(TepBuffer *v, double x, unsigned single) {
     if (n < 0 || (size_t)n >= sizeof buf) tep_rt_panic("format", "format failed", 13);
     tep_rt_fmt_text(v, buf, (size_t)n);
 }
+
+// Explicit hosted storage has a separate allocation domain from Vec and Box.
+// Store the release callback alongside each block so changing defaults cannot
+// mismatch the allocator. Never invoke user code while holding the registry lock.
+#include <pthread.h>
+typedef void *(*TepAllocate)(size_t, size_t);
+typedef int32_t (*TepRelease)(void *);
+typedef struct TepStorage {
+    void *base;
+    size_t extent;
+    TepRelease release;
+    struct TepStorage *next;
+} TepStorage;
+static pthread_mutex_t tep_storage_mu = PTHREAD_MUTEX_INITIALIZER;
+static TepStorage *tep_storage;
+static TepAllocate tep_default_allocate;
+static TepRelease tep_default_release;
+
+void tep_rt_set_allocator(TepAllocate allocate, TepRelease release) {
+    pthread_mutex_lock(&tep_storage_mu);
+    tep_default_allocate = allocate;
+    tep_default_release = release;
+    pthread_mutex_unlock(&tep_storage_mu);
+}
+
+void *tep_rt_allocate_in(size_t size, size_t align, TepAllocate allocate, TepRelease release) {
+    if (!size || size > PTRDIFF_MAX || !align || align > PTRDIFF_MAX ||
+        (align & (align - 1))) return NULL;
+    TepStorage *block = malloc(sizeof(*block));
+    if (!block) return NULL;
+    void *base = NULL;
+    if (allocate) {
+        base = allocate(size, align);
+    } else if (posix_memalign(&base, align < sizeof(void *) ? sizeof(void *) : align, size)) {
+        base = NULL;
+    }
+    if (!base) {
+        free(block);
+        return NULL;
+    }
+    if ((uintptr_t)base % align)
+        tep_rt_panic("allocator", "misaligned block", sizeof("misaligned block") - 1);
+    pthread_mutex_lock(&tep_storage_mu);
+    *block = (TepStorage){base, size, release, tep_storage};
+    tep_storage = block;
+    pthread_mutex_unlock(&tep_storage_mu);
+    return base;
+}
+
+void *tep_rt_aligned_alloc(size_t size, size_t align) {
+    pthread_mutex_lock(&tep_storage_mu);
+    TepAllocate allocate = tep_default_allocate;
+    TepRelease release = tep_default_release;
+    pthread_mutex_unlock(&tep_storage_mu);
+    return tep_rt_allocate_in(size, align, allocate, release);
+}
+
+size_t tep_rt_remaining(const void *address) {
+    size_t length = 0;
+    uintptr_t p = (uintptr_t)address;
+    pthread_mutex_lock(&tep_storage_mu);
+    for (TepStorage *b = tep_storage; b; b = b->next) {
+        uintptr_t start = (uintptr_t)b->base;
+        if (p >= start && p - start < b->extent) {
+            length = b->extent - (p - start);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&tep_storage_mu);
+    return length;
+}
+
+void tep_rt_aligned_free(void *base) {
+    if (!base) return;
+    pthread_mutex_lock(&tep_storage_mu);
+    TepStorage **link = &tep_storage;
+    while (*link && (*link)->base != base) link = &(*link)->next;
+    TepStorage *block = *link;
+    if (block) *link = block->next;
+    pthread_mutex_unlock(&tep_storage_mu);
+    if (!block)
+        tep_rt_panic("deallocate", "unknown allocation base", sizeof("unknown allocation base") - 1);
+    TepRelease release = block->release;
+    free(block);
+    if (!release) free(base);
+    else if (release(base))
+        tep_rt_panic("deallocate", "allocator release failed", sizeof("allocator release failed") - 1);
+}

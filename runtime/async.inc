@@ -201,6 +201,7 @@ enum {
     TEP_ASYNC_TASK_DONE = 8u,
     TEP_ASYNC_TASK_CANCELLED = 16u,
     TEP_ASYNC_TASK_DETACHED = 32u,
+    TEP_ASYNC_TASK_CLEANED = 64u,
 };
 
 enum {
@@ -622,12 +623,18 @@ static void tep_async_task_finish(TepAsyncTask *task, unsigned final_bit, int ha
     fut = task->fut;
     task->fut.state = NULL;
     task->fut.vtable = NULL;
+    pthread_mutex_unlock(&task->mu);
+
+    // Destructors may wake tasks. Keep POLLING set and hold no runtime lock
+    // until the frame and all its captures have actually been released.
+    if (fut.state) tep_async_future_drop(&fut);
+    pthread_mutex_lock(&task->mu);
     if (has_output) task->has_output = 1;
     join_waker = task->join_waker;
     task->join_waker = NULL;
     unsigned st = atomic_load_explicit(&task->state, memory_order_relaxed);
     for (;;) {
-        unsigned next = (st & ~(TEP_ASYNC_TASK_POLLING | TEP_ASYNC_TASK_NOTIFIED)) | final_bit;
+        unsigned next = (st & ~(TEP_ASYNC_TASK_POLLING | TEP_ASYNC_TASK_NOTIFIED)) | final_bit | TEP_ASYNC_TASK_CLEANED;
         if (atomic_compare_exchange_weak_explicit(&task->state, &st, next,
                                                   memory_order_acq_rel,
                                                   memory_order_acquire)) {
@@ -636,7 +643,6 @@ static void tep_async_task_finish(TepAsyncTask *task, unsigned final_bit, int ha
     }
     pthread_mutex_unlock(&task->mu);
 
-    if (fut.state) tep_async_future_drop(&fut);
     if (join_waker) {
         tep_rt_async_waker_wake(join_waker);
         tep_rt_async_waker_drop(join_waker);
@@ -1230,7 +1236,8 @@ static void *tep_async_blocking_worker(void *arg) {
             pthread_cond_wait(&rt->pool_cv, &rt->pool_mu);
         }
         TepAsyncBlockingJob *job = rt->pool_head;
-        if (!job && rt->pool_stop) {
+        // Shutdown owns the pending queue. Do not start new side effects.
+        if (rt->pool_stop) {
             pthread_mutex_unlock(&rt->pool_mu);
             return NULL;
         }
@@ -1733,15 +1740,7 @@ int tep_rt_async_task_is_finished(void *task_ptr) {
     if (!task_ptr) return 1;
     TepAsyncTask *task = (TepAsyncTask *)task_ptr;
     unsigned st = atomic_load_explicit(&task->state, memory_order_acquire);
-    if (st & TEP_ASYNC_TASK_DONE) return 1;
-    // Cancelled tasks count as finished once their future has been cleared.
-    if (st & TEP_ASYNC_TASK_CANCELLED) {
-        pthread_mutex_lock(&task->mu);
-        int finished = (task->fut.state == NULL);
-        pthread_mutex_unlock(&task->mu);
-        return finished;
-    }
-    return 0;
+    return (st & TEP_ASYNC_TASK_CLEANED) != 0;
 }
 
 void tep_rt_async_task_detach_drop(void *task_ptr) {

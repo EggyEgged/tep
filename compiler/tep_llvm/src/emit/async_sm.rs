@@ -449,8 +449,7 @@ impl Emitter<'_> {
                     Op::Set(dst, value) => {
                         let ty = self.program.world.place_ty(body, dst);
                         let rhs = self.rvalue(body, &ty, value, inst.span)?;
-                        let address = self.address(body, dst);
-                        self.line(format!("  store {} {rhs}, ptr {address}", self.ty(&ty)));
+                        self.store_place(body, dst, &ty, &rhs);
                     }
                     Op::Bounds(p, i) => {
                         let (_, len) = self.sequence(body, p);

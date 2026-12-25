@@ -186,7 +186,7 @@ impl Emitter<'_> {
         let _ = writeln!(ir, "  %f = load ptr, ptr %fp");
         match f_ty {
             Ty::Fn(..) => {
-                let _ = writeln!(ir, "  call {{}} %f()");
+                let _ = writeln!(ir, "  call void %f()");
             }
             Ty::Closure(env) => {
                 let _ = self.sync_closure_call_ir(env, "%f", &[], "{}", &mut counter, &mut ir);
@@ -217,8 +217,13 @@ impl Emitter<'_> {
         let _ = writeln!(ir, "entry:");
         let res = match f_ty {
             Ty::Fn(..) => {
-                let _ = writeln!(ir, "  %t0 = call {elem_ty} %ctx()");
-                "%t0".to_owned()
+                if *elem == Ty::Unit {
+                    let _ = writeln!(ir, "  call void %ctx()");
+                    "zeroinitializer".to_owned()
+                } else {
+                    let _ = writeln!(ir, "  %t0 = call {}{elem_ty} %ctx()", ffi::extension(elem));
+                    "%t0".to_owned()
+                }
             }
             Ty::Closure(env) => {
                 self.sync_closure_call_ir(env, "%ctx", &[], &elem_ty, &mut counter, &mut ir)
@@ -248,7 +253,7 @@ impl Emitter<'_> {
                     .map(|(t, v)| format!("{t} {v}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                Ok(self.reg(format!("call {out_ty} {target}({params})")))
+                Ok(self.pointer_call(&target, &params, out))
             }
             Ty::Closure(env) => {
                 let env_ptr = format!("%l{f_local}");

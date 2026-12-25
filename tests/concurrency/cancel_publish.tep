@@ -1,0 +1,23 @@
+import std.sync
+import std.task
+import std.thread
+
+async fn wait_for_cancel(hold: sync.Arc[String]):
+    await task.sleep_ms(60000)
+    print(*hold)
+
+fn main():
+    let rt = task.Runtime.multi_thread(3)
+    let owner = sync.Arc.new(String.from("owned"))
+    for _ in 0..200:
+        let handle = rt.spawn(wait_for_cancel(owner.clone()))
+        handle.cancel()
+        handle.cancel()
+        while not handle.is_finished():
+            thread.yield_now()
+        assert(owner.strong_count() == 1)
+    let last = rt.spawn(wait_for_cancel(owner.clone()))
+    rt.shutdown()
+    rt.shutdown()
+    assert(last.is_finished())
+    assert(owner.strong_count() == 1)

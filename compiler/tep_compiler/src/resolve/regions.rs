@@ -366,10 +366,30 @@ impl World {
                 })?;
                 Ok(Regions::from([(vec![], life)]))
             };
+        // A scoped handle has no user-spelled lifetime parameter. When a
+        // helper returns one directly, tie it conservatively to every elided
+        // input, including the scope. Explicit lifetimes keep their old rules.
+        let scoped_helper = matches!(result, Ty::Adt(name, _) if
+            crate::concurrency::builtin_concurrency_adt(self, name) == Some("ScopedJoinHandle"))
+            && args.iter().any(|arg| {
+                matches!(arg, Ty::Ref(false, t) if
+                matches!(t.as_ref(), Ty::Adt(name, _) if
+                    crate::concurrency::builtin_concurrency_adt(self, name) == Some("Scope")))
+            })
+            && f.args.iter().all(|(_, t)| {
+                let mut lives = vec![];
+                collect(t, &mut lives);
+                lives.iter().all(Option::is_none)
+            });
         let mut inputs = vec![];
         let mut receiver = None;
         for (i, ((name, t), ty)) in f.args.iter().zip(args).enumerate() {
-            let life = region(t, ty, Some(format!("'input{i}")), false)?;
+            let implicit = if scoped_helper {
+                "'#scoped".to_owned()
+            } else {
+                format!("'input{i}")
+            };
+            let life = region(t, ty, Some(implicit), false)?;
             if name.kind == "self" {
                 receiver = life.get(&vec![]).cloned()
             }

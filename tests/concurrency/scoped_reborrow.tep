@@ -1,0 +1,26 @@
+import std.thread
+
+fn increment(x: &mut i32) -> i32:
+    *x += 1
+    return *x
+
+fn launch(s: &thread.Scope, value: &mut i32) -> thread.ScopedJoinHandle[i32]:
+    return s.spawn(move || increment(value)).expect("launch")
+
+fn run(s: &thread.Scope, value: &mut i32):
+    var inner = &mut * value
+    let slot = &mut inner
+    let r = &mut * *slot
+    let worker = s.spawn(move || increment(r)).expect("worker")
+    assert(worker.join() == 5)
+    let child = *slot
+    let second = s.spawn(move || increment(child)).expect("child")
+    assert(second.join() == 6)
+    let third = launch(s, &mut * *slot)
+    assert(third.join() == 7)
+    *value += 1
+
+fn main():
+    var v = 4
+    thread.scope(|s| run(s, &mut v))
+    assert(v == 8)

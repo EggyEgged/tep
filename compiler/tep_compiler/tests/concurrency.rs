@@ -170,6 +170,7 @@ fn marker_traits_matrix() {
     w.config.library_files.insert(99);
     let make_def =
         |params: Vec<&str>, fields: Vec<(&str, Ty)>, file: usize| tep_compiler::data::Definition {
+            storage: Default::default(),
             params: params.into_iter().map(str::to_owned).collect(),
             fields: fields
                 .into_iter()

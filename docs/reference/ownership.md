@@ -182,7 +182,10 @@ an indexed container or a destructor can keep multiple sibling loans live.
 [Nested lifetime records](../../examples/nested_regions.tep) show how
 names on a nested field map back to the containing record. A borrowed
 reference reached via a shared reference cannot outlive that outer loan.
-Nested exclusive dereferences remain restricted.
+A shared outer reference prevents writing through an inner exclusive
+reference even when both references have static lifetime. Reborrowing
+an exclusive static input suspends conflicting accesses through that input.
+Other nested exclusive dereferences remain restricted.
 
 Consuming an owned vector moves each noncopyable element once. The
 cursor advances before executing the loop body. Early exit drops the
@@ -203,7 +206,10 @@ Moving a closure transfers its captured values, including the obligations of
 any references it contains. An owned worker requires transferable captures
 and a transferable result with no short-lived borrows. A [scoped worker](../systems/concurrency.md)
 can borrow from outside its scope. Its handle preserves those loans and
-joins on drop.
+joins on drop. For a helper taking `&thread.Scope` and directly returning
+`thread.ScopedJoinHandle[T]`, fully elided input lifetimes are tied together.
+This keeps all borrowed inputs live until the handle is joined or destroyed.
+Explicit lifetime declarations retain the usual signature rules.
 
 Calling an async function stores its arguments before the first poll.
 A future that borrows an owner keeps the loan live while the future can

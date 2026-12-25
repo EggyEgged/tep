@@ -1,0 +1,28 @@
+import core.ptr
+
+## An exclusively held bank of aligned, read/write 16-bit registers.
+## The device must allow arbitrary reads and writes of all 16-bit values.
+pub struct Bank16:
+    base: *mut u16
+    count: usize
+
+impl Bank16:
+    ## Caller grants exclusive access for the lifetime of the returned bank.
+    ## The mapping must remain present and allow volatile u16 transfers.
+    pub unsafe fn map(address: usize, count: usize) -> Option[Bank16]:
+        if address == 0 or address % 2 != 0 or count == 0:
+            return None
+        if count > (usize.MAX - address) / 2 or count > usize.MAX / 4:
+            return None
+        let p: *mut u16 = ptr.from_addr_mut(address)
+        return Some(Bank16(base=p, count=count))
+
+    pub fn read(&mut self, index: usize) -> u16:
+        core.mem.assert(index < self.count)
+        unsafe:
+            return ptr.read_volatile(ptr.add(self.base, index))
+
+    pub fn write(&mut self, index: usize, value: u16):
+        core.mem.assert(index < self.count)
+        unsafe:
+            ptr.write_volatile(ptr.add(self.base, index), value)

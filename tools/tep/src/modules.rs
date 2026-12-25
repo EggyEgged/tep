@@ -301,7 +301,12 @@ pub fn load(
     tests: bool,
     options: &Common,
 ) -> Result<Option<Unit>> {
-    let (unit, errors) = snapshot(file, graph, tests, &BTreeMap::new())?;
+    let config = Config {
+        cfg: options.cfg.iter().cloned().collect(),
+        freestanding: options.target.is_some(),
+        ..Config::default()
+    };
+    let (unit, errors) = configured_snapshot(file, graph, tests, &BTreeMap::new(), config)?;
     for d in &errors {
         options.diagnostic(&unit.db, d)
     }
@@ -314,13 +319,22 @@ pub fn snapshot(
     tests: bool,
     overlays: &BTreeMap<PathBuf, String>,
 ) -> Result<(Unit, Vec<Diagnostic>)> {
+    configured_snapshot(file, graph, tests, overlays, Config::default())
+}
+fn configured_snapshot(
+    file: &Path,
+    graph: Option<&Graph>,
+    tests: bool,
+    overlays: &BTreeMap<PathBuf, String>,
+    config: Config,
+) -> Result<(Unit, Vec<Diagnostic>)> {
     let mut loader = Loader {
         overlays,
         graph,
         unit: Unit {
             db: Sources::default(),
             module: Module::default(),
-            config: Config::default(),
+            config,
             tests: vec![],
         },
         active: BTreeSet::new(),
@@ -333,6 +347,10 @@ pub fn snapshot(
     if let Some(g) = graph {
         loader.unit.config.layer = g.node().layer;
         loader.unit.config.executable = file == g.root.join("src/main.tep");
+    }
+    if loader.unit.config.freestanding {
+        loader.unit.config.layer = tep_compiler::Layer::Core;
+        loader.unit.config.executable = false;
     }
     let path = if overlays.contains_key(file) {
         file.to_path_buf()
@@ -483,6 +501,9 @@ impl Loader<'_> {
         let mut exports = Exports::new();
         let mut seen = BTreeSet::new();
         for mut item in module.items {
+            if !self.unit.config.enabled(&item) {
+                continue;
+            }
             let n = item.name.kind.clone();
             let span = item.name.span;
             if !matches!(item.kind, ItemKind::Impl { .. } | ItemKind::Test(_))
@@ -498,11 +519,20 @@ impl Loader<'_> {
                 ItemKind::Import(path)
                     if matches!(
                         dotted(path).as_str(),
-                        "std.fs" | "std.io" | "std.env" | "core.ptr" | "core.slice"
+                        "std.fs"
+                            | "std.io"
+                            | "std.env"
+                            | "core.ptr"
+                            | "core.slice"
+                            | "core.arch"
+                            | "core.arch.x86_64"
+                            | "core.bytes"
+                            | "core.simd"
                     ) =>
                 {
                     let module = dotted(path);
                     let source = match module.as_str() {
+                        "core.simd" => Some(include_str!("../../../library/core/simd.tep")),
                         "std.fs" => Some(include_str!("../../../library/std/fs.tep")),
                         "std.io" => Some(include_str!("../../../library/std/io.tep")),
                         _ => None,
@@ -513,9 +543,19 @@ impl Loader<'_> {
                         }
                     }
                 }
-                ItemKind::Import(path) if dotted(path) == "core.ffi" => {
-                    let public =
-                        self.library("core.ffi", include_str!("../../../library/core/ffi.tep"))?;
+                ItemKind::Import(path)
+                    if matches!(
+                        dotted(path).as_str(),
+                        "core.ffi" | "core.mmio" | "core.buffer"
+                    ) =>
+                {
+                    let module = dotted(path);
+                    let source = match module.as_str() {
+                        "core.mmio" => include_str!("../../../library/core/mmio.tep"),
+                        "core.buffer" => include_str!("../../../library/core/buffer.tep"),
+                        _ => include_str!("../../../library/core/ffi.tep"),
+                    };
+                    let public = self.library(&module, source)?;
                     for (member, key) in public {
                         let alias = format!("{n}.{member}");
                         if item.public {
@@ -529,6 +569,7 @@ impl Loader<'_> {
                     let import = dotted(path);
                     let (module, member) = import.rsplit_once('.').unwrap_or(("", ""));
                     let hosted = match import.as_str() {
+                        "std.memory" => Some(include_str!("../../../library/std/memory.tep")),
                         "std.path" => Some(include_str!("../../../library/std/path.tep")),
                         "std.ffi" => Some(include_str!("../../../library/std/ffi.tep")),
                         "std.process" => Some(include_str!("../../../library/std/process.tep")),

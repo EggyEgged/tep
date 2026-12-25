@@ -1,0 +1,5 @@
+triple = "x86_64-unknown-none-elf"
+entry = "boot32"
+startup = "../kernel/boot.S"
+linker_script = "../kernel/kernel.ld"
+panic_handler = "kernel_panic"

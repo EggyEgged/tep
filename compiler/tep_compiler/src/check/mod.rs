@@ -7,6 +7,7 @@ mod callable;
 mod calls;
 mod channel;
 mod closure;
+mod constants;
 mod expr;
 mod flow;
 mod host;
@@ -20,6 +21,7 @@ mod pattern;
 mod place;
 mod specialize;
 mod sync;
+mod systems;
 mod thread;
 use crate::{infer::*, mir::*, resolve::*, types::*};
 use std::collections::BTreeMap;
@@ -30,6 +32,7 @@ use tep_frontend::{
 
 pub fn check(module: Module, config: Config) -> Result<Program, Vec<Diagnostic>> {
     let mut world = World::collect(module, config).map_err(|e| vec![e])?;
+    constants::validate(&world).map_err(|e| vec![e])?;
     let mut functions = BTreeMap::new();
     let mut generated = vec![];
     let mut errors = vec![];
@@ -46,6 +49,12 @@ pub fn check(module: Module, config: Config) -> Result<Program, Vec<Diagnostic>>
                     warnings: mut w,
                     lifted,
                 }) => {
+                    if item.attr("const").is_some()
+                        && let Err(e) = constants::effects(&world, &body)
+                    {
+                        errors.push(e);
+                        continue;
+                    }
                     if !sig.params.values().any(|t| matches!(t, Ty::Param(_))) {
                         functions.insert(name.clone(), body);
                         generated.extend(lifted);
@@ -348,6 +357,20 @@ impl<'a> Checker<'a> {
             }
         }
         self.finalize()?;
+        // Include implicit borrows from method receivers and patterns.
+        for stmt in self.body.blocks.iter().flat_map(|b| &b.stmts) {
+            if let Op::Set(_, Rvalue::Borrow(_, p) | Rvalue::Object(_, p, _)) = &stmt.kind
+                && let Some((d, _)) = self.world.record_field(&self.body, p)
+                && (d.storage.packed || d.storage.overlaps())
+            {
+                return Err(Diagnostic::new(
+                    "E0610",
+                    stmt.span,
+                    "cannot borrow a packed, union or bitfield member",
+                )
+                .help("copy the field into a local before borrowing it"));
+            }
+        }
         crate::borrowck::verify_signature(self.world, &self.body, sig)?;
         crate::cleanup::elaborate(self.world, &mut self.body);
         Ok(())

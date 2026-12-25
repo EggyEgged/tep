@@ -1,0 +1,29 @@
+import core.simd
+
+pub fn dot(a: &[f32], b: &[f32]) -> f32:
+    assert(a.len() == b.len())
+    var accum: simd.F32x4 = [0.0, 0.0, 0.0, 0.0]
+    var i: usize = 0
+    while a.len() - i >= 4:
+        let product = simd.mul(simd.load4(a, i), simd.load4(b, i))
+        accum = simd.add(accum, product)
+        i += 4
+    var total = simd.sum(accum)
+    while i < a.len():
+        total += a[i] * b[i]
+        i += 1
+    return total
+
+fn main():
+    let a: [f32; 5] = [1.0, -2.0, 3.0, 4.0, 0.5]
+    let b: [f32; 5] = [4.0, 3.0, 2.0, 1.0, 2.0]
+    let result = dot(&a, &b)
+    assert(result == 9.0)
+    print(result)
+    let v: simd.I32x4 = [-2, 7, 3, 1]
+    let rev = simd.shuffle(v, [3, 2, 1, 0])
+    let smaller = simd.select4(simd.lt(v, rev), v, rev)
+    var buffer = [0, 0, 0, 0, 0]
+    simd.store4(&mut buffer, 1, simd.replace4(smaller, 2, 42))
+    assert(buffer[1] == -2 and buffer[2] == 3 and buffer[3] == 42 and buffer[4] == -2)
+    print(simd.sum(smaller))

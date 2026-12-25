@@ -21,7 +21,27 @@ impl Layout {
 }
 
 impl World {
+    /// Storage rules of the immediately enclosing record. Packed and
+    /// overlapping fields are restricted to scalars, so they are always leaves.
+    pub fn record_field(
+        &self,
+        body: &crate::mir::Body,
+        p: &crate::mir::Place,
+    ) -> Option<(&crate::data::Definition, usize)> {
+        let (crate::mir::Projection::Field(i), path) = p.path.split_last()? else {
+            return None;
+        };
+        let parent = path.iter().fold(body.ty(p.base).clone(), |ty, proj| {
+            self.projection_ty(&ty, proj)
+        });
+        let (d, _) = self.def(&parent)?;
+        Some((d, *i))
+    }
+
     pub fn layout(&self, ty: &Ty, span: Span) -> DResult<Layout> {
+        if self.opaque(ty) {
+            self.ensure_sized(ty, span)?;
+        }
         if self.config.pointer_width != 64 {
             return Err(Diagnostic::unsupported(span, "non-64-bit layout"));
         }
@@ -205,9 +225,19 @@ impl World {
                     self.fields(ty)
                 };
                 let mut aggregate = Layout::scalar(0);
+                let storage = self.def(ty).map(|(d, _)| &d.storage);
+                aggregate.align = storage.and_then(|s| s.align).unwrap_or(1);
                 for field in fields {
-                    let part = self.layout_inner(&field, span, budget)?;
+                    let mut part = self.layout_inner(&field, span, budget)?;
+                    if storage.is_some_and(|s| s.packed) {
+                        part.align = 1;
+                    }
                     aggregate.align = aggregate.align.max(part.align);
+                    if storage.is_some_and(|s| s.overlaps()) {
+                        aggregate.offsets.push(0);
+                        aggregate.size = aggregate.size.max(part.size);
+                        continue;
+                    }
                     let offset = aggregate
                         .size
                         .checked_next_multiple_of(part.align)

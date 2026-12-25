@@ -147,7 +147,7 @@ distinctions, invalid UTF-8, EOF, multi-chunk Unicode lines, seek, directory
 cleanup, argument passing and clocks. Sanitizers cover executed paths only.
 Results and remaining gaps are tracked in [PROGRESS.md](../../PROGRESS.md).
 
-## Reproducing the 0.4 development checks
+## Reproducing the 0.5 development checks
 
 From the repository root on x86-64 Linux with LLVM tools, SQLite and OpenSSL installed, run the following commands. Use a host with a functional Clang ThreadSanitizer runtime for the last concurrency mode.
 
@@ -165,6 +165,7 @@ python3 scripts/apps.py
 python3 scripts/apps.py --release
 python3 scripts/apps.py --sanitize
 ./scripts/freestanding.sh
+./scripts/kernel.py
 driver="$PWD/target/debug/tep"
 (cd examples/scores && "$driver" test --frozen && "$driver" run --frozen && "$driver" doc --frozen)
 ```
@@ -172,3 +173,18 @@ driver="$PWD/target/debug/tep"
 The workspace includes independent C ABI harnesses and local CA tests for synchronous and asynchronous clients. The differential runner compares exit status, stdout and stderr of each top-level example. The [native suite](../../scripts/concurrency.py) builds the concurrency examples and [regressions](../../tests/concurrency) under deadlines. It verifies LLVM IR, instruments generated functions and the C runtime, and inspects three synchronous executables with `nm`. Without `--tsan` it still runs both native profiles and ASan/UBSan. Count each program once per suite. The basic async example appears in both suites.
 
 The concurrency fixtures coordinate selected interleavings with barriers, channels and explicit notifications. They are finite schedules. A passing run cannot exclude all data races, deadlocks, starvation or cleanup errors. The [application suite](../../scripts/apps.py) builds isolated executables and exercises real loopback clients, subprocesses, the renderer and SQLite rollback and persistence.
+
+The [systems suite](../../tools/tep/tests/systems.rs) checks vector and
+scalar IR, interpreter agreement, hosted storage and assembly object emission.
+[Oracle tests](../../compiler/tep_compiler/tests/oracle.rs) keep invalid
+raw memory operations inside the Rust interpreter. The [C suite](../../tools/tep/tests/ffi.rs)
+compares independently defined C records and exercises both callback
+directions. The [configuration and format tests](../../tools/tep/tests/compile_time.rs)
+change flags across cached builds and generate malformed BMP inputs.
+
+For the [emulation suite](../../scripts/kernel.py) install QEMU system
+emulation and GRUB i386-pc image tools in the test environment. Follow the
+[board guide](../systems/embedded.md). The suite builds fresh guest images
+for both profiles, invokes LLVM verification, rejects hosted dependencies
+and boots each image under TCG. The tests read the VGA text cells and attributes and check serial and
+debug-console output. Interactive graphical presentation was not tested.

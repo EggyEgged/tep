@@ -93,6 +93,12 @@ impl Checker<'_> {
                 if def.is_enum() {
                     return Err(error());
                 }
+                if def.storage.union {
+                    return Err(
+                        Diagnostic::new("E0601", span, "union patterns are not supported")
+                            .help("access the desired field directly in an unsafe block"),
+                    );
+                }
                 for (field, _) in fields {
                     if def
                         .fields

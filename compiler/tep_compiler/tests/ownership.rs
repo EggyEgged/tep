@@ -636,3 +636,23 @@ fn bad['a](m: Mixed['a]):
     *m.ro = 1"#,
     );
 }
+
+#[test]
+fn static_storage_does_not_upgrade_shared_reborrows() {
+    reject(
+        "E0402",
+        "fn bad(r: &'static &'static mut i32):\n    **r = 1",
+    );
+    reject(
+        "E0402",
+        "fn bad(r: &'static &'static mut i32):\n    let child = &mut **r\n    *child = 1",
+    );
+    checked("fn valid(r: &'static mut &'static mut i32):\n    **r = 1").unwrap();
+    reject(
+        "E0410",
+        "fn bad(r: &'static mut i32):\n    let child = &mut *r\n    *r = 1\n    *child = 2",
+    );
+    checked(
+        "fn keep(r: &'static mut i32) -> &'static mut i32:\n    return r\nfn use_it(r: &'static mut i32):\n    let p = keep(r)\n    *p = 1",
+    ).unwrap();
+}

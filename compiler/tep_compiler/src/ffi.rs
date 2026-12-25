@@ -61,9 +61,14 @@ fn c_keyword(name: &str) -> bool {
 }
 
 impl World {
+    pub(crate) fn opaque(&self, ty: &Ty) -> bool {
+        matches!(ty,Ty::Adt(name, _) if self.items.get(name).is_some_and(|i| i.attr("opaque").is_some()))
+    }
     fn c_record(&self, ty: &Ty) -> bool {
-        self.def(ty)
-            .is_some_and(|(d, _)| d.repr.as_deref() == Some("C"))
+        self.opaque(ty)
+            || self
+                .def(ty)
+                .is_some_and(|(d, _)| d.repr.as_deref() == Some("C"))
     }
     fn compatible(&self, t: &Ty) -> bool {
         self.compatible_inner(t, 16)
@@ -96,6 +101,16 @@ impl World {
     }
     pub(crate) fn validate_records(&self) -> DResult<()> {
         for (name, d) in &self.defs {
+            if self.items[name].attr("opaque").is_some() {
+                if d.repr.is_some() || d.storage.align.is_some() || c_keyword(name) {
+                    return Err(Diagnostic::new(
+                        "E0610",
+                        d.span,
+                        "an opaque C tag needs a valid C name and no layout attributes",
+                    ));
+                }
+                continue;
+            }
             if d.repr.as_deref() != Some("C") {
                 continue;
             }
@@ -159,6 +174,9 @@ impl World {
             return;
         }
         let def = &self.defs[name];
+        if self.opaque(ty) {
+            return;
+        }
         // Raw pointer fields may refer to incomplete struct tags. Complete all
         // by-value dependencies first, then follow pointers for their definitions.
         for m in &def.fields {
@@ -170,11 +188,22 @@ impl World {
                 self.emit_record(inner, seen, text)
             }
         }
-        let _ = writeln!(text, "{} {{", spelling(ty));
-        for field in &def.fields {
-            let _ = writeln!(text, "    {};", declarator(&field.ty, &field.name));
+        let _ = writeln!(text, "{} {{", self.spelling(ty));
+        for (i, field) in def.fields.iter().enumerate() {
+            let _ = write!(text, "    {}", self.declarator(&field.ty, &field.name));
+            if let Some((_, width)) = def.storage.bits.get(i) {
+                let _ = write!(text, " : {width}");
+            }
+            text.push_str(";\n");
         }
-        text.push_str("};\n\n");
+        text.push('}');
+        if def.storage.packed {
+            text.push_str(" __attribute__((packed))");
+        }
+        if let Some(align) = def.storage.align {
+            let _ = write!(text, " __attribute__((aligned({align})))");
+        }
+        text.push_str(";\n\n");
     }
 
     pub(crate) fn validate_abi(
@@ -250,7 +279,7 @@ impl World {
         libs
     }
     pub fn header(&self) -> String {
-        let mut text = String::from("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n\n");
+        let mut text = String::new();
         let mut seen = std::collections::BTreeSet::new();
         for sig in self.functions.values().filter(|s| s.export.is_some()) {
             for ty in sig.args.iter().chain([&sig.output]) {
@@ -285,6 +314,14 @@ impl World {
                 }
             }
         }
+        // Tags first encountered in callback prototypes have prototype scope in C.
+        // Declare every reachable tag at file scope before defining any fields.
+        let mut header = String::from("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n\n");
+        for tag in seen {
+            let _ = writeln!(header, "{};", self.spelling(&Ty::adt(&tag, vec![])));
+        }
+        header.push_str(&text);
+        let mut text = header;
         for (key, sig) in &self.functions {
             let Some(symbol) = &sig.export else { continue };
             let item = &self.items[key];
@@ -300,9 +337,9 @@ impl World {
                 .zip(&f.args)
                 .map(|(ty, (n, _))| {
                     if c_keyword(&n.kind) {
-                        declarator(ty, "")
+                        self.declarator(ty, "")
                     } else {
-                        declarator(ty, &n.kind)
+                        self.declarator(ty, &n.kind)
                     }
                 })
                 .collect::<Vec<_>>()
@@ -313,79 +350,84 @@ impl World {
             let _ = writeln!(
                 text,
                 "{};",
-                declarator(&sig.output, &format!("{symbol}({params})"))
+                self.declarator(&sig.output, &format!("{symbol}({params})"))
             );
         }
         text
     }
-}
-fn declarator(ty: &Ty, name: &str) -> String {
-    match ty {
-        Ty::Array(..) => {
-            let mut dims = String::new();
-            let mut inner = ty;
-            while let Ty::Array(t, n) = inner {
-                let _ = write!(dims, "[{n}]");
-                inner = t;
+    fn declarator(&self, ty: &Ty, name: &str) -> String {
+        match ty {
+            Ty::Array(..) => {
+                let mut dims = String::new();
+                let mut inner = ty;
+                while let Ty::Array(t, n) = inner {
+                    let _ = write!(dims, "[{n}]");
+                    inner = t;
+                }
+                self.declarator(inner, &format!("{name}{dims}"))
             }
-            declarator(inner, &format!("{name}{dims}"))
-        }
-        Ty::Fn(args, ret) => {
-            let params = if args.is_empty() {
-                "void".into()
-            } else {
-                args.iter()
-                    .map(|a| declarator(a, ""))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let inner = if name.is_empty() {
-                "(*)".into()
-            } else {
-                format!("(*{name})")
-            };
-            declarator(ret, &format!("{inner}({params})"))
-        }
-        _ => {
-            if name.is_empty() {
-                spelling(ty)
-            } else {
-                format!("{} {name}", spelling(ty))
+            Ty::Fn(args, ret) => {
+                let params = if args.is_empty() {
+                    "void".into()
+                } else {
+                    args.iter()
+                        .map(|a| self.declarator(a, ""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let inner = if name.is_empty() {
+                    "(*)".into()
+                } else {
+                    format!("(*{name})")
+                };
+                self.declarator(ret, &format!("{inner}({params})"))
+            }
+            _ => {
+                if name.is_empty() {
+                    self.spelling(ty)
+                } else {
+                    format!("{} {name}", self.spelling(ty))
+                }
             }
         }
     }
-}
 
-fn spelling(ty: &Ty) -> String {
-    match ty {
-        Ty::Unit => "void".into(),
-        Ty::Float(32) => "float".into(),
-        Ty::Float(64) => "double".into(),
-        Ty::Int(i) if i.bits == 0 => {
-            if i.signed {
-                "ptrdiff_t".into()
-            } else {
-                "size_t".into()
-            }
-        }
-        Ty::Int(i) => format!("{}int{}_t", if i.signed { "" } else { "u" }, i.bits),
-        Ty::Adt(n, _) => {
-            if let Some(rest) = n.strip_prefix("__") {
-                format!("struct tep_{rest}")
-            } else {
-                format!("struct {n}")
-            }
-        }
-        Ty::Raw(m, t) => match t.as_ref() {
-            Ty::Raw(..) => {
-                if *m {
-                    format!("{}*", spelling(t))
+    fn spelling(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::Unit => "void".into(),
+            Ty::Float(32) => "float".into(),
+            Ty::Float(64) => "double".into(),
+            Ty::Int(i) if i.bits == 0 => {
+                if i.signed {
+                    "ptrdiff_t".into()
                 } else {
-                    format!("{} const *", spelling(t))
+                    "size_t".into()
                 }
             }
-            _ => format!("{}{} *", if *m { "" } else { "const " }, spelling(t)),
-        },
-        _ => unreachable!("validated C header type"),
+            Ty::Int(i) => format!("{}int{}_t", if i.signed { "" } else { "u" }, i.bits),
+            Ty::Adt(n, _) => {
+                let kind = if self.defs[n].storage.union {
+                    "union"
+                } else {
+                    "struct"
+                };
+                if let Some(rest) = n.strip_prefix("__") {
+                    format!("{kind} tep_{rest}")
+                } else {
+                    format!("{kind} {n}")
+                }
+            }
+            Ty::Raw(m, t) => match t.as_ref() {
+                Ty::Raw(..) => {
+                    if *m {
+                        format!("{}*", self.spelling(t))
+                    } else {
+                        format!("{} const *", self.spelling(t))
+                    }
+                }
+                _ => format!("{}{} *", if *m { "" } else { "const " }, self.spelling(t)),
+            },
+            _ => unreachable!("validated C header type"),
+        }
     }
 }

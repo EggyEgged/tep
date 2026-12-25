@@ -2,7 +2,7 @@
 
 [Handbook](../../README.md) · [Memory](memory.md) · [Builds](../tools/cli.md)
 
-A freestanding target supplies startup, termination and platform services explicitly. The same safe language should express the computational core of a hosted utility and a device loop. The first demonstration needs a target board or emulator, a linker script and a small platform package. No board support is currently supplied.
+A freestanding target supplies startup, termination and platform services explicitly. The same safe language should express the computational core of a hosted utility and a device loop. The experimental x86-64 target includes an emulated PC platform, linker script, switch trace and educational kernel.
 
 ## Pick a library budget
 
@@ -100,3 +100,71 @@ A DMA buffer must stay live and at a stable address until hardware completion. E
 - Inspect generated code for unrequested integer helpers, duplicated bounds checks, large stack frames and unintended copies.
 - Run the trace, a long constant input and repeated transitions. Verify identical results in development and optimized profiles.
 - Test the panic route and platform startup in an emulator before hardware trials. Publish actual target names and measured budgets only after a reproducible run.
+
+## Build and boot the x86-64 demonstrations
+
+Use trusted source files and target descriptions. From the repository root with
+Clang, LLVM, LLD, binutils, GRUB's i386-pc tools and QEMU installed, run
+
+```sh
+cargo build --locked
+target/debug/tep build examples/systems/kernel/kernel.tep \
+    --target examples/systems/kernel/qemu.toml -o target/kernel.elf
+scripts/kernel.py
+scripts/kernel.py --interactive
+```
+
+[The test](../../scripts/kernel.py) builds fresh dev and release ELF files,
+verifies LLVM IR, checks static linkage and builds a GRUB Multiboot image in a
+temporary directory. It runs QEMU with TCG, one vCPU, no network or host disks,
+and a disposable snapshot of the generated image. Override `GRUB_PC` for
+distributions storing i386-pc modules outside `/usr/lib/grub/i386-pc`.
+Set `TEP` to use an already-built driver. Interactive mode requires a graphical
+QEMU frontend and VGA support. Type into the QEMU window, press Enter and
+watch VGA or serial output. Close the window to stop the guest.
+
+The [kernel](../../examples/systems/kernel/kernel.tep) reads translated PS/2
+make codes when the periodic timer wakes the CPU. Try `help`, `ticks`,
+`alloc`, and `free`. Four page-aligned frames are reserved at link time.
+The allocator stamps each with the current tick count and releases the most
+recently allocated page first. `panic` deliberately exercises the panic
+handler and halts the guest. The test injects keystrokes through QEMU,
+checks the VGA banner and attributes, confirms that ticks advance, fills
+the pool, checks exhaustion and reuse, and
+observes panic output. A [second image](../../examples/systems/embedded/embedded.tep)
+runs a debouncing state machine using stack storage and reports both transition
+ticks through the emulated debug exit port. The [CPU probe](../../examples/systems/cpu.tep)
+boots as a third guest. It prints CPUID words on the debug console and
+checks feature queries against individual bits before exiting.
+
+### Target and platform contracts
+
+* `--target` accepts a TOML path on `build` and `check`. See the
+  [board description](../../examples/systems/kernel/qemu.toml). The supported
+  triple is `x86_64-unknown-none-elf`, with little-endian 64-bit pointers and
+  System V C calls. The driver checks against core, disables hosted main
+  generation and the red zone, and omits all default libraries. An image
+  requires assembly `startup` and a `linker_script` relative to the description,
+  plus the `entry` symbol. Use `--emit ir`, `asm` or `obj` to inspect the module
+  before linking. `tep run` rejects board targets.
+* `panic_handler` optionally names a zero-argument C export returning unit.
+  A generated wrapper traps if it returns. Otherwise startup must supply
+  `tep_rt_panic` for live panic paths. The linker reports missing dependencies
+  such as compiler-emitted memory operations. Custom scripts and startup code
+  are trusted build inputs. Editing either forces a fresh link.
+* `@section(".kernel.start")` selects the ELF section for a non-generic
+  synchronous top-level unsafe function and its exported wrapper. Linker garbage
+  collection still applies. Use `KEEP` where the linker cannot see references.
+* `@interrupt("pit_handler")` on a public unsafe zero-argument function returning
+  unit emits an LLVM `x86_intrcc` wrapper with an interrupt frame, register
+  preservation and `iretq`. This supports ring-zero interrupts without an error
+  code. Do not install it as an exception handler accepting an error code.
+  Startup owns the GDT, stack, page tables and IDT. IRQ code must respect
+  interrupt masking, device acknowledgments, register state and reentrancy.
+  Use only the baseline CPU with the included example. Its startup enables SSE,
+  without enabling AVX or extended state management.
+* The demo maps only the first 2 MiB, enables only IRQ0, assumes a single CPU
+  and does not recover from CPU faults. The VGA writer uses [core.mmio](../../library/core/mmio.tep)
+  to bound a register index before a volatile 16-bit store. Tick access uses aligned volatile loads and
+  stores and masks interrupts during foreground reads. Volatile operations
+  alone do not synchronize CPUs. These examples are exclusively for emulation.

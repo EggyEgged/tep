@@ -24,13 +24,19 @@ impl Parser<'_> {
                     self.require(")")?;
                     Some(value.kind)
                 }
-                "link" | "export" => {
+                "link" | "export" | "cfg" | "cfg_not" | "interrupt" | "section" => {
                     self.require("(")?;
                     let value = self.take(Kind::Text, "a string")?.value().to_string();
                     self.require(")")?;
                     Some(value)
                 }
-                "non_exhaustive" => None,
+                "align" => {
+                    self.require("(")?;
+                    let n = self.take(Kind::Integer, "an alignment in bytes")?;
+                    self.require(")")?;
+                    Some(n.raw.clone())
+                }
+                "packed" | "non_exhaustive" | "variadic" => None,
                 _ => return Err(Diagnostic::new("E0103", name.span, "unknown attribute")),
             };
             self.nl()?;
@@ -52,7 +58,19 @@ impl Parser<'_> {
             let t = self.take(Kind::Text, "a test label")?;
             name = Name::new(t.value().into(), t.span);
             ItemKind::Test(self.block()?)
-        } else if context == Context::Module && self.eat("const") {
+        } else if context == Context::Module && !public && self.eat("const_assert") {
+            name = Name::new(format!("assert@{}", start.start), start);
+            self.require("(")?;
+            let condition = self.expr()?;
+            self.require(")")?;
+            let callee = Expr::new(ExprKind::Name("core.mem.assert".into()), start);
+            let value = Expr::new(
+                ExprKind::Call(Box::new(callee), vec![(None, condition)]),
+                self.since(start),
+            );
+            self.nl()?;
+            ItemKind::Constant(Type::unit(start), value)
+        } else if context == Context::Module && self.look(1).raw != "fn" && self.eat("const") {
             name = self.name()?;
             self.require(":")?;
             let ty = self.ty()?;
@@ -76,7 +94,24 @@ impl Parser<'_> {
             };
             self.nl()?;
             kind
-        } else if context == Context::Module && self.eat("struct") {
+        } else if context == Context::Module && self.eat("opaque") {
+            self.require("struct")?;
+            name = self.name()?;
+            self.nl()?;
+            attrs.push(Attribute {
+                name: Name::new("opaque".into(), start),
+                value: None,
+            });
+            ItemKind::Struct(Vec::new())
+        } else if context == Context::Module && (self.at("struct") || self.at("union")) {
+            // A union has record syntax but a different storage and access contract.
+            let keyword = self.bump();
+            if keyword.raw == "union" {
+                attrs.push(Attribute {
+                    name: Name::new("union".into(), keyword.span),
+                    value: None,
+                });
+            }
             name = self.name()?;
             params = self.params()?;
             self.start_suite()?;
@@ -87,8 +122,15 @@ impl Parser<'_> {
                 let name = self.name()?;
                 self.require(":")?;
                 let ty = self.ty()?;
+                let bits = if self.eat(":") {
+                    let n = self.take(Kind::Integer, "a bitfield width")?;
+                    Some(Name::new(n.raw.clone(), n.span))
+                } else {
+                    None
+                };
                 self.nl()?;
                 fields.push(Field {
+                    bits,
                     name,
                     ty,
                     public,
@@ -113,8 +155,19 @@ impl Parser<'_> {
                 } else {
                     vec![]
                 };
+                let discriminant = if self.eat("=") {
+                    let n = self.take(Kind::Integer, "an unsigned discriminant")?;
+                    Some(Name::new(n.raw.clone(), n.span))
+                } else {
+                    None
+                };
                 self.nl()?;
-                variants.push(Variant { name, fields, doc });
+                variants.push(Variant {
+                    name,
+                    fields,
+                    doc,
+                    discriminant,
+                });
             }
             self.end_suite()?;
             ItemKind::Enum(variants)
@@ -153,6 +206,15 @@ impl Parser<'_> {
                 members,
             }
         } else {
+            if context == Context::Module && self.eat("const") {
+                attrs.push(Attribute {
+                    name: Name::new("const".into(), start),
+                    value: None,
+                });
+                if !self.at("fn") {
+                    return Err(self.expected("fn"));
+                }
+            }
             let unsafe_ = context != Context::Trait && self.eat("unsafe");
             let async_ = context != Context::Trait && self.eat("async");
             let abi = if context == Context::Module && self.eat("extern") {
@@ -224,8 +286,26 @@ impl Parser<'_> {
         };
         for attr in &attrs {
             let ok = match attr.name.kind.as_str() {
+                "cfg" | "cfg_not" => context == Context::Module,
+                "const" => matches!(&kind, ItemKind::Function(_)) && params.is_empty(),
+                "opaque" => matches!(&kind,ItemKind::Struct(fields) if fields.is_empty()),
+                "union" | "packed" | "align" => matches!(kind, ItemKind::Struct(_)),
                 "repr" if attr.value.as_deref() == Some("C") => matches!(kind, ItemKind::Struct(_)),
                 "repr" | "non_exhaustive" => matches!(kind, ItemKind::Enum(_)),
+                "interrupt" => {
+                    context == Context::Module
+                        && public
+                        && params.is_empty()
+                        && matches!(&kind, ItemKind::Function(f) if f.unsafe_ && f.abi.is_none() && f.body.is_some())
+                }
+                "section" => {
+                    context == Context::Module
+                        && params.is_empty()
+                        && matches!(&kind, ItemKind::Function(f) if !f.async_ && f.body.is_some())
+                }
+                "variadic" => {
+                    matches!(&kind, ItemKind::Function(f) if f.abi.as_deref()==Some("C") && f.body.is_none() && !f.args.is_empty())
+                }
                 "link" => {
                     matches!(&kind,ItemKind::Function(f) if f.abi.is_some()&&f.body.is_none())
                 }
@@ -241,6 +321,13 @@ impl Parser<'_> {
                     "attribute does not apply to this declaration",
                 ));
             }
+        }
+        if !matches!(kind, ItemKind::Alias(_)) && params.iter().any(|p| p.constant) {
+            return Err(Diagnostic::new(
+                "E0103",
+                start,
+                "const parameters require a type alias",
+            ));
         }
         Ok(Item {
             name,
@@ -261,6 +348,17 @@ impl Parser<'_> {
         }
         let mut types = false;
         self.comma_list("]", |p| {
+            if p.eat("const") {
+                types = true;
+                let name = p.name()?;
+                p.require(":")?;
+                p.require("usize")?;
+                return Ok(Generic {
+                    constant: true,
+                    name,
+                    bounds: vec![],
+                });
+            }
             let mut bounds = vec![];
             let name = if p.is(Kind::Life) && !types {
                 let t = p.bump();
@@ -283,7 +381,11 @@ impl Parser<'_> {
                 }
                 name
             };
-            Ok(Generic { name, bounds })
+            Ok(Generic {
+                constant: false,
+                name,
+                bounds,
+            })
         })
     }
     fn ty_path(&mut self) -> DResult<Type> {
@@ -300,6 +402,9 @@ impl Parser<'_> {
                     return Ok(Type::new(TypeKind::Lifetime(p.bump().raw.clone()), start));
                 }
                 types = true;
+                if p.is(Kind::Integer) {
+                    return Ok(Type::named(Name::new(p.bump().raw.clone(), start)));
+                }
                 if p.is(Kind::Name) && p.look(1).raw == "=" {
                     let name = p.name()?;
                     p.require("=")?;

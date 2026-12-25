@@ -16,7 +16,31 @@ impl Emitter<'_> {
         let world = &self.program.world;
         let (def, _) = world.def(t).expect("checked nominal type");
         if !def.is_enum() {
-            return self.ty(&Ty::Tuple(world.fields(t)));
+            if def.storage.overlaps() {
+                let bytes = world.layout(t, def.span).expect("validated layout").size;
+                return format!("i{}", bytes * 8);
+            }
+            let mut fields = world
+                .fields(t)
+                .iter()
+                .map(|t| self.ty(t))
+                .collect::<Vec<_>>();
+            if let Some(align) = def.storage.align {
+                // A trailing zero-length array raises ABI alignment and stride
+                // without changing any source-level field index or offset.
+                let marker = if align == 16 {
+                    "<2 x i64>".to_owned()
+                } else {
+                    format!("i{}", align * 8)
+                };
+                fields.push(format!("[0 x {marker}]"));
+            }
+            let record = format!("{{ {} }}", fields.join(", "));
+            return if def.storage.packed {
+                format!("<{record}>")
+            } else {
+                record
+            };
         }
         let tag = self.tag_ty(t);
         if def.repr.is_some() {
@@ -40,9 +64,36 @@ impl Emitter<'_> {
         let ty = self.ty(out);
         let mut result = "zeroinitializer".to_string();
         let mut prefix = String::new();
+        if let Some((def, _)) = self.program.world.def(out) {
+            if def.storage.union {
+                let input = body.ty(args[0]);
+                let mut value = self.load(body, args[0]);
+                let word = if let Ty::Float(width) = input {
+                    let word = format!("i{width}");
+                    value = self.reg(format!("bitcast {} {value} to {word}", self.ty(input)));
+                    word
+                } else {
+                    self.ty(input)
+                };
+                if word != ty {
+                    value = self.reg(format!("zext {word} {value} to {ty}"));
+                }
+                return value;
+            }
+            if !def.storage.bits.is_empty() {
+                let mut word = "0".to_owned();
+                for (&arg, &(shift, width)) in args.iter().zip(&def.storage.bits) {
+                    let value = self.load(body, arg);
+                    let part = self.bitfield_part(&ty, &value, shift, width);
+                    word = self.reg(format!("or {ty} {word}, {part}"));
+                }
+                return word;
+            }
+        }
         if let Some(v) = variant {
-            if self.program.world.def(out).unwrap().0.repr.is_some() {
-                return v.to_string();
+            let def = self.program.world.def(out).unwrap().0;
+            if def.repr.is_some() {
+                return def.variants[v].discriminant.to_string();
             }
             let tag = self.tag_ty(out);
             result = self.reg(format!("insertvalue {ty} {result}, {tag} {v}, 0"));
@@ -62,10 +113,10 @@ impl Emitter<'_> {
         let tag = self.tag_ty(&t);
         let address = self.address(body, p);
         let raw = self.reg(format!("load {tag}, ptr {address}"));
-        match tag.as_str() {
-            "i32" => raw,
-            "i64" => self.reg(format!("trunc {tag} {raw} to i32")),
-            _ => self.reg(format!("zext {tag} {raw} to i32")),
+        if tag == "i32" || self.program.world.def(&t).unwrap().0.repr.is_some() {
+            raw
+        } else {
+            self.reg(format!("zext {tag} {raw} to i32"))
         }
     }
     /// Unsized dereferences keep the address of their fat pointer slot. This keeps
@@ -110,6 +161,12 @@ impl Emitter<'_> {
                         ptr = self.reg(format!("load ptr, ptr {ptr}"));
                     }
                 }
+                Projection::Field(_)
+                    if self
+                        .program
+                        .world
+                        .def(&t)
+                        .is_some_and(|(d, _)| d.storage.overlaps()) => {}
                 Projection::Field(i) | Projection::Variant(i) => {
                     let ty = self.ty(&t);
                     let offset = i + usize::from(matches!(projection, Projection::Variant(_)));
@@ -134,7 +191,42 @@ impl Emitter<'_> {
     pub(super) fn load_place(&mut self, body: &Body, p: &Place) -> String {
         let ty = self.ty(&self.program.world.place_ty(body, p));
         let ptr = self.address(body, p);
+        if let Some((d, i)) = self.program.world.record_field(body, p) {
+            if d.storage.packed {
+                return self.reg(format!("load {ty}, ptr {ptr}, align 1"));
+            }
+            if let Some(&(shift, width)) = d.storage.bits.get(i) {
+                let word = self.reg(format!("load {ty}, ptr {ptr}"));
+                let low = self.reg(format!("lshr {ty} {word}, {shift}"));
+                return self.reg(format!("and {ty} {low}, {}", (1u128 << width) - 1));
+            }
+        }
         self.reg(format!("load {ty}, ptr {ptr}"))
+    }
+    fn bitfield_part(&mut self, ty: &str, value: &str, shift: u8, width: u8) -> String {
+        let mask = (1u128 << width) - 1;
+        let low = self.reg(format!("and {ty} {value}, {mask}"));
+        self.reg(format!("shl {ty} {low}, {shift}"))
+    }
+    pub(super) fn store_place(&mut self, body: &Body, p: &Place, t: &Ty, value: &str) {
+        let ptr = self.address(body, p);
+        let ty = self.ty(t);
+        if let Some((d, i)) = self.program.world.record_field(body, p) {
+            if d.storage.packed {
+                self.line(format!("  store {ty} {value}, ptr {ptr}, align 1"));
+                return;
+            }
+            if let Some(&(shift, width)) = d.storage.bits.get(i) {
+                let mask = ((1u128 << width) - 1) << shift;
+                let part = self.bitfield_part(&ty, value, shift, width);
+                let word = self.reg(format!("load {ty}, ptr {ptr}"));
+                let cleared = self.reg(format!("and {ty} {word}, -{}", mask + 1));
+                let next = self.reg(format!("or {ty} {cleared}, {part}"));
+                self.line(format!("  store {ty} {next}, ptr {ptr}"));
+                return;
+            }
+        }
+        self.line(format!("  store {ty} {value}, ptr {ptr}"));
     }
     pub(super) fn sequence(&mut self, body: &Body, p: &Place) -> (String, String) {
         let address = self.address(body, p);

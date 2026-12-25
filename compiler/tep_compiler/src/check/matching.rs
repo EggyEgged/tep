@@ -214,7 +214,16 @@ impl Checker<'_> {
             }
             Shape::Product(xs) => (s.clone(), xs),
             Shape::Variant(i, xs) => {
-                let test = self.has_tag(&s.place, *i, span);
+                let test = if let Some((def, _)) = self.world.def(&s.ty)
+                    && let Some(ty) = def.repr.as_deref().and_then(Ty::primitive)
+                {
+                    let tag = self.value(ty.clone(), Rvalue::Tag(s.place.clone()), span);
+                    let want =
+                        self.constant(ty, Constant::Int(def.variants[*i].discriminant), span);
+                    self.value(Ty::Bool, Rvalue::Binary("==".into(), tag, want), span)
+                } else {
+                    self.has_tag(&s.place, *i, span)
+                };
                 let yes = self.new_block();
                 self.end(Term::If(test, yes, fail));
                 self.current = yes;

@@ -1,6 +1,6 @@
 # tep implementation status
 
-**2026-12-25 UTC · 0.4.0-dev.1 · edition 1 · x86-64 Linux**
+**2026-12-25 UTC · 0.5.0-dev.1 · edition 1 · x86-64 Linux and emulated bare metal**
 
 This is a development checkpoint — **not** a stable release. The language,
 bundled interfaces, and private ABI can still change, and no independent
@@ -12,7 +12,98 @@ longer-term designs. Commit `eb84842` is the 0.3.0-dev.2 baseline,
 `a9a693f` is the 0.3.0-dev.1 checkpoint and
 `63ea455` is the original 0.1.0-dev baseline.
 
-## Last verified build
+## Verified 0.5.0-dev.1 checkpoint
+
+The starting point was `709d791` (0.4.0-dev.1). Rust 1.100.1, Clang/LLVM
+23.1.7 and GCC 16.2.1 built and exercised this tree on x86-64 Linux.
+The freestanding tests used QEMU 11.2.0 TCG, GRUB 2.16 i386-pc tools and
+LLD. See [validation](docs/project/validation.md) for commands. The driver
+reports `tep 0.5.0-dev.1`, edition 1 and host `x86_64-pc-linux-gnu`.
+
+| Check | Observed result |
+| --- | --- |
+| Locked workspace builds and tests | 163 passed in debug, 163 in release, zero ignored in both |
+| Formatting and lint | Rust formatting, Clippy for all targets with warnings denied, and formatting of new tep files passed |
+| Standalone differential examples | 51 matched across interpreter and both native profiles |
+| `scripts/sanitize.sh` | 65 passed with LLVM verification, ASan, UBSan and leak detection |
+| Concurrency | 31 programs passed dev, release, LLVM verification, ASan/UBSan and TSan. Three link checks passed |
+| Application packages | All 15 passed debug, release and sanitized runs, with 41 inline tests per suite. Each task API run passed 64 HTTP checks plus concurrent CRUD, rollback, persistence, configuration, database and log checks |
+| Frozen scores | Four tests passed, program and documentation generation succeeded |
+| C interoperability | Seven FFI tests passed, including GCC layout probes, static and shared drivers, callbacks, opaque handles and variadic promotions |
+| Linux core archive | Dev and release traces passed, 2,448 and 94 bytes of text |
+| GRUB/QEMU | Kernel, embedded trace and CPU probe booted in dev and release. LLVM verification, no unresolved symbols, no dynamic loader and heap symbol checks passed |
+
+The suites overlap. The application tests run separately from instrumented
+executables. The 51 top-level programs exclude the new nested
+[systems examples](examples/systems/README.md). No comparative benchmarks
+were run for this checkpoint.
+
+### What changed
+
+* [Borrow checking](docs/reference/ownership.md) handles direct scoped
+  helpers and guarded nested reborrows. Exclusive static inputs retain loan
+  identity. [Async completion](docs/systems/async.md) follows frame cleanup.
+  Shutdown stops dispatching queued blocking jobs.
+* [Layouts](docs/systems/layout.md) cover numeric unions and packed fields,
+  aligned records, single-word bitfields and unsigned enum discriminants.
+  [Constant evaluation](docs/reference/constants.md) supports functions,
+  control flow, assertions, arrays, records, layout queries, parameterized
+  array aliases and target or user flags.
+* [Hardware and SIMD](docs/systems/hardware.md) include typed assembly
+  inputs and outputs, fixed registers, clobbers, fences, CPUID queries,
+  vector operations, scalar lowering and checked MMIO indices.
+  [Storage](docs/systems/allocators.md) includes aligned raw allocation,
+  allocator selection, fallible byte storage, bump allocation, a slot pool,
+  byte order, byte transfer and unaligned integer access.
+* [C interoperability](docs/systems/c-interop.md) now covers opaque pointers,
+  variadic imports and narrow and void callback adaptation. The
+  [board driver](docs/systems/embedded.md) uses explicit startup, linker
+  script, entry, sections, interrupt wrappers and panic configuration.
+
+### Guest observations
+
+The last [headless run](scripts/kernel.py) read the boot banner and color
+attributes from VGA memory and exercised the serial shell using emulated
+PS/2 keystrokes. PIT ticks advanced from 3 to 313 in dev and 3 to 314 in
+release. Counts vary by run. Four distinct page-aligned allocations filled
+the pool, the fifth reported exhaustion, and releasing one allowed the same
+page to be reused. The panic command reached the configured handler.
+The debouncer reported edges at samples 5 and 8. The QEMU CPU reported
+signature 397233 and feature words 2147491841 and 126614525 in both profiles.
+All images used temporary files and disposable snapshots. Testing did not
+modify the host bootloader, disks, firmware or system configuration.
+
+### Open limits and exact continuation tasks
+
+1. Extend `borrowck` from direct reference slots to deeper projections and
+   nested returned handles. Add join and cancellation stress tests with
+   fault injection. Running blocking jobs and CPU-bound polls can still
+   delay shutdown. Joining a cancelled task still panics.
+2. Audit `runtime/alloc.inc` and allocator callbacks under concurrent swaps.
+   The registry checks numeric ranges and original bases. It cannot prove
+   initialization, permissions or identity after native address reuse.
+   Extend `interpreter/raw.rs` beyond explicit integer blocks to
+   reference-derived pointers. No general native memory safety claim follows.
+3. Add typed allocator-aware collections with drop tracking before applying
+   custom allocator selection to existing Vec, String and Box. Today the
+   selection affects explicit blocks and std.memory. Arena offsets and pool
+   indices can be reused and must be discarded on reset or release.
+4. Add independent ABI classification tests before supporting by-value
+   aggregates, mixed or multiword bitfields, aligned records above 16 bytes
+   or packed and union fields beyond numeric scalars of at most 64 bits.
+   C varargs currently cover imports. Review register alias and instruction
+   constraints beyond the assembler checks.
+5. Extend constant parameters beyond `usize` type aliases to functions and
+   nominal types. Add width inference for locals whose constraints appear
+   later. Recursive constant calls, heap storage and raw effects are rejected.
+6. Expand target descriptions beyond the one x86-64 ABI, add error-code
+   exception frames and test extended register preservation before enabling
+   more CPU features in the guest. The example uses one CPU, a 2 MiB identity
+   map and ring-zero IRQ0. ARM64, RISC-V, SMP and real hardware remain untested.
+   Vector types currently share fixed-array storage. Runtime multiversioning
+   and optimization measurements remain future work.
+
+## Historical 0.4.0-dev.1 verification
 
 Rust 1.100.1, Clang/LLVM 23.1.7, GCC 16.2.1, GNU binutils 2.47, OpenSSL 4.1.1
 (lazy `dlopen`), and SQLite 3.55.0 (`taskapi`) on x86-64 Linux. Build with
@@ -127,7 +218,7 @@ and `owned_consume` (3.24x C due to checked arithmetic, per-push capacity checks
 Earlier [count](benchmarks/count/README.md) and [abstractions](benchmarks/abstractions/README.md)
 benchmarks remain untouched.
 
-## Remaining limitations
+## Historical 0.4 limitations
 
 - Native concurrency targets x86-64 Linux/glibc. TLS uses dynamically loaded
   OpenSSL. The Rust workspace keeps its unsafe-code restrictions. Native
@@ -155,7 +246,7 @@ benchmarks remain untouched.
   non-adversarial keys. Workspace lockfiles remain per member. The historical
   performance measurements above describe earlier builds.
 
-## Next implementation tasks
+## Historical 0.4 follow-up list
 
 1. Exercise more controlled interleavings and inject failures during scoped
    spawn, cancellation, wakeup, disconnection and runtime shutdown.

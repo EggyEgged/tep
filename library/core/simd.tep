@@ -1,0 +1,38 @@
+## Vectors share fixed-array storage. No extra alignment is required.
+pub type F32x4 = [f32; 4]
+
+pub type F64x2 = [f64; 2]
+
+pub type I32x4 = [i32; 4]
+
+pub type U32x4 = [u32; 4]
+
+pub type U8x16 = [u8; 16]
+
+pub type Mask4 = [bool; 4]
+
+## Load four adjacent lanes, checking the entire range first.
+pub fn load4[T: Copy](src: &[T], start: usize) -> [T; 4]:
+    core.mem.assert(start <= src.len() and src.len() - start >= 4)
+    return [src[start], src[start + 1], src[start + 2], src[start + 3]]
+
+## No writes occur when the range check fails.
+pub fn store4[T: Copy](dst: &mut [T], start: usize, lanes: [T; 4]):
+    core.mem.assert(start <= dst.len() and dst.len() - start >= 4)
+    for i in 0..4:
+        dst[start + i] = lanes[i]
+
+pub fn splat4[T: Copy](value: T) -> [T; 4]:
+    return [value, value, value, value]
+
+pub fn replace4[T: Copy](lanes: [T; 4], index: usize, value: T) -> [T; 4]:
+    var changed = lanes
+    changed[index] = value
+    return changed
+
+pub fn select4[T: Copy](mask: Mask4, yes: [T; 4], no: [T; 4]) -> [T; 4]:
+    var result = no
+    for i in 0..4:
+        if mask[i]:
+            result[i] = yes[i]
+    return result

@@ -145,7 +145,15 @@ impl Checker<'_> {
             ));
         }
         let ty = self.construct_type(owner, expected, span)?;
+        self.world.ensure_sized(&ty, span)?;
         let fields = self.world.fields(&ty);
+        if def.storage.union && args.len() != 1 {
+            return Err(Diagnostic::new(
+                "E0610",
+                span,
+                "initialize exactly one union field",
+            ));
+        }
         let mut values = vec![None; fields.len()];
         for (label, x) in args {
             let Some(label) = label else {
@@ -167,7 +175,15 @@ impl Checker<'_> {
                     "duplicate record field",
                 ));
             }
-            values[i] = Some(self.expr(x, Some(&fields[i]))?);
+            let value = self.expr(x, Some(&fields[i]))?;
+            if def.storage.union {
+                return Ok(Some(self.value(
+                    ty,
+                    Rvalue::Aggregate(Some(i), vec![value]),
+                    span,
+                )));
+            }
+            values[i] = Some(value);
         }
         let values = values
             .into_iter()

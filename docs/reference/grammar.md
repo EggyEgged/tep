@@ -57,18 +57,20 @@ Formatted text uses doubled braces for literal braces. A replacement field conta
 
 ```text
 file        = { use }, { item }, EOF ;
-use         = [ "pub" ], "import", path, [ "as", NAME ], NL ;
+use         = { attribute }, [ "pub" ], "import", path, [ "as", NAME ], NL ;
 path        = NAME, { ".", NAME } ;
-attribute   = "@", NAME, [ "(", ( NAME | STRING ), ")" ], NL ;
+attribute   = "@", NAME, [ "(", ( NAME | STRING | INTEGER ), ")" ], NL ;
 item        = { attribute }, [ "pub" ], ( constant | alias | record | sum | function
-            | interface | foreign ) | implementation | test ;
+            | interface | foreign ) | implementation | test | assertion ;
 constant    = "const", NAME, ":", ty, "=", expr, NL ;
+assertion   = "const_assert", "(", expr, ")", NL ;
 alias       = "type", NAME, params?, "=", ty, NL ;
-record      = "struct", NAME, params?, ":", NL, INDENT, field, { field }, DEDENT ;
-field       = [ "pub" ], NAME, ":", ty, NL ;
+record      = ( "struct", NAME, params? | "union", NAME ), ":", NL, INDENT, field, { field }, DEDENT
+            | "opaque", "struct", NAME, NL ;
+field       = [ "pub" ], NAME, ":", ty, [ ":", INTEGER ], NL ;
 sum         = "enum", NAME, params?, ":", NL, INDENT, armdecl, { armdecl }, DEDENT ;
-armdecl     = NAME, [ "(", types, ")" ], NL ;
-function    = [ "unsafe" | "async" ], signature, suite ;
+armdecl     = NAME, [ "(", types, ")" | "=", INTEGER ], NL ;
+function    = [ "const" | "unsafe" | "async" ], signature, suite ;
 signature   = "fn", NAME, params?, "(", arguments?, ")", [ "->", ty ] ;
 arguments   = parameter, { ",", parameter }, [ "," ] ;
 parameter   = NAME, ":", ty | [ "&", LIFE?, [ "mut" ] ], "self" ;
@@ -81,11 +83,11 @@ member      = [ "pub" ], function | "type", NAME, "=", ty, NL ;
 foreign     = [ "unsafe" ], "extern", STRING, signature, ( NL | suite ) ;
 test        = "test", STRING, suite ;
 params      = "[", param, { ",", param }, [ "," ], "]" ;
-param       = LIFE | NAME, [ ":", bound, { "+", bound } ] ;
+param       = LIFE | NAME, [ ":", bound, { "+", bound } ] | "const", NAME, ":", "usize" ;
 bound       = path, typeargs? | "'static" ;
 ```
 
-In the productions, `X?` is also shorthand for `[ X ]`. Literal question marks appear in quotes. A receiver is allowed only as the first parameter of a method. A bare `pass` implementation body is reserved for marker traits. Attributes are a restricted prefix to declarations, one per line. The initial forms are `@repr(C)`, `@repr(u8)`, `@repr(u16)`, `@repr(u32)`, `@repr(u64)`, `@link("name")`, `@export("symbol")` and `@non_exhaustive`. A prefix precedes `pub`. Reject duplicate, unknown or inapplicable attributes. [Layout](../systems/memory.md) and [foreign functions](../systems/c-interop.md) define their use.
+In the productions, `X?` is also shorthand for `[ X ]`. Literal question marks appear in quotes. A receiver is allowed only as the first parameter of a method. A bare `pass` implementation body is reserved for marker traits. Attributes are a restricted prefix to declarations, one per line. The initial forms are `@repr(C)`, `@repr(u8)`, `@repr(u16)`, `@repr(u32)`, `@repr(u64)`, `@link("name")`, `@export("symbol")` and `@non_exhaustive`. The words `union` and `opaque` are contextual in declarations. The 0.5 development build adds `@packed`, `@align(N)`, `@variadic` and [configuration attributes](constants.md#configuration). For a [freestanding target](../systems/embedded.md#target-and-platform-contracts), unsafe functions can use `@section(".name")` and `@interrupt("symbol")`. Confirm the signature and symbol requirements before installing an interrupt gate. A prefix precedes `pub`. Reject duplicate, unknown or inapplicable attributes. [Layout](../systems/memory.md) and [foreign functions](../systems/c-interop.md) define their use.
 
 ```text
 ty          = path, typeargs? | "&", LIFE?, [ "mut" ], ty
@@ -96,8 +98,10 @@ ty          = path, typeargs? | "&", LIFE?, [ "mut" ], ty
             | "dyn", bound | "!" ;
 types       = ty, { ",", ty }, [ "," ] ;
 typeargs    = "[", typearg, { ",", typearg }, [ "," ], "]" ;
-typearg     = LIFE | ty | NAME, "=", ty ;
+typearg     = LIFE | ty | INTEGER | NAME, "=", ty ;
 ```
+
+The development compiler accepts `const fn` on non-generic module functions, `const N: usize` on type aliases and `@cfg("flag")` or `@cfg_not("flag")` on module declarations. See [constant evaluation and configuration](constants.md).
 
 A binding such as `Item=u8` names an associated type in a bound. Lifetime arguments come before types. The array separator is valid only in a type. A bare slice, `str` or `dyn` interface is unsized and needs indirection in value positions.
 

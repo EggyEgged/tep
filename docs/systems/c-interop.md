@@ -112,7 +112,7 @@ Null checks cannot prove that an arbitrary non-null address is alive or correctl
 | Unit result | `void` | No unit arguments |
 | `@repr(C)` record | Named C struct | Every field recursively compatible, including any fixed array fields |
 
-The initial validator rejects direct boundary use of `bool`, `char`, 128-bit integers, native references, bare arrays as parameters, generics, native enums, slices, owned containers, trait objects and native function pointers. Use integer codes and validate them. A record with explicit representation still needs ABI classification tests for by-value calls. Prefer pointer parameters when support is uncertain.
+The initial validator rejects direct boundary use of `bool`, `char`, 128-bit integers, native references, bare arrays as parameters, generics, native enums, slices, owned containers, trait objects and function pointers with incompatible argument or result types. Use integer codes and validate them. A record with explicit representation still needs ABI classification tests for by-value calls. Prefer pointer parameters when support is uncertain.
 
 `extern "C"` selects the target calling convention. An exported body requires `pub` and `@export` with a unique symbol. Imported names default to their declared identifier. Unknown conventions, duplicate symbols and unsupported signatures are compile errors. A generated header may include only fully representable types. Reject silent approximations.
 
@@ -132,7 +132,7 @@ Never free memory with an unrelated allocator. Avoid sharing vector internals. O
 `*const T` and `*mut T` may nest up to depth 16 in 0.3.0-dev.2 (for example
 `*mut *mut sqlite3` in [taskapi](../../examples/apps/taskapi/src/sqlite.tep)),
 and generated headers emit `const`-correct pointer-to-pointer spellings.
-Variadic functions, unions, inline assembly, C macros and C++ exceptions require shims or a later extension. No exceptions, panics or nonlocal jumps may unwind across tep frames. A panic terminates the process under this draft.
+[Explicit layouts](layout.md) include C unions, packed and aligned records and bitfields. C macros and C++ exceptions still require shims. No exceptions, panics or nonlocal jumps may unwind across tep frames. A panic terminates the process under this draft.
 
 ## Verification matrix
 
@@ -148,8 +148,41 @@ Compile the generated header with the target C compiler. Compare size, alignment
 
 The last case tests rejection before any dereference. The pointer validity requirement applies to supported nonzero lengths that reach the read. Do not deliberately pass dangling pointers into a native correctness test. For additional checks use an instrumented memory model.
 
-## Callbacks and C strings in 0.4.0-dev.1
+## Callbacks and C strings
 
 An external signature can use a function pointer such as `fn(i32) -> i32`. Arguments and results must be C-compatible. Use a noncapturing function and check the generated header. The [ABI tests](../../tools/tep/tests/ffi.rs) exercise callbacks in both directions. The caller must provide a valid non-null function pointer with the matching ABI and signature. No closure environment is carried.
 
 [The C string example](../../examples/ffi/c_string.tep) builds a `std.ffi.CString` from UTF-8, borrows its `core.ffi.CStr` view and makes an owned copy. Construction rejects an interior NUL. A view from `from_bytes_with_nul` requires exactly one final NUL and borrows the slice. Keep the owner alive for every use of an exported raw pointer. The unsafe raw constructors require immutable readable storage for the full program lifetime. For shorter foreign lifetimes create a scoped slice inside the unsafe wrapper and use the checked slice constructor.
+
+## Opaque handles and variadic imports
+
+```tep
+pub opaque struct Sink
+
+@variadic
+extern "C" fn snprintf(out: *mut u8, n: usize, format: *const u8) -> i32
+```
+
+An opaque declaration creates a nominal forward-declared C struct tag.
+Pass `*mut Sink` or `*const Sink` across the boundary. Construction, taking
+its size, pointer arithmetic on the incomplete type, dereferencing and
+passing it by value are rejected. The foreign library owns the definition
+and lifetime. A copied handle does not extend that lifetime.
+
+`@variadic` applies to imported C functions with at least one fixed argument.
+Supply the fixed parameters first. Extra `i8`, `u8`, `i16` and `u16` values
+promote to C `int`. Extra `f32` values promote to `double`. Larger integers
+through 64 bits, `f64` and raw pointers pass unchanged. The unsafe caller
+must check the number and promoted types against the callee contract,
+including format strings, and ensure any referenced data stays valid.
+Variadic exports and first-class variadic function pointers remain unsupported.
+
+[Build the native example](../../examples/systems/native/README.md) for
+a static or shared tep library consumed by C. The host supplies an opaque
+sink and a `void` callback, calls a tep mapper through a returned function
+pointer, and tests a variadic call to libc. Narrow argument and result
+extension and C `void` conversion apply to these indirect calls as well as
+the exported entry points. Keep callbacks non-null and callable for the
+entire period of use, including while their originating library is loaded.
+Use `@link("name")` to request a native library. When consuming a static
+archive, resolve its imports at the final link.

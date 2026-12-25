@@ -155,6 +155,7 @@ impl CacheKey {
         }
         fp.update(b"\0");
         fp.update(profile.as_bytes());
+        fp.update(format!("{:?}", common.cfg).as_bytes());
         fp.update(b"\0");
         fp.update(format!("{emit:?}").as_bytes());
         fp.update(b"\0");
@@ -270,6 +271,7 @@ mod tests {
 
     fn test_common() -> Common {
         Common {
+            cfg: vec![],
             file: None,
             project: Project {
                 package: None,
@@ -280,6 +282,8 @@ mod tests {
                 frozen: false,
             },
             lib: false,
+            target: None,
+            target_cpu: None,
             release: false,
             profile: None,
             message_format: "human".into(),

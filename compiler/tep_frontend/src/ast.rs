@@ -54,12 +54,14 @@ pub struct Attribute {
 
 #[derive(Clone, Debug)]
 pub struct Generic {
+    pub constant: bool,
     pub name: Name,
     pub bounds: Vec<Type>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Field {
+    pub bits: Option<Name>,
     pub name: Name,
     pub ty: Type,
     pub public: bool,
@@ -68,6 +70,7 @@ pub struct Field {
 
 #[derive(Clone, Debug)]
 pub struct Variant {
+    pub discriminant: Option<Name>,
     pub name: Name,
     pub fields: Vec<Type>,
     pub doc: String,

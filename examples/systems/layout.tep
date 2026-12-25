@@ -1,0 +1,56 @@
+@repr(C)
+union Word:
+    bits: u32
+    value: f32
+    low: u8
+
+@repr(C)
+@packed
+struct Header:
+    version: u8
+    length: u32
+
+@repr(C)
+struct Flags:
+    kind: u16: 3
+    ready: u16: 1
+    count: u16: 12
+
+@align(16)
+struct Slot:
+    id: u8
+
+@repr(u64)
+enum Event:
+    Start = 5
+    Data
+    End = 0x1_0000_0005
+
+fn main():
+    var h = Header(version=1, length=513)
+    h.length += 1
+    print(h.length)
+    print(offset_of(Header, length))
+    print(size_of(Header))
+    print(align_of(Slot))
+    var word = Word(value=1.0)
+    unsafe:
+        # Construction initializes the whole storage word.
+        print(word.bits)
+        word.low = 9
+        print(word.bits)
+    var flags = Flags(kind=5, ready=0, count=100)
+    flags.ready = 3
+    flags.count += 1
+    print(flags.kind)
+    print(flags.ready)
+    print(flags.count)
+    let event = Event.End
+    print(event.discriminant())
+    match event:
+        case Event.Start:
+            print(1)
+        case Event.Data:
+            print(2)
+        case Event.End:
+            print(3)

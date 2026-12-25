@@ -45,9 +45,7 @@ impl Storage {
                         "dereferencing a raw pointer requires an unsafe block",
                     ));
                 }
-                if !t.sized() {
-                    return Err(Diagnostic::unsupported(span, "raw unsized pointers"));
-                }
+                world.ensure_sized(t, span)?;
                 (*m, (**t).clone())
             }
             _ => {
@@ -172,6 +170,19 @@ impl Checker<'_> {
                 {
                     return Err(Diagnostic::new("E0210", field.span, "field is private")
                         .label(def.fields[i].span, "declared here"));
+                }
+                if self.unsafe_depth == 0
+                    && self
+                        .world
+                        .def(&obj.ty)
+                        .is_some_and(|(d, _)| d.storage.union)
+                {
+                    return Err(Diagnostic::new(
+                        "E0601",
+                        field.span,
+                        "union field access requires an unsafe block",
+                    )
+                    .help("ensure the selected field's bytes are initialized before reading"));
                 }
                 obj.ty = self.world.fields(&obj.ty)[i].clone();
                 obj.place.path.push(Projection::Field(i));

@@ -2,6 +2,8 @@
 mod builtins;
 mod loans;
 mod memory;
+mod raw;
+mod representation;
 use crate::{eval, mir::*, types::Ty};
 use loans::Loan;
 use memory::{Address, Value, propagate_shared};
@@ -58,6 +60,7 @@ struct Machine<'a> {
     steps: usize,
     next: usize,
     next_loan: u64,
+    raw: raw::Heap,
     memory: BTreeMap<usize, Value>,
     snapshots: BTreeMap<usize, Address>,
     generations: BTreeMap<usize, usize>,
@@ -411,7 +414,13 @@ impl Machine<'_> {
                         }
                         let dst = self.address(frame.base, body, p, span)?;
                         self.access(&dst, true, None, span)?;
-                        *self.slot(&dst, span)? = value;
+                        if let Some((def, i)) = self.program.world.record_field(body, p)
+                            && def.storage.overlaps()
+                        {
+                            representation::write(self.slot(&dst, span)?, def, i, value, span)?;
+                        } else {
+                            *self.slot(&dst, span)? = value;
+                        }
                     }
                 }
             }
@@ -486,7 +495,14 @@ impl Machine<'_> {
             }
             Rvalue::Read(p) => {
                 let at = self.address(f.base, f.body, p, span)?;
-                self.read(&at, ty, span)?
+                let value = self.read(&at, ty, span)?;
+                if let Some((def, i)) = world.record_field(f.body, p)
+                    && def.storage.overlaps()
+                {
+                    representation::read(value, def, i, span)?
+                } else {
+                    value
+                }
             }
             Rvalue::Object(m, p, table) => {
                 let at = self.address(f.base, f.body, p, span)?;
@@ -590,7 +606,15 @@ impl Machine<'_> {
             }
             Rvalue::Aggregate(tag, ids) => {
                 let values = self.arguments(f, ids, span)?;
-                if let Some(tag) = tag {
+                if let Some((def, _)) = world.def(ty)
+                    && def.storage.overlaps()
+                {
+                    let mut word = Value::Scalar(Constant::Int(0));
+                    for (i, v) in values.into_iter().enumerate() {
+                        representation::write(&mut word, def, tag.unwrap_or(i), v, span)?;
+                    }
+                    word
+                } else if let Some(tag) = tag {
                     Value::variant(*tag, values)
                 } else if ty.is_adt("Vec") {
                     self.owned(Value::Fields(values))
@@ -612,7 +636,13 @@ impl Machine<'_> {
             }
             Rvalue::Tag(p) => {
                 let at = self.address(f.base, f.body, p, span)?;
-                Value::Scalar(Constant::Int(self.get(&at, span)?.tag(span)? as u128))
+                let index = self.get(&at, span)?.tag(span)?;
+                let parent = self.place_ty_checked(f.body, p, span)?;
+                let tag = world
+                    .def(&parent)
+                    .and_then(|(d, _)| d.variants.get(index))
+                    .ok_or_else(|| failure(span, "invalid enum tag"))?;
+                Value::Scalar(Constant::Int(tag.discriminant))
             }
             Rvalue::Len(p) => {
                 let at = self.address(f.base, f.body, p, span)?;
@@ -713,6 +743,7 @@ impl<'a> Machine<'a> {
             steps,
             next: 0,
             next_loan: 1,
+            raw: raw::Heap::default(),
             memory: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             generations: BTreeMap::new(),

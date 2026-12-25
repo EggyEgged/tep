@@ -1,0 +1,46 @@
+import core.bytes
+import core.ptr
+import std.memory
+
+fn main():
+    assert(ptr.allocate(4, 3).is_null())
+    assert(ptr.allocate(usize.MAX, 8).is_null())
+    let base = ptr.allocate(32, 128)
+    assert(not base.is_null())
+    assert(ptr.address(base) % 128 == 0)
+    assert(ptr.remaining(base) == 32)
+    unsafe:
+        let payload = ptr.add(base, 1)
+        assert(ptr.remaining(payload) == 31)
+        assert(ptr.remaining(ptr.add(base, 32)) == 0)
+        let word: *mut u32 = ptr.cast(payload)
+        let number: u32 = 0x11223344
+        ptr.write_unaligned(word, bytes.to_be(number))
+        assert(ptr.read(payload) == 0x11)
+        assert(bytes.from_be(ptr.read_unaligned(word)) == number)
+        ptr.copy(ptr.add(base, 8), payload, 4)
+        assert(ptr.compare(payload, ptr.add(base, 8), 4) == 0)
+        ptr.move_bytes(ptr.add(base, 2), payload, 4)
+        assert(ptr.read(ptr.add(base, 5)) == 0x44)
+        ptr.fill(base, 255, 32)
+        assert(ptr.read(ptr.add(base, 31)) == 255)
+        ptr.deallocate(base)
+    var pool = memory.Pool.new(32).expect("pool")
+    for i in 0..64:
+        let slot = pool.acquire().expect("slot")
+        assert(usize.from(slot) == i)
+        assert(pool.write(slot, 31, 27))
+        assert(not pool.write(slot, 32, 1))
+    assert(pool.acquire().is_none())
+    assert(not pool.release(64))
+    assert(pool.release(0))
+    assert(pool.read(0, 0).is_none())
+    assert(pool.acquire().expect("slot") == 0)
+    assert(pool.read(0, 31).expect("cleared") == 0)
+    assert(memory.Pool.new(usize.MAX).is_none())
+    var arena = memory.Arena.new(8, 8).expect("arena")
+    assert(arena.reserve(1, 3).is_none())
+    assert(arena.reserve(usize.MAX, 8).is_none())
+    assert(arena.reserve(8, 8).is_some())
+    assert(arena.reserve(1, 1).is_none())
+    assert(not arena.write(8, 1))

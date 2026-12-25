@@ -658,3 +658,35 @@ fn main():
     let out = interpret(&p, 100_000).unwrap();
     assert_eq!(out.stdout, "8\n");
 }
+
+#[test]
+fn explicit_storage_tracks_identity_bounds_and_initialized_bytes() {
+    // Deliberately invalid operations run only in the Rust interpreter.
+    for (body, error) in [
+        ("ptr.read(p)", "uninitialized byte"),
+        ("ptr.read(ptr.add(p, 8))", "outside allocation"),
+        ("ptr.deallocate(ptr.add(p, 1))", "original allocation base"),
+        ("ptr.deallocate(p)\nptr.deallocate(p)", "already released"),
+        ("ptr.deallocate(p)\nptr.read(p)", "released allocation"),
+        (
+            "let addr = ptr.address(p)\nlet q: *const u8 = ptr.from_addr(addr)\nptr.read(q)",
+            "no allocation provenance",
+        ),
+        (
+            "let q: *const u32 = ptr.cast(ptr.add(p, 1))\nptr.read(q)",
+            "misaligned",
+        ),
+        (
+            "ptr.fill(p, 1, 8)\nptr.copy(p, ptr.add(p, 1), 4)",
+            "overlapping copy",
+        ),
+        ("ptr.fill(p, 1, 8)", "unreleased storage"),
+    ] {
+        let src = format!(
+            "import core.ptr\nfn main():\n    let p = ptr.allocate(8, 8)\n    unsafe:\n        {}",
+            body.replace('\n', "\n        ")
+        );
+        let problem = interpret(&compile(&src), 10_000).unwrap_err();
+        assert!(problem.message.contains(error), "{body} {problem:?}");
+    }
+}

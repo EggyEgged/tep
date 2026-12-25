@@ -18,7 +18,12 @@ fn main():
 
 `spawn` accepts a zero-argument `FnOnce`. The closure and its result must satisfy `Send + 'static`. Moving a reference into a closure preserves the reference's lifetime. On failure, the caller drops the captures. Joining consumes the handle and returns the result. Dropping an owned handle detaches the thread. A detached worker cannot keep the process alive. A panic aborts the process.
 
-Use [scoped workers](../../examples/concurrency/scoped_threads.tep) to borrow data. Pass the scope and the borrowed inputs to a helper. Split a mutable slice with `split_at_mut` before moving the halves into separate workers. A scoped handle joins on drop and discards an unclaimed result. The scope also tracks all workers and joins outstanding work before returning. Join explicitly when other work must start before a worker can finish. A discarded handle can otherwise block the caller too early. The checker rejects captures of callback-local owners and borrowed results. Scoped borrowing is experimental, especially with nested helpers and reborrows.
+Use [scoped workers](../../examples/concurrency/scoped_threads.tep) to borrow data. Pass the scope and the borrowed inputs to a helper. Split a mutable slice with `split_at_mut` before moving the halves into separate workers. A scoped handle joins on drop and discards an unclaimed result. The scope also tracks all workers and joins outstanding work before returning. Join explicitly when other work must start before a worker can finish. A discarded handle can otherwise block the caller too early. The checker rejects captures of callback-local owners and borrowed results. [The nested worker test](../../tests/concurrency/scoped_reborrow.tep) shows a
+helper returning a scoped handle and two ways to reborrow through a local
+reference slot. The checker distinguishes moving a reborrow of the original
+input from passing the slot's address to a worker. The original input and
+the slot remain protected until the handle is consumed. Each possible source
+must outlive the scope. More complex nested projections remain conservative.
 
 [Thread configuration](../../examples/concurrency/threads.tep) covers `Builder.name`, stack sizes, current thread IDs, parking, sleep, yield and CPU counts. [ThreadPool](../../examples/concurrency/thread_pool.tep) runs a FIFO work queue on fixed workers. Bound admission with a channel if producers can outrun consumers. [LocalKey](../../examples/concurrency/tls.tep) initializes one value per thread. Return owned results from `with` and `with_mut`. Recursive access to the same key panics.
 

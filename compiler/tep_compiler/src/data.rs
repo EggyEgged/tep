@@ -16,12 +16,14 @@ pub struct Member {
 }
 #[derive(Clone, Debug)]
 pub struct Arm {
+    pub discriminant: u128,
     pub name: String,
     pub fields: Vec<Ty>,
     pub span: Span,
 }
 #[derive(Clone, Debug)]
 pub struct Definition {
+    pub storage: RecordStorage,
     pub params: Vec<String>,
     pub fields: Vec<Member>,
     pub variants: Vec<Arm>,
@@ -30,6 +32,105 @@ pub struct Definition {
     pub repr: Option<String>,
     pub span: Span,
 }
+/// Non-default record storage. Bitfields occupy a single unsigned word and
+/// store (low bit, width) for each member in source order.
+#[derive(Clone, Debug, Default)]
+pub struct RecordStorage {
+    pub union: bool,
+    pub packed: bool,
+    pub align: Option<u64>,
+    pub bits: Vec<(u8, u8)>,
+}
+
+impl RecordStorage {
+    pub fn overlaps(&self) -> bool {
+        self.union || !self.bits.is_empty()
+    }
+
+    fn checked(item: &Item, syntax: &[Field], members: &[Member]) -> DResult<Self> {
+        let mut storage = Self {
+            union: item.attr("union").is_some(),
+            packed: item.attr("packed").is_some(),
+            ..Default::default()
+        };
+        if let Some(raw) = item.attr("align") {
+            let Some(n @ (1 | 2 | 4 | 8 | 16)) = parse_uint(raw) else {
+                return Err(Diagnostic::new(
+                    "E0610",
+                    item.span,
+                    "record alignment must be 1, 2, 4, 8 or 16 bytes",
+                ));
+            };
+            storage.align = Some(n as u64);
+        }
+        let bitfields = syntax.iter().any(|f| f.bits.is_some());
+        if [
+            storage.union,
+            storage.packed,
+            bitfields,
+            storage.align.is_some(),
+        ]
+        .into_iter()
+        .filter(|b| *b)
+        .count()
+            > 1
+        {
+            return Err(Diagnostic::new(
+                "E0610",
+                item.span,
+                "choose only one of union, packed, bitfields or explicit alignment",
+            ));
+        }
+        if storage.union || storage.packed || bitfields {
+            if !item.params.is_empty() || members.is_empty() {
+                return Err(Diagnostic::new(
+                    "E0610",
+                    item.span,
+                    "special storage requires a non-empty, non-generic record",
+                ));
+            }
+            for m in members {
+                if !m.ty.numeric() || matches!(m.ty, Ty::Int(Int { bits: 128, .. })) {
+                    return Err(Diagnostic::new(
+                        "E0610",
+                        m.span,
+                        "packed and overlapping records require numeric fields of at most 64 bits",
+                    ));
+                }
+            }
+        }
+        if bitfields {
+            let Ty::Int(Int {
+                signed: false,
+                bits: word @ (8 | 16 | 32 | 64),
+            }) = members[0].ty
+            else {
+                return Err(Diagnostic::new(
+                    "E0610",
+                    item.span,
+                    "bitfields require u8, u16, u32 or u64",
+                ));
+            };
+            let mut shift = 0;
+            for (field, member) in syntax.iter().zip(members) {
+                let width = field.bits.as_ref().and_then(|n| parse_uint(&n.kind));
+                let Some(width) = width.filter(|w| {
+                    *w > 0 && *w <= u128::from(word - shift) && member.ty == members[0].ty
+                }) else {
+                    return Err(Diagnostic::new(
+                        "E0610",
+                        member.span,
+                        "all bitfields require the same unsigned type and positive widths fitting one word",
+                    ));
+                };
+                storage.bits.push((shift, width as u8));
+                shift += width as u8;
+            }
+        }
+        Ok(storage)
+    }
+}
+
 impl Definition {
     pub fn is_enum(&self) -> bool {
         !self.variants.is_empty()
@@ -80,6 +181,7 @@ impl World {
             self.defs.insert(
                 name.clone(),
                 Definition {
+                    storage: RecordStorage::default(),
                     params,
                     fields: vec![],
                     variants: vec![],
@@ -90,93 +192,154 @@ impl World {
                 },
             );
         }
-        for name in self.defs.keys().cloned().collect::<Vec<_>>() {
-            let item = &self.items[&name];
-            let mut def = self.defs[&name].clone();
-            let params = def
-                .params
-                .iter()
-                .map(|p| (p.clone(), Ty::Param(p.clone())))
-                .collect();
-            let mut seen = BTreeMap::new();
-            match &item.kind {
-                ItemKind::Struct(fields) => {
-                    for field in fields {
-                        let n = &field.name;
-                        if let Some(prev) = seen.insert(n.kind.clone(), n.span) {
-                            return Err(duplicate(n, prev));
-                        }
-                        let ty = self.resolve_ty(&field.ty, &params)?;
-                        self.ensure_sized(&ty, field.ty.span)?;
-                        if contains_elided_ref(&field.ty) {
-                            return Err(Diagnostic::new(
-                                "E0411",
-                                field.ty.span,
-                                "borrowed fields require an explicit lifetime",
-                            ));
-                        }
-                        def.fields.push(Member {
-                            name: n.kind.clone(),
-                            ty,
-                            span: n.span,
-                            public: field.public,
-                        });
+        // An array length can query the layout of a later declaration.
+        // Never use an empty descriptor as that declaration's actual layout.
+        let mut pending = self.defs.keys().cloned().collect::<Vec<_>>();
+        for round in 0..48 {
+            let mut deferred = Vec::new();
+            let mut reason = None;
+            for name in &pending {
+                match self.resolve_definition(name) {
+                    Ok(def) => {
+                        self.defs.insert(name.clone(), def);
                     }
+                    Err(err) if err.code == "E0309" => {
+                        reason = Some(err);
+                        deferred.push(name.clone());
+                    }
+                    Err(err) => return Err(err),
                 }
-                ItemKind::Enum(arms) => {
-                    for arm in arms {
-                        let n = &arm.name;
-                        if let Some(prev) = seen.insert(n.kind.clone(), n.span) {
-                            return Err(duplicate(n, prev));
-                        }
-                        let mut fields = vec![];
-                        for field in &arm.fields {
-                            let ty = self.resolve_ty(field, &params)?;
-                            self.ensure_sized(&ty, field.span)?;
-                            if contains_elided_ref(field) {
-                                return Err(Diagnostic::new(
-                                    "E0411",
-                                    field.span,
-                                    "borrowed payloads require an explicit lifetime",
-                                ));
-                            }
-                            fields.push(ty);
-                        }
-                        def.variants.push(Arm {
-                            name: n.kind.clone(),
-                            fields,
-                            span: n.span,
-                        });
-                    }
-                    if let Some(repr) = &def.repr {
-                        let Some(Ty::Int(n)) = Ty::primitive(repr) else {
-                            return Err(Diagnostic::new(
-                                "E0610",
-                                item.span,
-                                "invalid enum representation",
-                            ));
-                        };
-                        if def.variants.iter().any(|v| !v.fields.is_empty())
-                            || def.variants.len() as u128 > n.max(self.config.pointer_width) + 1
-                        {
-                            return Err(Diagnostic::new(
-                                "E0610",
-                                item.span,
-                                "enum requires fieldless variants that fit its representation",
-                            ));
-                        }
-                    }
-                }
-                _ => unreachable!(),
             }
-            self.defs.insert(name, def);
+            let Some(reason) = reason else { break };
+            if deferred.len() == pending.len() || round == 47 {
+                return Err(reason);
+            }
+            pending = deferred;
         }
         for (name, def) in &self.defs {
             let t = Ty::adt(name, def.params.iter().cloned().map(Ty::Param).collect());
+            if self.opaque(&t) {
+                continue;
+            }
             let mut budget = 8192;
             self.finite(&t, &mut BTreeSet::new(), &mut budget, def.span)?;
         }
         Ok(())
+    }
+    fn resolve_definition(&self, name: &str) -> DResult<Definition> {
+        let item = &self.items[name];
+        let mut def = self.defs[name].clone();
+        let params = def
+            .params
+            .iter()
+            .map(|p| (p.clone(), Ty::Param(p.clone())))
+            .collect();
+        let mut seen = BTreeMap::new();
+        match &item.kind {
+            ItemKind::Struct(fields) => {
+                for field in fields {
+                    let n = &field.name;
+                    if let Some(prev) = seen.insert(n.kind.clone(), n.span) {
+                        return Err(duplicate(n, prev));
+                    }
+                    let ty = self.resolve_ty(&field.ty, &params)?;
+                    self.ensure_sized(&ty, field.ty.span)?;
+                    if contains_elided_ref(&field.ty) {
+                        return Err(Diagnostic::new(
+                            "E0411",
+                            field.ty.span,
+                            "borrowed fields require an explicit lifetime",
+                        ));
+                    }
+                    def.fields.push(Member {
+                        name: n.kind.clone(),
+                        ty,
+                        span: n.span,
+                        public: field.public,
+                    });
+                }
+                def.storage = RecordStorage::checked(item, fields, &def.fields)?;
+            }
+            ItemKind::Enum(arms) => {
+                let mut next = 0;
+                let mut tags = BTreeSet::new();
+                for arm in arms {
+                    let n = &arm.name;
+                    if let Some(prev) = seen.insert(n.kind.clone(), n.span) {
+                        return Err(duplicate(n, prev));
+                    }
+                    let mut fields = vec![];
+                    for field in &arm.fields {
+                        let ty = self.resolve_ty(field, &params)?;
+                        self.ensure_sized(&ty, field.span)?;
+                        if contains_elided_ref(field) {
+                            return Err(Diagnostic::new(
+                                "E0411",
+                                field.span,
+                                "borrowed payloads require an explicit lifetime",
+                            ));
+                        }
+                        fields.push(ty);
+                    }
+                    let discriminant = if let Some(value) = &arm.discriminant {
+                        if def.repr.is_none() {
+                            return Err(Diagnostic::new(
+                                "E0610",
+                                value.span,
+                                "explicit discriminants require an integer @repr",
+                            ));
+                        }
+                        parse_uint(&value.kind)
+                            .filter(|v| *v <= u128::from(u64::MAX))
+                            .ok_or_else(|| {
+                                Diagnostic::new("E0610", value.span, "discriminant exceeds u64")
+                            })?
+                    } else {
+                        next
+                    };
+                    if !tags.insert(discriminant) {
+                        return Err(Diagnostic::new(
+                            "E0610",
+                            n.span,
+                            "duplicate enum discriminant",
+                        ));
+                    }
+                    next = discriminant + 1;
+                    def.variants.push(Arm {
+                        discriminant,
+                        name: n.kind.clone(),
+                        fields,
+                        span: n.span,
+                    });
+                }
+                if let Some(repr) = &def.repr {
+                    let Some(Ty::Int(n)) = Ty::primitive(repr) else {
+                        return Err(Diagnostic::new(
+                            "E0610",
+                            item.span,
+                            "invalid enum representation",
+                        ));
+                    };
+                    if def.variants.iter().any(|v| !v.fields.is_empty())
+                        || def
+                            .variants
+                            .iter()
+                            .any(|v| v.discriminant > n.max(self.config.pointer_width))
+                    {
+                        return Err(Diagnostic::new(
+                            "E0610",
+                            item.span,
+                            "enum requires fieldless variants that fit its representation",
+                        ));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(def)
+    }
+    pub(crate) fn complete_layout(&self, ty: &Ty, span: Span) -> DResult<()> {
+        self.finite(ty, &mut BTreeSet::new(), &mut 8192, span)
     }
     fn finite(
         &self,
@@ -209,6 +372,13 @@ impl World {
             }
             Ty::Adt(n, args) if self.defs.contains_key(n) => {
                 let d = &self.defs[n];
+                if d.fields.is_empty() && d.variants.is_empty() {
+                    return Err(Diagnostic::new(
+                        "E0309",
+                        span,
+                        format!("cyclic or too deeply nested layout dependency on '{n}'"),
+                    ));
+                }
                 let subst = d.subst(args);
                 for field in d
                     .fields

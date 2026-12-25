@@ -55,7 +55,7 @@ let current = slot.take()
 
 Here `previous` is `None` and `current` owns the original string. No cloning is required. `Slot.empty()` uses the expected type to infer its parameter. In expressions square brackets always index, so use an annotation to resolve an otherwise unconstrained constructor. Generic type arguments appear in type positions.
 
-A generic parameter has an implicit sized requirement. Unsized inputs appear behind a supported pointer type in concrete signatures. The initial user-defined generic system has type and lifetime parameters. Array lengths are concrete integer constants. Generic arithmetic on lengths, specialization and higher-kinded types are deferred.
+A generic parameter has an implicit sized requirement. Unsized inputs appear behind a supported pointer type in concrete signatures. Functions and nominal declarations support type and lifetime parameters. Type aliases also support [constant `usize` parameters](constants.md) for fixed array lengths. Each instantiated array has a concrete length. Generic arithmetic on lengths, specialization and higher-kinded types are deferred.
 
 ## Associated types
 

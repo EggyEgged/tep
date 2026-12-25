@@ -61,7 +61,8 @@ Generate a witness from actual uncovered shapes. Suggest a specific variant befo
 | E0102 | Missing delimiter or colon | Opening token, insertion position |
 | E0201 | Unresolved name | Scope, closest visible names |
 | E0210 | Inaccessible item | Definition and access path |
-| E0301 | Type mismatch | Expected type, actual type, source of expectation |
+| E0301 | Type or constant evaluation error | Expected and actual types, or invalid operation and constant call sites |
+| E0309 | Layout dependency | A cyclic or excessively deep chain of array lengths and layouts |
 | E0302 | Ambiguous inference | Smallest binding needing annotation |
 | E0310 | Missing return | Reachable path to end |
 | E0320 | Nonexhaustive match | Missing pattern witness |
@@ -75,7 +76,10 @@ Generate a witness from actual uncovered shapes. Suggest a specific variant befo
 | E0501 | Unsatisfied trait requirement | Shortest failed obligation chain |
 | E0502 | Overlapping implementations | Both declarations and potential common type |
 | E0601 | Unsafe operation outside block | Operation and required proof |
-| E0610 | Unsupported ABI type | Parameter or nested field path |
+| E0610 | Invalid layout or unsupported ABI type | Declaration, parameter or nested field path |
+| E0611 | Invalid platform declaration | Target, section or interrupt signature |
+| E0620 | Invalid systems intrinsic | Assembly constraints, operand types or pointer permissions |
+| E0621 | Invalid vector operation | Lane type, width or shuffle indices |
 | E0701 | Unavailable runtime facility | Requested module and active layer |
 | P0101 | Dependency conflict | Conflicting paths and ranges |
 | P0102 | Locked graph would change | First incompatible request |

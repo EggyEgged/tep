@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### 0.5.0-dev.1 · experimental systems programming
+
+- Added [explicit layouts](docs/systems/layout.md), numeric unions with
+  unsafe field access, packed and aligned records, single-word bitfields,
+  assigned enum tags, byte order conversion and unaligned integer transfers.
+- Extended [constant evaluation](docs/reference/constants.md) with functions,
+  conditionals, loops, records, arrays, assertions, layout queries, constant
+  parameters on aliases and conditional compilation.
+- Added [SIMD, LLVM inline assembly and CPU queries](docs/systems/hardware.md),
+  fences, volatile transfers and a bounded register bank. Added
+  [explicit allocators](docs/systems/allocators.md), byte storage, arena,
+  pool, fixed-buffer and interpreter checks for invalid raw memory operations.
+- Extended scoped reborrows, retained distinct static input permissions and
+  delayed task completion publication until frame destruction. Runtime
+  shutdown releases queued blocking jobs without starting them.
+- Added opaque C handles, variadic imports, callback ABI adaptation and
+  independent layout and linkage tests.
+- Added freestanding x86-64 images and [systems demonstrations](examples/systems/README.md).
+  The [emulator suite](scripts/kernel.py) boots a GRUB kernel, a switch
+  application and a CPU probe. See [verification and limits](PROGRESS.md).
+
 ### 0.4.0-dev.1 · native concurrency development checkpoint
 
 - Added structural `Send`, `Sync` and `'static` checks, owned and scoped threads,

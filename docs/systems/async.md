@@ -33,6 +33,17 @@ Scheduling is cooperative. A waker notifies the executor when a timer, descripto
 - [Async channels](../../examples/concurrency/async_channels.tep) suspend senders when a bounded queue fills. An unsuccessful send returns the payload. Dropping a pending send discards its still-owned payload. [Cleanup tests](../../tests/concurrency/cancel_cleanup.tep) exercise both queued sends and an async lock held across suspension.
 - `AsyncMutex.lock()` returns a future. The future and then its guard retain the allocation. Dropping a guard hands the lock to a waiter. Keep critical sections short. A task waiting on itself can deadlock even with an async mutex.
 
+### Completion and shutdown in 0.5
+
+A completed or cancelled task publishes `is_finished()` only after its
+future frame has been dropped. Its result may still be held for a join.
+[The cancellation regression](../../tests/concurrency/cancel_publish.tep)
+checks this ordering with a shared owner and repeated cancellation.
+Shutdown stops the blocking pool from taking queued jobs. It joins workers,
+releases the pending jobs and their wakers, and drops outstanding tasks.
+Already-running work can delay shutdown. Repeating shutdown on the owner
+thread is harmless.
+
 ## Hosted I/O
 
 [Nonblocking TCP and UDP](../../examples/concurrency/async_tcp_udp.tep) use epoll. Each pending socket operation retains a close-on-exec descriptor. Closing the source handle leaves already-created operations valid. Concurrent operations still share the underlying stream or datagram queue. Serialize reads and writes when order matters.

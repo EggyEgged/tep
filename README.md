@@ -22,7 +22,7 @@ fn main():
 
 This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
 
-**Status · Experimental compiler 0.4.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+**Status · Experimental compiler 0.5.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
 
 ## Build and run
 
@@ -48,7 +48,34 @@ For an optimized compiler, run `cargo build --release --locked` and use
 working directory. The [compiler notes](IMPLEMENTATION.md) cover verification,
 the [byte benchmark](benchmarks/count/README.md), and the core-only link example.
 
-## Try the 0.4 development build
+## Try systems programming in 0.5
+
+The [systems examples](examples/systems/README.md) include a bounded allocator,
+a vector dot product, a BMP reader, a C library, a compile-time table, a CPU
+probe, an allocation-free state machine and a small x86-64 kernel.
+
+```sh
+tep run examples/systems/allocator.tep
+tep run examples/systems/simd.tep
+tep run examples/systems/simd.tep --cfg simd_scalar
+tep interpret examples/systems/layout.tep
+tep interpret tests/runtime/storage.tep
+tep run examples/systems/lookup.tep
+cargo test --locked -p tep --test ffi
+scripts/kernel.py
+```
+
+The last command needs [QEMU, GRUB and LLVM](docs/systems/embedded.md).
+It boots temporary images in emulation and checks keyboard commands, timer
+interrupts, page reuse, panic handling, a switch trace and CPU feature words.
+Use `scripts/kernel.py --interactive` for a VGA console.
+
+Read [explicit layout](docs/systems/layout.md), [storage and allocators](docs/systems/allocators.md),
+[SIMD and hardware](docs/systems/hardware.md) and [constant evaluation](docs/reference/constants.md).
+The initial targets are little-endian x86-64. Native unchecked operations
+remain the caller's responsibility. See [current limits](PROGRESS.md).
+
+## Try hosted applications and concurrency
 
 Build the driver and set PATH as above. Try a standalone program or run
 one of the [15 application packages](examples/apps/README.md) (including
@@ -141,7 +168,8 @@ and remaining limitations](PROGRESS.md) before using these features.
 5. [Ownership and borrowing](docs/reference/ownership.md) — moves, references, lifetimes, mutation and destruction.
 6. [Traits and generics](docs/reference/traits.md) — bounds, implementations, coherence and dispatch.
 7. [Errors and panics](docs/reference/errors.md) — propagation, recovery, termination and cleanup.
-8. [Modules and visibility](docs/reference/modules.md) — imports, privacy, name resolution and package interfaces.
+8. [Constant evaluation and configuration](docs/reference/constants.md) — constant functions, assertions, layout queries and build flags.
+9. [Modules and visibility](docs/reference/modules.md) — imports, privacy, name resolution and package interfaces.
 
 ### Systems programming
 
@@ -149,7 +177,9 @@ and remaining limitations](PROGRESS.md) before using these features.
 2. [C interoperability](docs/systems/c-interop.md) — imports, exports, ownership across the ABI and a checked wrapper.
 3. [Concurrency](docs/systems/concurrency.md) and [async programming](docs/systems/async.md) — threads, channels, parallelism, tasks and I/O.
 4. [Embedded and freestanding tep](docs/systems/embedded.md) — fixed storage, startup, device access and a small state machine.
-5. [Standard library](docs/systems/library.md) — library layers, contracts, costs and module inventory.
+5. [Explicit layout](docs/systems/layout.md) and [allocators](docs/systems/allocators.md) — storage control, initialization and byte access.
+6. [SIMD and hardware](docs/systems/hardware.md) — vectors, assembly, CPU features and MMIO.
+7. [Standard library](docs/systems/library.md) — library layers, contracts, costs and module inventory.
 
 ### Development experience
 

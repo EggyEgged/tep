@@ -11,6 +11,7 @@ mod ffi;
 mod par;
 mod runtime;
 mod sync;
+mod systems;
 mod thread;
 use crate::HOST;
 use anyhow::{Result, bail};
@@ -27,7 +28,42 @@ pub fn llvm_ir(program: &Program, sources: &Sources) -> Result<String> {
     )
 }
 pub fn emit_entry(program: &Program, sources: &Sources, entry: Option<&str>) -> Result<String> {
+    emit_target(program, sources, entry, None, None)
+}
+pub fn llvm_ir_for(
+    program: &Program,
+    sources: &Sources,
+    cpu: Option<&str>,
+    panic: Option<&str>,
+) -> Result<String> {
+    emit_target(
+        program,
+        sources,
+        program.world.config.executable.then_some("main"),
+        cpu,
+        panic,
+    )
+}
+fn emit_target(
+    program: &Program,
+    sources: &Sources,
+    entry: Option<&str>,
+    cpu: Option<&str>,
+    panic: Option<&str>,
+) -> Result<String> {
+    let bare = program.world.config.freestanding;
+    let mut attributes = String::new();
+    if bare {
+        attributes.push_str(" noredzone");
+    }
+    if let Some(cpu) = cpu {
+        if !matches!(cpu, "x86-64" | "x86-64-v2" | "x86-64-v3" | "x86-64-v4") {
+            bail!("unsupported target CPU");
+        }
+        attributes.push_str(&format!(r#" "target-cpu"="{cpu}""#));
+    }
     let mut emitter = Emitter {
+        attributes,
         program,
         sources,
         strings: BTreeMap::new(),
@@ -51,6 +87,23 @@ pub fn emit_entry(program: &Program, sources: &Sources, entry: Option<&str>) -> 
     }
     emitter.emit_drops();
     emitter.bridges();
+    if let Some(symbol) = panic {
+        let valid = program.world.functions.values().any(|sig| {
+            sig.export.as_deref() == Some(symbol) && sig.args.is_empty() && sig.output == Ty::Unit
+        });
+        if !bare || !valid {
+            bail!("panic_handler must name an exported void function with no parameters");
+        }
+        emitter
+            .decls
+            .remove("declare void @tep_rt_panic(ptr, ptr, i64) noreturn");
+        emitter.declare("void @llvm.trap()");
+        emitter.line("define internal void @tep_rt_panic(ptr, ptr, i64) noreturn {");
+        emitter.line(format!("  call void @{symbol}()"));
+        emitter.line("  call void @llvm.trap()");
+        emitter.line("  unreachable");
+        emitter.line("}");
+    }
     if let Some(entry) = entry {
         emitter.line("define i32 @main(i32 %argc, ptr %argv) {");
         if emitter.decls.contains("declare i32 @tep_rt_args(ptr)") {
@@ -80,7 +133,8 @@ pub fn emit_entry(program: &Program, sources: &Sources, entry: Option<&str>) -> 
         }
         emitter.line("}");
     }
-    let mut ir = format!("; tep native module\ntarget triple = \"{HOST}\"\n");
+    let triple = if bare { crate::BARE } else { HOST };
+    let mut ir = format!("; tep native module\ntarget triple = \"{triple}\"\n");
     for (bytes, id) in &emitter.strings {
         let _ = write!(
             ir,
@@ -100,6 +154,7 @@ pub fn emit_entry(program: &Program, sources: &Sources, entry: Option<&str>) -> 
 }
 
 struct Emitter<'a> {
+    attributes: String,
     program: &'a Program,
     sources: &'a Sources,
     strings: BTreeMap<String, usize>,
@@ -111,8 +166,30 @@ struct Emitter<'a> {
 }
 impl Emitter<'_> {
     fn line(&mut self, s: impl AsRef<str>) {
-        self.code.push_str(s.as_ref());
+        let s = s.as_ref();
+        if s.starts_with("define ") && !self.attributes.is_empty() {
+            // Attributes precede the optional section on all function definitions.
+            let pos = s
+                .find(" section ")
+                .or_else(|| s.find(" {\n"))
+                .or_else(|| s.rfind(" {"))
+                .expect("function body");
+            self.code.push_str(&s[..pos]);
+            self.code.push_str(&self.attributes);
+            self.code.push_str(&s[pos..]);
+        } else {
+            self.code.push_str(s);
+        }
         self.code.push('\n');
+    }
+    fn section(&self, name: &str) -> String {
+        self.program
+            .world
+            .items
+            .get(name)
+            .and_then(|i| i.attr("section"))
+            .map(|section| format!(r#" section "{section}""#))
+            .unwrap_or_default()
     }
     fn id(&mut self) -> usize {
         self.next += 1;
@@ -291,8 +368,9 @@ impl Emitter<'_> {
             "internal"
         };
         self.line(format!(
-            "define {linkage} {output} @tep.{}({params}) {{",
-            body.name
+            "define {linkage} {output} @tep.{}({params}){} {{",
+            body.name,
+            self.section(&body.name)
         ));
         self.line("entry:");
         for flag in 0..body.drop_flags {
@@ -318,8 +396,7 @@ impl Emitter<'_> {
                     Op::Set(dst, value) => {
                         let ty = self.program.world.place_ty(body, dst);
                         let rhs = self.rvalue(body, &ty, value, inst.span)?;
-                        let address = self.address(body, dst);
-                        self.line(format!("  store {} {rhs}, ptr {address}", self.ty(&ty)));
+                        self.store_place(body, dst, &ty, &rhs);
                     }
                     Op::Bounds(p, i) => {
                         let (_, len) = self.sequence(body, p);
@@ -445,13 +522,26 @@ impl Emitter<'_> {
                 let right = self.load(body, *b);
                 self.arithmetic(body.ty(*a), op, &left, &right, span)?
             }
-            Rvalue::Function(name) => format!("@tep.{name}"),
-            Rvalue::InvokeEnv(_, args) | Rvalue::Call(_, args) | Rvalue::Indirect(_, args) => {
-                let target = match value {
-                    Rvalue::InvokeEnv(name, _) | Rvalue::Call(name, _) => format!("@tep.{name}"),
-                    Rvalue::Indirect(id, _) => self.load(body, *id),
-                    _ => unreachable!(),
-                };
+            Rvalue::Function(name) => self.function_pointer(name, out),
+            Rvalue::Indirect(id, args) => {
+                let target = self.load(body, *id);
+                let params = args
+                    .iter()
+                    .map(|&id| {
+                        let ty = body.ty(id);
+                        format!(
+                            "{} {}{}",
+                            self.ty(ty),
+                            ffi::extension(ty),
+                            self.load(body, id)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.pointer_call(&target, &params, out)
+            }
+            Rvalue::InvokeEnv(name, args) | Rvalue::Call(name, args) => {
+                let target = format!("@tep.{name}");
                 let args = args
                     .iter()
                     .map(|id| format!("{} {}", self.ty(body.ty(*id)), self.load(body, *id)))

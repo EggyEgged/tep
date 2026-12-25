@@ -71,6 +71,9 @@ impl Emitter<'_> {
         args: &[Local],
         span: Span,
     ) -> Result<String> {
+        if let Builtin::System(sys) = op {
+            return Ok(self.system_op(body, out, sys, args, span));
+        }
         if *op == Builtin::Drop {
             return Ok("zeroinitializer".into());
         }
@@ -102,6 +105,7 @@ impl Emitter<'_> {
                 return Ok(self.reg(format!("inttoptr i{} {value} to ptr", self.ptr_width())));
             }
             Builtin::RawRead => {
+                self.check_address(&value, out, span);
                 return Ok(self.reg(format!("load {}, ptr {value}", self.ty(out))));
             }
             Builtin::PtrAdd => {
@@ -109,6 +113,7 @@ impl Emitter<'_> {
                     bail!("expected raw pointer")
                 };
                 let count = self.load(body, args[1]);
+                self.check_extent(elem, &count, span);
                 let item = self.ty(elem);
                 let size = self.ty(&Ty::USIZE);
                 return Ok(self.reg(format!("getelementptr {item}, ptr {value}, {size} {count}")));
@@ -301,9 +306,15 @@ impl Emitter<'_> {
             Builtin::IsNull => return Ok(self.reg(format!("icmp eq ptr {value}, null"))),
             Builtin::RawSlice => {
                 let n = self.load(body, args[1]);
+                let Ty::Raw(_, elem) = body.ty(args[0]) else {
+                    bail!("expected pointer")
+                };
+                self.check_address(&value, elem, span);
+                self.check_extent(elem, &n, span);
                 return Ok(self.pair(&value, &n));
             }
             Builtin::RawWrite => {
+                self.check_address(&value, body.ty(args[1]), span);
                 let item = self.load(body, args[1]);
                 self.line(format!(
                     "  store {} {item}, ptr {value}",

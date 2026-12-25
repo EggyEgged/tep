@@ -1,0 +1,63 @@
+import core.arch
+import core.arch.x86_64
+
+# Read the signature and the two feature words of CPUID leaf one.
+
+fn cpu_info() -> (u32, u32, u32, u32):
+    unsafe:
+        return arch.asm("cpuid", "={ax},={bx},={cx},={dx},0,2", 1, 0)
+
+@cfg("target_os=linux")
+fn main():
+    let (version, _, ecx, edx) = cpu_info()
+    print(f"signature {version}")
+    print(f"feature words {ecx} {edx}")
+    print(f"sse2 {x86_64.has(\"sse2\")}")
+    print(f"sse4.2 {x86_64.has(\"sse4.2\")}")
+    print(f"popcnt {x86_64.has(\"popcnt\")}")
+
+# The QEMU variant uses the debug console and the same GRUB startup as the kernel.
+
+@cfg("target_os=none")
+@interrupt("pit_handler")
+pub unsafe fn unused():
+    pass
+
+@cfg("target_os=none")
+unsafe fn put(byte: u8):
+    unsafe:
+        arch.asm("outb $0, $$0xe9", "{al}", byte)
+
+@cfg("target_os=none")
+unsafe fn number(value: u32):
+    unsafe:
+        if value >= 10:
+            number(value / 10)
+        put(48 + (value % 10).truncate_u8())
+
+@cfg("target_os=none")
+@export("kernel_panic")
+pub unsafe extern "C" fn failure():
+    unsafe:
+        let status: u32 = 1
+        arch.asm("outl $0, $$0xf4", "{eax}", status)
+
+@cfg("target_os=none")
+@export("kernel_main")
+pub unsafe extern "C" fn report():
+    let (signature, _, ecx, edx) = cpu_info()
+    assert(x86_64.has("sse2") == ((edx & (1 << 26)) != 0))
+    assert(x86_64.has("sse4.2") == ((ecx & (1 << 20)) != 0))
+    assert(x86_64.has("popcnt") == ((ecx & (1 << 23)) != 0))
+    unsafe:
+        for b in "signature ".bytes():
+            put(*b)
+        number(signature)
+        for b in " feature words ".bytes():
+            put(*b)
+        number(ecx)
+        put(32)
+        number(edx)
+        put(10)
+        let status: u32 = 0
+        arch.asm("outl $0, $$0xf4", "{eax}", status)

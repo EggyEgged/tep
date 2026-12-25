@@ -19,9 +19,11 @@ pub enum Layer {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub cfg: std::collections::BTreeSet<String>,
     pub layer: Layer,
     pub pointer_width: u8,
     pub executable: bool,
+    pub freestanding: bool,
     pub tests: bool,
     pub packages: BTreeMap<usize, usize>,
     pub library_files: std::collections::BTreeSet<usize>,
@@ -30,14 +32,34 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            cfg: Default::default(),
             layer: Layer::Std,
             pointer_width: 64,
             executable: true,
+            freestanding: false,
             tests: false,
             packages: BTreeMap::new(),
             library_files: Default::default(),
             names: BTreeMap::new(),
         }
+    }
+}
+
+impl Config {
+    pub fn flag(&self, key: &str) -> bool {
+        match key {
+            "target_arch=x86_64" | "target_endian=little" => true,
+            "target_pointer_width=64" => self.pointer_width == 64,
+            "target_os=linux" => !self.freestanding,
+            "target_os=none" => self.freestanding,
+            _ if key.starts_with("target_") => false,
+            _ => self.cfg.contains(key),
+        }
+    }
+
+    pub fn enabled(&self, item: &Item) -> bool {
+        item.attr("cfg").is_none_or(|key| self.flag(key))
+            && item.attr("cfg_not").is_none_or(|key| !self.flag(key))
     }
 }
 
@@ -140,9 +162,20 @@ impl World {
         assert!(errors.is_empty(), "invalid core outcomes {errors:?}");
 
         for item in module.items {
+            if !world.config.enabled(&item) {
+                continue;
+            }
             let name = item.name.kind.clone();
             if let ItemKind::Import(path) = &item.kind
-                && matches!(dotted(path).as_str(), "core.ptr" | "core.slice")
+                && matches!(
+                    dotted(path).as_str(),
+                    "core.ptr"
+                        | "core.slice"
+                        | "core.arch"
+                        | "core.arch.x86_64"
+                        | "core.bytes"
+                        | "core.simd"
+                )
             {
                 world
                     .intrinsics
@@ -281,17 +314,28 @@ impl World {
                     continue;
                 }
                 ItemKind::Alias(t) => {
-                    let env = type_params(item)?
-                        .into_iter()
-                        .map(|n| (n.clone(), Ty::Param(n)))
-                        .collect();
-                    world.resolve_ty(t, &env)?;
+                    type_params(item)?;
+                    let mut env = Substitution::new();
+                    let mut lengths = BTreeMap::new();
+                    for g in &item.params {
+                        let n = g.name.kind.clone();
+                        if g.constant {
+                            // Validate the template shape without choosing a concrete caller.
+                            lengths.insert(n, 0);
+                        } else if !n.starts_with('\'') {
+                            env.insert(n.clone(), Ty::Param(n));
+                        }
+                    }
+                    let mut expanded = t.clone();
+                    substitute_lengths(&mut expanded, &lengths);
+                    world.resolve_ty(&expanded, &env)?;
                     continue;
                 }
                 _ => return Err(Diagnostic::unsupported(item.name.span, "this declaration")),
             };
             world.functions.insert(name.clone(), signature);
         }
+        world.validate_platform()?;
         if world.config.executable {
             let Some(sig) = world.functions.get("main") else {
                 let span = world
@@ -320,7 +364,67 @@ impl World {
         }
         Ok(world)
     }
+    fn validate_platform(&self) -> DResult<()> {
+        let mut symbols = std::collections::BTreeSet::new();
+        for (name, sig) in &self.functions {
+            let Some(item) = self.items.get(name) else {
+                continue;
+            };
+            if item.attr("section").is_some() && (!self.config.freestanding || !sig.unsafe_) {
+                return Err(Diagnostic::new(
+                    "E0611",
+                    sig.span,
+                    "linker section placement requires a freestanding target and an unsafe function",
+                ));
+            }
+            if let Some(section) = item.attr("section")
+                && (!section.starts_with('.')
+                    || section.len() < 2
+                    || !section
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+            {
+                return Err(Diagnostic::new(
+                    "E0611",
+                    sig.span,
+                    "expected a section such as '.text.start'",
+                ));
+            }
+            if let Some(symbol) = item.attr("interrupt") {
+                if !self.config.freestanding || !sig.args.is_empty() || sig.output != Ty::Unit {
+                    return Err(Diagnostic::new(
+                        "E0611",
+                        sig.span,
+                        "interrupt handlers require a freestanding target and 'pub unsafe fn name()'",
+                    ));
+                }
+                if !tep_frontend::lexer::valid_name(symbol)
+                    || symbol.starts_with("tep_rt_")
+                    || !symbols.insert(symbol)
+                    || self
+                        .functions
+                        .values()
+                        .any(|f| f.export.as_deref().or(f.import.as_deref()) == Some(symbol))
+                {
+                    return Err(Diagnostic::new(
+                        "E0611",
+                        sig.span,
+                        "invalid or duplicate interrupt symbol",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn ensure_sized(&self, ty: &Ty, span: Span) -> DResult<()> {
+        if self.opaque(ty) {
+            return Err(Diagnostic::new(
+                "E0610",
+                span,
+                format!("opaque C type '{ty}' requires a raw pointer"),
+            )
+            .help("use *const or *mut and delegate access to the foreign library"));
+        }
         if !ty.sized() {
             return Err(Diagnostic::new(
                 "E0301",
@@ -344,6 +448,33 @@ impl World {
     }
     pub fn resolve_ty(&self, t: &Type, params: &Substitution) -> DResult<Ty> {
         self.ty_inner(t, params, &mut vec![])
+    }
+    fn array_length(&self, n: &Name, stack: &mut Vec<String>) -> DResult<usize> {
+        let length = if let Some(value) = parse_uint(&n.kind) {
+            value
+        } else {
+            let key = self.canonical(&n.kind, n.span);
+            let (ty, value) = self.constant_in(&key, n.span, stack)?;
+            let crate::constants::Value::Scalar(crate::mir::Constant::Int(value)) = value else {
+                return Err(Diagnostic::new("E0301", n.span, "invalid array length"));
+            };
+            if ty != Ty::USIZE {
+                return Err(Diagnostic::new(
+                    "E0301",
+                    n.span,
+                    "an array length constant must have type usize",
+                ));
+            }
+            value
+        };
+        if length > 16_777_216 {
+            return Err(Diagnostic::new(
+                "E0301",
+                n.span,
+                "expected an array length from 0 to 16777216",
+            ));
+        }
+        Ok(length as usize)
     }
     pub(crate) fn ty_inner(
         &self,
@@ -376,6 +507,76 @@ impl World {
                         t.span,
                         format!("'{name}' requires the alloc layer"),
                     ));
+                }
+                if !params.contains_key(&name)
+                    && let Some(
+                        item @ Item {
+                            kind: ItemKind::Alias(inner),
+                            ..
+                        },
+                    ) = self.items.get(&name)
+                {
+                    if stack.contains(&name) {
+                        return Err(Diagnostic::new(
+                            "E0301",
+                            t.span,
+                            format!("cyclic type alias '{name}'"),
+                        ));
+                    }
+                    let formal = type_params(item)?;
+                    let actuals = args
+                        .iter()
+                        .filter(|t| !matches!(t.kind, TypeKind::Lifetime(_)))
+                        .collect::<Vec<_>>();
+                    if formal.len() != actuals.len() {
+                        return Err(Diagnostic::new(
+                            "E0301",
+                            t.span,
+                            format!(
+                                "'{name}' expects {} type arguments, found {}",
+                                formal.len(),
+                                actuals.len()
+                            ),
+                        ));
+                    }
+                    let mut env = Substitution::new();
+                    let mut lengths = BTreeMap::new();
+                    for (g, arg) in item
+                        .params
+                        .iter()
+                        .filter(|p| !p.name.kind.starts_with('\''))
+                        .zip(actuals)
+                    {
+                        if g.constant {
+                            let TypeKind::Path(path, nested) = &arg.kind else {
+                                return Err(Diagnostic::new(
+                                    "E0301",
+                                    arg.span,
+                                    "expected a usize constant argument",
+                                ));
+                            };
+                            if !nested.is_empty() {
+                                return Err(Diagnostic::new(
+                                    "E0301",
+                                    arg.span,
+                                    "expected a usize constant argument",
+                                ));
+                            }
+                            let len =
+                                self.array_length(&Name::new(dotted(path), arg.span), stack)?;
+                            lengths.insert(g.name.kind.clone(), len);
+                        } else {
+                            let ty = self.ty_inner(arg, params, stack)?;
+                            self.ensure_sized(&ty, arg.span)?;
+                            env.insert(g.name.kind.clone(), ty);
+                        }
+                    }
+                    let mut expanded = inner.clone();
+                    substitute_lengths(&mut expanded, &lengths);
+                    stack.push(name);
+                    let ty = self.ty_inner(&expanded, &env, stack)?;
+                    stack.pop();
+                    return Ok(ty);
                 }
                 let mut actuals = vec![];
                 for arg in args {
@@ -415,27 +616,6 @@ impl World {
                 } else if let Some(def) = self.defs.get(&name) {
                     count(def.params.len())?;
                     Ty::Adt(name, actuals)
-                } else if let Some(
-                    item @ Item {
-                        kind: ItemKind::Alias(inner),
-                        ..
-                    },
-                ) = self.items.get(&name)
-                {
-                    if stack.contains(&name) {
-                        return Err(Diagnostic::new(
-                            "E0301",
-                            t.span,
-                            format!("cyclic type alias '{name}'"),
-                        ));
-                    }
-                    let formal = type_params(item)?;
-                    count(formal.len())?;
-                    let env = formal.into_iter().zip(actuals).collect();
-                    stack.push(name);
-                    let ty = self.ty_inner(inner, &env, stack)?;
-                    stack.pop();
-                    ty
                 } else {
                     return Err(unknown(&name, t.span));
                 }
@@ -451,6 +631,9 @@ impl World {
             }
             TypeKind::Ref(_, m, inner) => {
                 let inner = self.ty_inner(inner, params, stack)?;
+                if self.opaque(&inner) {
+                    self.ensure_sized(&inner, t.span)?;
+                }
                 if *m && inner == Ty::Str {
                     return Err(Diagnostic::unsupported(t.span, "mutable str references"));
                 }
@@ -458,40 +641,17 @@ impl World {
             }
             TypeKind::Raw(m, inner) => {
                 let ty = self.ty_inner(inner, params, stack)?;
-                self.ensure_sized(&ty, inner.span)?;
+                if !self.opaque(&ty) {
+                    self.ensure_sized(&ty, inner.span)?;
+                }
                 Ty::Raw(*m, Box::new(ty))
             }
             TypeKind::Array(inner, size) => {
                 let ty = self.ty_inner(inner, params, stack)?;
                 self.ensure_sized(&ty, inner.span)?;
                 if let Some(n) = size {
-                    let length = if let Some(value) = parse_uint(&n.kind) {
-                        value
-                    } else {
-                        let key = self.canonical(&n.kind, n.span);
-                        let (ty, value) = self.constant_in(&key, n.span, stack)?;
-                        let crate::constants::Value::Scalar(crate::mir::Constant::Int(value)) =
-                            value
-                        else {
-                            return Err(Diagnostic::new("E0301", n.span, "invalid array length"));
-                        };
-                        if ty != Ty::USIZE {
-                            return Err(Diagnostic::new(
-                                "E0301",
-                                n.span,
-                                "an array length constant must have type usize",
-                            ));
-                        }
-                        value
-                    };
-                    if length > 16_777_216 {
-                        return Err(Diagnostic::new(
-                            "E0301",
-                            n.span,
-                            "expected an array length from 0 to 16777216",
-                        ));
-                    }
-                    Ty::Array(Box::new(ty), length as usize)
+                    let length = self.array_length(n, stack)?;
+                    Ty::Array(Box::new(ty), length)
                 } else {
                     Ty::Slice(Box::new(ty))
                 }
@@ -751,5 +911,50 @@ fn covered_local(ty: &Ty, local: &impl Fn(&str) -> bool) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+// Substitute before resolving the alias body so an outer length parameter
+// can also be passed on to another alias. Only usize values enter this map.
+fn substitute_lengths(ty: &mut Type, lengths: &BTreeMap<String, usize>) {
+    if lengths.is_empty() {
+        return;
+    }
+    let replace = |n: &mut Name| {
+        if let Some(value) = lengths.get(&n.kind) {
+            n.kind = value.to_string();
+        }
+    };
+    match &mut ty.kind {
+        TypeKind::Path(path, args) => {
+            if let [n] = path.as_mut_slice() {
+                replace(n);
+            }
+            for t in args {
+                substitute_lengths(t, lengths);
+            }
+        }
+        TypeKind::Array(t, size) => {
+            if let Some(n) = size {
+                replace(n);
+            }
+            substitute_lengths(t, lengths);
+        }
+        TypeKind::Tuple(ts) => {
+            for t in ts {
+                substitute_lengths(t, lengths);
+            }
+        }
+        TypeKind::Function(args, out) => {
+            for t in args {
+                substitute_lengths(t, lengths);
+            }
+            substitute_lengths(out, lengths);
+        }
+        TypeKind::Binding(_, t)
+        | TypeKind::Ref(_, _, t)
+        | TypeKind::Raw(_, t)
+        | TypeKind::Dyn(t) => substitute_lengths(t, lengths),
+        TypeKind::Lifetime(_) | TypeKind::Never => {}
     }
 }

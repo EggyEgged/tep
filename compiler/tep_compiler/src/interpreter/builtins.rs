@@ -65,12 +65,87 @@ impl Machine<'_> {
         let unsupported = || Diagnostic::unsupported(span, format!("interpreting {op:?}"));
         let unit = V::Scalar(C::Unit);
         Ok(match op {
+            Builtin::System(SystemOp::Vector(operation)) => {
+                use VectorOp::*;
+                let Ty::Array(elem, n) = ty else {
+                    return Err(unsupported());
+                };
+                let lane = |a: usize, i: usize| self.scalar(arg(a).field(i), span).cloned();
+                let apply = |a: &C, b: &C| -> DResult<C> {
+                    if let (Ty::Int(int), C::Int(x), C::Int(y)) = (&**elem, a, b) {
+                        let v = match operation {
+                            Add | Sum => Some(x.wrapping_add(*y)),
+                            Sub => Some(x.wrapping_sub(*y)),
+                            Mul => Some(x.wrapping_mul(*y)),
+                            _ => None,
+                        };
+                        if let Some(v) = v {
+                            return Ok(C::Int(v & int.mask(64)));
+                        }
+                    }
+                    let token = match operation {
+                        Add | Sum => "+",
+                        Sub => "-",
+                        Mul => "*",
+                        Div => "/",
+                        Eq => "==",
+                        Lt => "<",
+                        Shuffle(_) => return Err(unsupported()),
+                    };
+                    eval::binary(elem, 64, token, a, b).map_err(|msg| failure(span, msg))
+                };
+                if *operation == Sum {
+                    let mut acc = lane(0, 0)?;
+                    for i in 1..*n {
+                        acc = apply(&acc, &lane(0, i)?)?;
+                    }
+                    V::Scalar(acc)
+                } else {
+                    let mut result = vec![];
+                    for i in 0..*n {
+                        result.push(V::Scalar(if let Shuffle(mask) = operation {
+                            lane(0, mask[i])?
+                        } else {
+                            apply(&lane(0, i)?, &lane(1, i)?)?
+                        }));
+                    }
+                    V::Fields(result)
+                }
+            }
+            Builtin::System(SystemOp::ByteSwap) => {
+                let (Ty::Int(i), C::Int(v)) = (ty, value(self, 0)?) else {
+                    return Err(unsupported());
+                };
+                V::Scalar(C::Int(
+                    v.swap_bytes() >> (128 - i.width(self.program.world.config.pointer_width)),
+                ))
+            }
+            Builtin::PtrFromAddr => V::Scalar(value(self, 0)?),
+            Builtin::RawRead
+            | Builtin::RawWrite
+            | Builtin::PtrAdd
+            | Builtin::System(
+                SystemOp::Allocate
+                | SystemOp::Deallocate
+                | SystemOp::Remaining
+                | SystemOp::Address
+                | SystemOp::Cast
+                | SystemOp::Load { volatile: false }
+                | SystemOp::Store { volatile: false }
+                | SystemOp::Copy
+                | SystemOp::Move
+                | SystemOp::Fill
+                | SystemOp::Compare,
+            ) => {
+                let values = self.arguments(f, args, span)?;
+                self.raw_builtin(op, ty, &values, span)?
+            }
             Builtin::PtrNull => V::Scalar(C::Int(0)),
             Builtin::IsNull => {
                 need_arg(0)?;
                 match self.get(&arg(0), span)? {
                     V::Scalar(C::Int(0)) => V::Scalar(C::Bool(true)),
-                    V::Scalar(C::Int(_)) => V::Scalar(C::Bool(false)),
+                    V::Raw { .. } | V::Scalar(C::Int(_)) => V::Scalar(C::Bool(false)),
                     _ => return Err(unsupported()),
                 }
             }
