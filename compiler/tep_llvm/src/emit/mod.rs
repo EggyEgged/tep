@@ -62,6 +62,7 @@ fn emit_target(
     panic: Option<&str>,
     debug: bool,
 ) -> Result<String> {
+    let _phase = tep_frontend::profile::scope("llvm_ir");
     let target = program.world.config.target;
     let bare = program.world.config.freestanding;
     if target.pointer_width != program.world.config.pointer_width || bare != (target.os == "none") {

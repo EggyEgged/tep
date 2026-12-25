@@ -307,6 +307,7 @@ impl World {
         args: &[Ty],
         result: &Ty,
     ) -> DResult<(Vec<Regions>, Regions)> {
+        let _phase = tep_frontend::profile::scope("signature_regions");
         let declared: BTreeSet<_> = item.params.iter().map(|p| p.name.kind.as_str()).collect();
         let region =
             |t: &Type, ty: &Ty, elision: Option<String>, output: bool| -> DResult<Regions> {

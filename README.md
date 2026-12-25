@@ -22,11 +22,13 @@ fn main():
 
 This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
 
-**Status · Experimental compiler 0.9.0-dev.1, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+**Status · Experimental compiler 0.9.0-dev.2, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
 
 [Install tep](docs/tools/install.md) · [Learn by building a weather station](docs/guide/book.md) · [VS Code](docs/tools/editor.md) · [Debugger](docs/tools/debugger.md) · [Packages](docs/tools/packages.md) · [Checkpoint report](PROGRESS.md#09-performance-checkpoint)
 
-[Performance results](docs/performance/RESULTS.md) · [Local interactive report](benchmarks/v09/reports/linux-x64-dev1/index.html) · [Reproduce the measurements](benchmarks/v09/README.md)
+[Compiler measurements](docs/performance/DEV2.md) · [Interactive compiler dashboard](benchmarks/v09/reports/linux-x64-dev2/index.html) · [Reproduce the measurements](benchmarks/v09/dev2/README.md) · [dev.1 runtime results](docs/performance/RESULTS.md)
+
+The compiler validates its bundled prelude during the Rust build and can reuse that work for ordinary host programs. Editor, watch and REPL sessions also reuse checked functions when their declarations and dependencies still match. Set `TEP_THREADS=1` to check function bodies serially. The default uses up to four workers for sufficiently large inputs.
 
 ## Start a project in 0.9
 

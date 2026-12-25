@@ -50,11 +50,35 @@ fn verify_inner(
     sig: &crate::resolve::Signature,
     outside_owners: &BTreeSet<Local>,
 ) -> DResult<()> {
-    let points = live::solve(world, body);
+    // Local type queries recur at every set, read and loop visit. The world
+    // and local types are immutable throughout this verification.
+    let refs = {
+        let mut by_type = BTreeMap::new();
+        body.locals
+            .iter()
+            .map(|local| {
+                *by_type
+                    .entry(&local.ty)
+                    .or_insert_with(|| world.has_ref(&local.ty))
+            })
+            .collect::<Vec<_>>()
+    };
+    let points = live::solve(world, body, &refs);
+    let empty = Live::new();
     let mut states = vec![None; body.blocks.len()];
     states[0] = Some(State::new(world, body, sig));
     let mut todo = VecDeque::from([0]);
-    let mut queued = BTreeSet::from([0]);
+    let mut queued = vec![false; body.blocks.len()];
+    queued[0] = true;
+    // An entry can be consumed once all its incoming edges have sent their
+    // final state. Cycles keep at least one outstanding predecessor, so back
+    // edges still join into the saved entry in the original worklist order.
+    let mut pending = vec![0usize; body.blocks.len()];
+    for block in &body.blocks {
+        for succ in block.term.successors() {
+            pending[succ] += 1;
+        }
+    }
 
     let mut budget = body
         .blocks
@@ -69,15 +93,24 @@ fn verify_inner(
             ));
         }
         budget -= 1;
-        queued.remove(&id);
+        queued[id] = false;
         let block = &body.blocks[id];
-        let mut state = states[id].as_ref().unwrap().clone();
+        let settled = pending[id] == 0;
+        let mut state = if settled {
+            states[id].take().unwrap()
+        } else {
+            states[id].as_ref().unwrap().clone()
+        };
+        let mut cursor = points.as_ref().map(|points| points[id].cursor());
         for (index, inst) in block.stmts.iter().enumerate() {
-            let live = state.reachable_loans(&points[id][index]);
+            let live = cursor
+                .as_mut()
+                .map(|cursor| state.reachable_loans(cursor.at(index)));
             let mut context = Point {
                 world,
                 body,
-                live: &live,
+                refs: &refs,
+                live: live.as_deref().unwrap_or(&empty),
                 state: &mut state,
                 outside_owners,
                 span: inst.span,
@@ -85,7 +118,7 @@ fn verify_inner(
             context.step(&inst.kind)?;
         }
         if let Term::Return(local) = block.term {
-            for origin in &state.origins[local] {
+            for origin in state.origins(local) {
                 let valid = match &origin.target.root {
                     Root::Static => true,
                     Root::Input(_, life) if life == "'static" => true,
@@ -106,14 +139,24 @@ fn verify_inner(
                 }
             }
         }
-        for succ in block.term.successors() {
+        let mut successors = block.term.successors().into_iter();
+        while let Some(succ) = successors.next() {
+            if settled {
+                pending[succ] -= 1;
+            }
             let changed = if let Some(entry) = &mut states[succ] {
                 entry.merge(&state)
+            } else if successors.len() == 0 {
+                states[succ] = Some(state);
+                queued[succ] = true;
+                todo.push_back(succ);
+                break;
             } else {
                 states[succ] = Some(state.clone());
                 true
             };
-            if changed && queued.insert(succ) {
+            if changed && !queued[succ] {
+                queued[succ] = true;
                 todo.push_back(succ);
             }
         }
@@ -204,6 +247,7 @@ fn project_deref(origins: &Origins, path: &[usize]) -> Origins {
 struct Point<'a> {
     world: &'a World,
     body: &'a Body,
+    refs: &'a [bool],
     state: &'a mut State,
     live: &'a Live,
     outside_owners: &'a BTreeSet<Local>,
@@ -362,7 +406,7 @@ impl Point<'_> {
                         let mut sub_path = origin.target.path.clone();
                         sub_path.extend_from_slice(&rest[1..]);
                         self.check_static_at_path(
-                            &self.state.origins[owner_id],
+                            self.state.origins(owner_id),
                             &sub_path,
                             depth + 1,
                         )?;
@@ -396,7 +440,7 @@ impl Point<'_> {
                 && origin.target.path.is_empty()
                 && matches!(self.body.ty(slot), Ty::Ref(..))
             {
-                let sources = &self.state.origins[slot];
+                let sources = self.state.origins(slot);
                 if !sources.is_empty()
                     && sources.iter().all(|inner| {
                         inner.target.root.allows_scope(self.outside_owners)
@@ -446,7 +490,7 @@ impl Point<'_> {
                         continue;
                     }
                     paths = project_deref(
-                        &self.state.origins[p.base],
+                        self.state.origins(p.base),
                         &origin_path(self.world, self.body, p),
                     )
                     .iter()
@@ -501,30 +545,33 @@ impl Point<'_> {
                 .world
                 .record_field(self.body, p)
                 .is_some_and(|(d, _)| d.storage.overlaps());
-        if access != Access::End && !init {
-            for (missing, &moved) in self.state.missing.range(local_places(p.base)) {
-                if overlaps(p, missing) {
-                    let name = self.name(p.base);
-                    if matches!(self.body.ty(p.base),Ty::Closure(env) if env.capability()=="FnOnce")
-                    {
-                        return Err(Diagnostic::new(
-                            "E0401",
-                            self.span,
-                            format!("closure '{name}' has already been consumed"),
-                        )
-                        .label(moved, "the environment moved here")
-                        .label(
-                            self.body.locals[p.base].span,
-                            "this closure consumes a captured value",
-                        )
-                        .help(
-                            "borrow the captured value in the closure body to allow repeated calls",
-                        ));
-                    }
-                    return Err(Diagnostic::new("E0401",self.span,format!("use of moved value '{name}'"))
-                        .label(moved,"ownership moved here").help("use the new owner, borrow the value, or explicitly clone it before the move"));
-                }
+        if access != Access::End
+            && !init
+            && let Some(moved) = self
+                .state
+                .first_missing(p.base, |missing| overlaps(p, missing))
+        {
+            let name = self.name(p.base);
+            if matches!(self.body.ty(p.base),Ty::Closure(env) if env.capability()=="FnOnce") {
+                return Err(Diagnostic::new(
+                    "E0401",
+                    self.span,
+                    format!("closure '{name}' has already been consumed"),
+                )
+                .label(moved, "the environment moved here")
+                .label(
+                    self.body.locals[p.base].span,
+                    "this closure consumes a captured value",
+                )
+                .help("borrow the captured value in the closure body to allow repeated calls"));
             }
+            return Err(Diagnostic::new(
+                "E0401",
+                self.span,
+                format!("use of moved value '{name}'"),
+            )
+            .label(moved, "ownership moved here")
+            .help("use the new owner, borrow the value, or explicitly clone it before the move"));
         }
         if access == Access::Move && !direct {
             return Err(Diagnostic::new(
@@ -552,11 +599,9 @@ impl Point<'_> {
                             "cannot move a field from a type with a destructor",
                         ));
                     }
-                    if let Some((_, &moved)) = self
+                    if let Some(moved) = self
                         .state
-                        .missing
-                        .range(local_places(p.base))
-                        .find(|(missing, _)| prefix(missing, &parent))
+                        .first_missing(p.base, |missing| prefix(missing, &parent))
                     {
                         return Err(Diagnostic::new(
                             "E0401",
@@ -579,11 +624,22 @@ impl Point<'_> {
                 "assignment destination is reserved until the write completes",
             ));
         }
-        for (target, through) in self.targets(p)? {
+        // Only a dereference can introduce a permission check. With no
+        // possible aliases, a short direct path needs no target allocation.
+        // Keep the projection depth diagnostic even when nothing is live.
+        if self.live.is_empty() && p.path.len() <= 64 && !p.path.contains(&Projection::Deref) {
+            return Ok(());
+        }
+        let targets: &[_] = if p.path.is_empty() {
+            &[(Target::owner(p.base), None)]
+        } else {
+            &self.targets(p)?
+        };
+        for (target, through) in targets {
             // Storage lifetime and the permission to write are independent.
             // A shared outer reference remains shared even when static or
             // derived from raw storage inside an unsafe wrapper.
-            if let Some(authority) = &through
+            if let Some(authority) = through
                 && access.mutates()
                 && !authority.mutable
             {
@@ -598,7 +654,7 @@ impl Point<'_> {
                 continue;
             }
             for ((slot, path), &future) in self.live {
-                for origin in &self.state.origins[*slot] {
+                for origin in self.state.origins(*slot) {
                     if !related(path, &origin.stored) {
                         continue;
                     }
@@ -702,10 +758,14 @@ impl Point<'_> {
             .collect())
     }
     fn read(&mut self, p: &Place, consume: bool) -> DResult<Origins> {
-        let ty = self.world.place_ty(self.body, p);
-        let take = consume && !self.world.copy(&ty);
+        let ty = if p.path.is_empty() {
+            self.body.ty(p.base)
+        } else {
+            &self.world.place_ty(self.body, p)
+        };
+        let take = consume && !self.world.copy(ty);
         self.access(p, if take { Access::Move } else { Access::Read })?;
-        let origins = if self.world.has_ref(&ty) {
+        let origins = if self.has_ref(p, ty) {
             if has_non_box_deref(self.world, self.body, p) {
                 return Err(Diagnostic::unsupported(
                     self.span,
@@ -713,20 +773,31 @@ impl Point<'_> {
                 ));
             }
             project(
-                &self.state.origins[p.base],
+                self.state.origins(p.base),
                 &origin_path(self.world, self.body, p),
             )
         } else {
             Origins::new()
         };
         if take {
-            self.state.missing.insert(p.clone(), self.span);
-            let path = origin_path(self.world, self.body, p);
-            self.state.origins[p.base].retain(|o| !o.stored.starts_with(&path));
+            self.state.mark_missing(p, self.span);
+            if !self.state.origins(p.base).is_empty() {
+                let path = origin_path(self.world, self.body, p);
+                self.state
+                    .origins_mut(p.base)
+                    .retain(|o| !o.stored.starts_with(&path));
+            }
         }
         Ok(origins)
     }
-    fn rvalue(&mut self, dst: Local, ty: &Ty, value: &Rvalue) -> DResult<Origins> {
+    fn has_ref(&self, p: &Place, ty: &Ty) -> bool {
+        if p.path.is_empty() {
+            self.refs[p.base]
+        } else {
+            self.world.has_ref(ty)
+        }
+    }
+    fn rvalue(&mut self, dst: Local, ty: &Ty, has_ref: bool, value: &Rvalue) -> DResult<Origins> {
         let mut origins = Origins::new();
         match value {
             Rvalue::Constant(Constant::Text(_)) => {
@@ -780,7 +851,8 @@ impl Point<'_> {
                             }
                             cur_ty = self.world.projection_ty(&cur_ty, proj);
                         }
-                        self.state.origins[p.base]
+                        self.state
+                            .origins(p.base)
                             .iter()
                             .filter(|o| o.stored.starts_with(&path))
                             .cloned()
@@ -820,7 +892,7 @@ impl Point<'_> {
                 for &arg in args {
                     self.read(&Place::new(arg), true)?;
                 }
-                if self.world.has_ref(ty) {
+                if has_ref {
                     return Err(Diagnostic::unsupported(
                         self.span,
                         "borrowed closure results",
@@ -829,7 +901,7 @@ impl Point<'_> {
             }
             Rvalue::Indirect(target, args) => {
                 self.access(&Place::new(*target), Access::Read)?;
-                if self.world.has_ref(ty) {
+                if has_ref {
                     let Ty::Fn(inputs, output) = self.body.ty(*target) else {
                         return Err(Diagnostic::unsupported(
                             self.span,
@@ -929,7 +1001,7 @@ impl Point<'_> {
                             if !owner.target.path.is_empty() {
                                 continue;
                             }
-                            for elem_origin in project(&self.state.origins[owner_id], tail) {
+                            for elem_origin in project(self.state.origins(owner_id), tail) {
                                 if life == "'static" && !elem_origin.target.root.is_static() {
                                     return Err(Diagnostic::new(
                                         "E0411",
@@ -988,7 +1060,7 @@ impl Point<'_> {
                 }
                 self.read(&Place::new(args[1]), true)?;
             }
-            Rvalue::Builtin(Builtin::Push, args) if self.world.has_ref(self.body.ty(args[1])) => {
+            Rvalue::Builtin(Builtin::Push, args) if self.refs[args[1]] => {
                 let owners = self.read(&Place::new(args[0]), true)?;
                 let values = self.read(&Place::new(args[1]), true)?;
                 for owner in owners {
@@ -1006,7 +1078,7 @@ impl Point<'_> {
                     }
                     for mut value in values.clone() {
                         value.stored.insert(0, usize::MAX);
-                        self.state.origins[id].insert(value);
+                        self.state.origins_mut(id).insert(value);
                     }
                 }
             }
@@ -1027,7 +1099,9 @@ impl Point<'_> {
                 for owner in owners {
                     match &owner.target.root {
                         Root::Owner(id) if owner.target.path.is_empty() => {
-                            let found: Origins = self.state.origins[*id]
+                            let found: Origins = self
+                                .state
+                                .origins(*id)
                                 .iter()
                                 .filter(|o| o.stored.starts_with(&[0]))
                                 .cloned()
@@ -1041,7 +1115,9 @@ impl Point<'_> {
                             }
                         }
                         Root::Input(id, _) => {
-                            let found: Origins = self.state.origins[*id]
+                            let found: Origins = self
+                                .state
+                                .origins(*id)
                                 .iter()
                                 .filter(|o| o.stored.starts_with(&[DEREF_STEP, 0]))
                                 .cloned()
@@ -1066,13 +1142,13 @@ impl Point<'_> {
             }
             Rvalue::Builtin(Builtin::VecIntoIterNext | Builtin::VecIntoIterNextBack, args) => {
                 let owners = self.read(&Place::new(args[0]), true)?;
-                if self.world.has_ref(ty) {
+                if has_ref {
                     for owner in owners {
                         if let Root::Owner(id) = owner.target.root
                             && owner.target.path.is_empty()
-                            && !self.state.origins[id].is_empty()
+                            && !self.state.origins(id).is_empty()
                         {
-                            for mut elem in self.state.origins[id].clone() {
+                            for mut elem in self.state.origins(id).clone() {
                                 if elem.stored.first() == Some(&usize::MAX) {
                                     elem.stored.remove(0);
                                 }
@@ -1143,7 +1219,7 @@ impl Point<'_> {
                 }
             }
         }
-        if !self.world.has_ref(ty) {
+        if !has_ref {
             origins.clear()
         }
         Ok(origins)
@@ -1154,13 +1230,18 @@ impl Point<'_> {
                 unreachable!("drop elaboration must follow borrow checking")
             }
             Op::Set(p, value) => {
-                let ty = self.world.place_ty(self.body, p);
-                let origins = self.rvalue(p.base, &ty, value)?;
+                let ty = if p.path.is_empty() {
+                    self.body.ty(p.base)
+                } else {
+                    &self.world.place_ty(self.body, p)
+                };
+                let has_ref = self.has_ref(p, ty);
+                let origins = self.rvalue(p.base, ty, has_ref, value)?;
                 self.access(p, Access::Write)?;
                 self.state.mark_init(self.world, self.body, p);
                 if p.path.is_empty() {
-                    self.state.origins[p.base] = origins;
-                } else if self.world.has_ref(&ty) {
+                    self.state.set_origins(p.base, origins);
+                } else if has_ref {
                     if has_non_box_deref(self.world, self.body, p)
                         || p.path.iter().any(|x| matches!(x, Projection::Index(_)))
                     {
@@ -1170,18 +1251,22 @@ impl Point<'_> {
                         ));
                     }
                     let path = origin_path(self.world, self.body, p);
-                    self.state.origins[p.base].retain(|o| !o.stored.starts_with(&path));
-                    self.state.origins[p.base].extend(origins.into_iter().map(|mut o| {
-                        o.stored.splice(..0, path.clone());
-                        o
-                    }));
+                    self.state
+                        .origins_mut(p.base)
+                        .retain(|o| !o.stored.starts_with(&path));
+                    self.state
+                        .origins_mut(p.base)
+                        .extend(origins.into_iter().map(|mut o| {
+                            o.stored.splice(..0, path.clone());
+                            o
+                        }));
                 }
             }
             Op::End(id) => {
                 let p = Place::new(*id);
                 self.access(&p, Access::End)?;
-                self.state.missing.insert(p, self.span);
-                self.state.origins[*id].clear();
+                self.state.mark_missing(&p, self.span);
+                self.state.set_origins(*id, Origins::new());
             }
             Op::Bounds(p, _) => self.access(p, Access::Read)?,
             Op::Reserve(p) => {

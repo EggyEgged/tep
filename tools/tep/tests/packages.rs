@@ -364,7 +364,15 @@ fn incremental_cache_hits_and_cleans_preserving_user_file() {
         .collect();
     assert_eq!(json_files.len(), 1);
     let repeat = run(&app, &["build", "--verbose"], 0);
-    assert!(String::from_utf8_lossy(&repeat.stderr).contains("Fresh"));
+    if env!("TEP_SYSTEM_SNAPSHOT").is_empty() {
+        // An unknown native installation cannot prove the host link inputs.
+        assert!(String::from_utf8_lossy(&repeat.stderr).contains("Built"));
+        let object = &["build", "--verbose", "--emit", "obj"];
+        run(&app, object, 0);
+        assert!(String::from_utf8_lossy(&run(&app, object, 0).stderr).contains("Fresh"));
+    } else {
+        assert!(String::from_utf8_lossy(&repeat.stderr).contains("Fresh"));
+    }
     fs::write(app.join("build/user-file"), "keep").unwrap();
     run(&app, &["clean"], 0);
     assert!(!json_files[0].exists());

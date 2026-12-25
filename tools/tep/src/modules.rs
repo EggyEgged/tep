@@ -9,6 +9,7 @@ use tep_frontend::ast::*;
 type Exports = BTreeMap<String, String>;
 
 fn cached_library(module: &str, source: &str) -> Result<Module, Vec<Diagnostic>> {
+    let _phase = tep_frontend::profile::scope("library_syntax");
     static CACHE: OnceLock<Mutex<BTreeMap<String, Module>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Ok(guard) = cache.lock()
@@ -86,7 +87,7 @@ fn remap_item(item: &mut Item, file: FileId) {
             }
             remap_ty(&mut func.output, file);
             if let Some(body) = &mut func.body {
-                remap_block(body, file);
+                remap_block(body.make_mut(), file);
             }
         }
         ItemKind::Test(block) => remap_block(block, file),
@@ -294,6 +295,10 @@ fn remap_expr(expr: &mut Expr, file: FileId) {
 }
 
 pub struct Unit {
+    // Keep lexical paths as well as the canonical source table. A symlink
+    // may be retargeted, or a module may appear and shadow an imported item.
+    pub probes: BTreeMap<PathBuf, Option<PathBuf>>,
+    pub layouts: BTreeMap<FileId, String>,
     pub db: Sources,
     pub module: Module,
     pub config: Config,
@@ -347,11 +352,14 @@ fn configured_snapshot(
     overlays: &BTreeMap<PathBuf, String>,
     config: Config,
 ) -> Result<(Unit, Vec<Diagnostic>)> {
+    let _phase = tep_frontend::profile::scope("modules");
     let board_heap = config.freestanding && config.layer == tep_compiler::Layer::Alloc;
     let mut loader = Loader {
         overlays,
         graph,
         unit: Unit {
+            probes: BTreeMap::new(),
+            layouts: BTreeMap::new(),
             db: Sources::default(),
             module: Module::default(),
             config,
@@ -384,6 +392,12 @@ fn configured_snapshot(
     } else {
         file.canonicalize()?
     };
+    if graph.is_some() {
+        loader
+            .unit
+            .probes
+            .insert(file.to_owned(), Some(path.clone()));
+    }
     let errors = loader.visit(&root, &path, true).err().unwrap_or_default();
     Ok((loader.unit, errors))
 }
@@ -512,7 +526,7 @@ impl Loader<'_> {
         Ok(exports)
     }
     fn import_target(
-        &self,
+        &mut self,
         root: &Path,
         path: &[Name],
         span: tep_frontend::Span,
@@ -533,8 +547,12 @@ impl Loader<'_> {
                 base.push(&part.kind);
                 let candidate = base.with_extension("tep");
                 if candidate.is_file() {
+                    if let Ok(actual) = candidate.canonicalize() {
+                        self.unit.probes.insert(candidate.clone(), Some(actual));
+                    }
                     target = Some(candidate)
                 } else if i == path.len() - 1 {
+                    self.unit.probes.insert(candidate, None);
                     member = Some(part.kind.clone())
                 } else {
                     return Err(vec![Diagnostic::new(
@@ -572,13 +590,15 @@ impl Loader<'_> {
             let file = dir.join("src/lib.tep");
             (dir, file)
         };
-        let target = target.canonicalize().map_err(|e| {
+        let requested = target;
+        let target = requested.canonicalize().map_err(|e| {
             vec![Diagnostic::new(
                 "E0201",
                 span,
                 format!("cannot load module: {e}"),
             )]
         })?;
+        self.unit.probes.insert(requested, Some(target.clone()));
         if self.active.contains(&target) || self.active.len() >= 64 {
             return Err(vec![Diagnostic::new(
                 "E0201",
@@ -601,16 +621,24 @@ impl Loader<'_> {
         let cache = PARSED.get_or_init(Default::default);
         let src = &self.unit.db[id];
         let key = (id, src.path.clone());
-        let digest = blake3::hash(src.text.as_bytes());
+        let digest = {
+            let _phase = tep_frontend::profile::scope("source_hash");
+            blake3::hash(src.text.as_bytes())
+        };
         if let Ok(entries) = cache.lock()
             && let Some((hash, parsed)) = entries.get(&key)
             && *hash == digest
         {
+            tep_frontend::profile::count("parse_hit", 1);
             return Ok(parsed.clone());
         }
+        tep_frontend::profile::count("parse_miss", 1);
         let (tokens, errors) = lex(&self.unit.db[id]);
         if !errors.is_empty() {
             return Err(errors);
+        }
+        if let Some(key) = cache::layout_key(src, &tokens, digest) {
+            self.unit.layouts.insert(id, key);
         }
         let mut scope = MacroScope::default();
         for mut item in macro_imports(&self.unit.db[id], &tokens) {
@@ -663,6 +691,7 @@ impl Loader<'_> {
         if let Some(done) = self.loaded.get(file) {
             return Ok(done.clone());
         }
+        let read = tep_frontend::profile::scope("read");
         let bytes = self
             .overlays
             .get(file)
@@ -678,6 +707,7 @@ impl Loader<'_> {
                     format!("{}: {err}", file.display()),
                 )]
             })?;
+        drop(read);
         let db = &mut self.unit.db;
         let id = db.add_bytes(file, bytes).map_err(|e| vec![e])?;
         let next = self.packages.len();
@@ -940,7 +970,7 @@ impl Loader<'_> {
                             rest: false,
                             args: vec![],
                             output: Type::unit(span),
-                            body: Some(body),
+                            body: Some(body.into()),
                             unsafe_: false,
                             async_: false,
                             abi: None,

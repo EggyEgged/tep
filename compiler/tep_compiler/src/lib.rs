@@ -1,10 +1,11 @@
 //! Target-independent checking and explicit control-flow IR.
 mod check;
-mod infer;
+pub(crate) mod infer;
 pub mod mir;
+mod prelude;
 pub mod resolve;
 pub mod types;
-pub use check::check;
+pub use check::{CheckSession, check, check_with_workers};
 pub use mir::Program;
 pub use resolve::{Config, Layer, World};
 pub mod async_lower;

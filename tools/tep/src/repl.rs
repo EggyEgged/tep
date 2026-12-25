@@ -96,7 +96,7 @@ impl Session {
             &BTreeMap::from([(file.clone(), source)]),
         )?;
         if ds.is_empty() {
-            match check(unit.module, unit.config) {
+            match interactive::check(unit.module, unit.config) {
                 Ok(p) => return Ok((p, unit.db)),
                 Err(errors) => ds = errors,
             }
@@ -161,7 +161,8 @@ impl Session {
             // Check printing first, then retry as a statement for void calls,
             // assignments and control flow. Never execute a probe.
             let printed = format!("print({input})");
-            let (line, checked) = if let Ok(program) = self.analyze(&printed) {
+            let binding = matches!(input.split_whitespace().next(), Some("let" | "var"));
+            let (line, checked) = if !binding && let Ok(program) = self.analyze(&printed) {
                 (printed, program)
             } else {
                 (input.to_owned(), self.analyze(input)?)
@@ -227,6 +228,7 @@ fn open_group(input: &str) -> bool {
         > 0
 }
 pub fn run() -> Result<i32> {
+    interactive::enable();
     let mut session = Session::default();
     let mut history = Vec::<String>::new();
     let mut editor = Editor::<Suggestions, DefaultHistory>::new()?;

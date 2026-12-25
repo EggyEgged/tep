@@ -19,12 +19,76 @@ struct CacheEntry {
     header_key: Option<String>,
     libs: Vec<String>,
     sources: BTreeMap<PathBuf, String>,
+    layouts: BTreeMap<PathBuf, String>,
+    probes: BTreeMap<PathBuf, Option<PathBuf>>,
     warnings: Vec<CachedWarning>,
+}
+
+/// A small, conservative equivalence class for trivia edits. Keep the full
+/// prefix through the final logical newline byte-for-byte, except for ordinary
+/// comment bodies of identical length. Lexer errors always disqualify a file.
+/// This preserves token boundaries, line starts, indentation and debug columns.
+/// Only blank and ordinary comment lines may follow the last logical newline.
+pub(super) fn layout_key(
+    src: &tep_frontend::Source,
+    tokens: &[tep_frontend::Token],
+    digest: blake3::Hash,
+) -> Option<String> {
+    use tep_frontend::Kind;
+    let bytes = src.text.as_bytes();
+    if bytes.len() > 128 * 1024 || src.text.starts_with('\u{feff}') {
+        return None;
+    }
+    let end = tokens.iter().rev().find(|t| t.kind == Kind::Nl)?.span.end;
+    if end == 0 || bytes[end - 1] != b'\n' {
+        return None;
+    }
+    let mut hash = blake3::Hasher::new();
+    let mut pos = 0;
+    for token in tokens {
+        if matches!(token.kind, Kind::Doc | Kind::Format)
+            || matches!(token.raw.as_str(), "macro" | "!")
+        {
+            return None;
+        }
+        if token.kind == Kind::Comment && token.span.start < end {
+            if !token.raw.bytes().all(|c| (0x20..0x7f).contains(&c)) {
+                return None;
+            }
+            hash.update(&bytes[pos..token.span.start]);
+            // NUL is rejected by the lexer, so this cannot match source text.
+            hash.update(&[0]);
+            hash.update(&token.raw.len().to_le_bytes());
+            pos = token.span.end;
+        }
+    }
+    if pos == 0 && end == bytes.len() {
+        return Some(digest.to_hex().to_string());
+    }
+    hash.update(&bytes[pos..end]);
+    Some(hash.finalize().to_hex().to_string())
+}
+
+fn same_layout(path: &Path, expected: &str) -> bool {
+    if !path.metadata().is_ok_and(|meta| meta.len() <= 128 * 1024) {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    if text.len() > 128 * 1024 {
+        return false;
+    }
+    let src = tep_frontend::Source::new(0, path, text);
+    let (tokens, errors) = lex(&src);
+    errors.is_empty()
+        && layout_key(&src, &tokens, blake3::hash(src.text.as_bytes())).as_deref() == Some(expected)
 }
 
 pub(super) struct CacheKey {
     pub path: PathBuf,
     pub fingerprint: String,
+    pub identity: target::Identity,
 }
 
 fn single_cache_dir_from(xdg: Option<OsString>, home: Option<OsString>, temp: PathBuf) -> PathBuf {
@@ -120,6 +184,7 @@ impl CacheKey {
         emit: Option<Emit>,
         executable: bool,
     ) -> Result<Self> {
+        let _phase = tep_frontend::profile::scope("cache_key");
         let profile = common.profile();
         let mut id_hash = blake3::Hasher::new();
         id_hash.update(if graph.is_some() {
@@ -145,11 +210,10 @@ impl CacheKey {
             b"single\0\0"
         });
         fp.update(env!("CARGO_PKG_VERSION").as_bytes());
-        fp.update(common.identity().as_bytes());
+        let identity = common.identity();
+        fp.update(identity.key.as_bytes());
         fp.update(b"\0");
         fp.update(artifact::host_object_digest().as_bytes());
-        fp.update(b"\0");
-        fp.update(artifact::clang_version()?);
         fp.update(b"\0");
         if let Some(g) = graph {
             fp.update(format!("{:?}", g.nodes).as_bytes());
@@ -169,18 +233,22 @@ impl CacheKey {
         Ok(Self {
             path,
             fingerprint: fp.finalize().to_hex().to_string(),
+            identity,
         })
     }
 
     pub fn try_hit(&self, output_path: &Path, kind: Artifact, common: &Common) -> Result<bool> {
-        if !artifact::matches_receipt(&self.path, None)? {
+        let _phase = tep_frontend::profile::scope("cache_lookup");
+        tep_frontend::profile::count("cache_lookups", 1);
+        if !self.identity.supports(kind) {
             return Ok(false);
         }
-        let text = match fs::read_to_string(&self.path) {
-            Ok(t) => t,
-            Err(_) => return Ok(false),
+        // Parse exactly the bytes whose receipt we verified. Concurrent
+        // publishers may replace a file in between two independent reads.
+        let Some(bytes) = artifact::read_cache(&self.path) else {
+            return Ok(false);
         };
-        let entry: CacheEntry = match serde_json::from_str(&text) {
+        let entry: CacheEntry = match serde_json::from_slice(&bytes) {
             Ok(e) => e,
             Err(_) => return Ok(false),
         };
@@ -192,20 +260,40 @@ impl CacheKey {
         if !reuse {
             return Ok(false);
         }
-        if !artifact::matches_receipt(output_path, Some(&entry.artifact_key))? {
-            return Ok(false);
-        }
-        if let (Some(hp), Some(hk)) = (&entry.header_path, &entry.header_key)
-            && !artifact::matches_receipt(hp, Some(hk))?
-        {
-            return Ok(false);
+        for (path, resolved) in &entry.probes {
+            match resolved {
+                Some(original)
+                    if path.is_file() && path.canonicalize().as_ref().ok() == Some(original) => {}
+                None if !path.is_file() => {}
+                _ => return Ok(false),
+            }
         }
         for (src, expected) in &entry.sources {
             match artifact::file_digest(src) {
                 Ok(actual) if &actual == expected => {}
+                Ok(_)
+                    if entry.warnings.is_empty()
+                        && entry
+                            .layouts
+                            .get(src)
+                            .is_some_and(|key| same_layout(src, key)) =>
+                {
+                    tep_frontend::profile::count("trivia_hits", 1);
+                }
                 _ => return Ok(false),
             }
         }
+        // Validate potentially large outputs only after the inexpensive
+        // dependency checks have succeeded.
+        if !artifact::matches_receipt(output_path, Some(&entry.artifact_key))? {
+            return Ok(false);
+        }
+        match (&entry.header_path, &entry.header_key) {
+            (Some(path), Some(key)) if artifact::matches_receipt(path, Some(key))? => {}
+            (None, None) => {}
+            _ => return Ok(false),
+        }
+        tep_frontend::profile::count("cache_hits", 1);
         let use_color =
             common.color == "always" || common.color == "auto" && std::io::stderr().is_terminal();
         for w in &entry.warnings {
@@ -229,7 +317,10 @@ impl CacheKey {
         db: &Sources,
         config: &tep_compiler::Config,
         warnings: &[Diagnostic],
+        probes: &BTreeMap<PathBuf, Option<PathBuf>>,
+        layouts: &BTreeMap<usize, String>,
     ) -> Result<()> {
+        let _phase = tep_frontend::profile::scope("cache_store");
         let mut sources = BTreeMap::new();
         for (id, src) in db.0.iter().enumerate() {
             if config.library_files.contains(&id) {
@@ -258,11 +349,20 @@ impl CacheKey {
             header_key: header.map(|(_, k)| k.to_owned()),
             libs: libs.to_vec(),
             sources,
+            probes: probes.clone(),
+            layouts: layouts
+                .iter()
+                .map(|(id, key)| (db[*id].path.clone(), key.clone()))
+                .collect(),
             warnings: cached_warnings,
         };
         let encoded = serde_json::to_vec(&entry)?;
         let key = blake3::hash(&encoded).to_hex().to_string();
-        artifact::publish(&self.path, &key, true, |tmp| Ok(fs::write(tmp, &encoded)?))?;
+        // Metadata is optional. An interrupted write or a user file in its
+        // place must neither block a successful build nor be overwritten.
+        if artifact::publish(&self.path, &key, true, |tmp| Ok(fs::write(tmp, &encoded)?)).is_err() {
+            tep_frontend::profile::count("cache_store_failures", 1);
+        }
         Ok(())
     }
 }
@@ -332,7 +432,7 @@ mod tests {
         let ck =
             CacheKey::compute_in(cache_dir.clone(), &common, None, &src, &out, None, true).unwrap();
         assert!(ck.path.starts_with(&cache_dir));
-        assert!(!ck.try_hit(&out, Artifact::Executable, &common).unwrap());
+        assert!(!ck.try_hit(&out, Artifact::Object, &common).unwrap());
 
         let artifact_key = blake3::hash(b"bin-v1").to_hex().to_string();
         artifact::publish(&out, &artifact_key, true, |p| {
@@ -350,18 +450,60 @@ mod tests {
             &db,
             &tep_compiler::Config::default(),
             &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
         )
         .unwrap();
-        assert!(ck.try_hit(&out, Artifact::Executable, &common).unwrap());
+        assert!(ck.try_hit(&out, Artifact::Object, &common).unwrap());
 
         // Modifying source invalidates the entry.
         fs::write(&src, "fn main():\n    print(2)\n").unwrap();
-        assert!(!ck.try_hit(&out, Artifact::Executable, &common).unwrap());
+        assert!(!ck.try_hit(&out, Artifact::Object, &common).unwrap());
 
         // Restoring source restores the hit; corrupting the artifact invalidates it.
         fs::write(&src, "fn main():\n    print(1)\n").unwrap();
-        assert!(ck.try_hit(&out, Artifact::Executable, &common).unwrap());
+        assert!(ck.try_hit(&out, Artifact::Object, &common).unwrap());
         fs::write(&out, b"tampered").unwrap();
-        assert!(!ck.try_hit(&out, Artifact::Executable, &common).unwrap());
+        assert!(!ck.try_hit(&out, Artifact::Object, &common).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    fn signature(s: &str) -> Option<String> {
+        let src = tep_frontend::Source::new(0, "test.tep", s);
+        let (tokens, errors) = lex(&src);
+        if !errors.is_empty() {
+            return None;
+        }
+        layout_key(&src, &tokens, blake3::hash(s.as_bytes()))
+    }
+
+    #[test]
+    fn only_layout_equivalent_ordinary_comments_match() {
+        let s = "# aaa\nfn main():\n    print(\"# red\")\n";
+        let expected = signature(s);
+        assert!(expected.is_some());
+        assert_eq!(signature(&s.replace("aaa", "bbb")), expected);
+        assert_eq!(signature(&format!("{s}# 🍋\n  \n")), expected);
+        for alt in [
+            s.replace("red", "tan"),
+            s.replace("aaa", "more"),
+            s.replace("aaa", "x\n "),
+            format!("\n{s}"),
+            format!("{s}invalid\n"),
+        ] {
+            assert_ne!(signature(&alt), expected);
+        }
+        for rejected in [
+            format!("{s}#\0\n"),
+            format!("\u{feff}{s}"),
+            format!("{s}## documentation\n"),
+            s.replace("print(", "print!("),
+            s.replace("print(", "print(f"),
+        ] {
+            assert_eq!(signature(&rejected), None);
+        }
     }
 }

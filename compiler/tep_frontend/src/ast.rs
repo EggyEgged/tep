@@ -1,7 +1,7 @@
 //! Source-level syntax. Names are unresolved here. Tokens and source retain trivia.
 use crate::Span;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Node<T> {
     pub kind: T,
     pub span: Span,
@@ -16,18 +16,21 @@ impl<T> Node<T> {
 pub type Name = Node<String>;
 pub type Path = Vec<Name>;
 pub fn dotted(path: &Path) -> String {
+    if let [name] = path.as_slice() {
+        return name.kind.clone();
+    }
     path.iter()
         .map(|n| n.kind.as_str())
         .collect::<Vec<_>>()
         .join(".")
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Module {
     pub items: Vec<Item>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Item {
     pub name: Name,
     pub public: bool,
@@ -46,20 +49,20 @@ impl Item {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Attribute {
     pub name: Name,
     pub value: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Generic {
     pub constant: bool,
     pub name: Name,
     pub bounds: Vec<Type>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Field {
     pub default: Option<Expr>,
     pub rename: Option<String>,
@@ -71,7 +74,7 @@ pub struct Field {
     pub doc: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Variant {
     pub discriminant: Option<Name>,
     pub name: Name,
@@ -79,19 +82,20 @@ pub struct Variant {
     pub doc: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Function {
     pub defaults: Vec<Option<Expr>>,
     pub rest: bool,
     pub args: Vec<(Name, Type)>,
     pub output: Type,
-    pub body: Option<Block>,
+    /// Specializations and cached syntax share one immutable statement tree.
+    pub body: Option<FunctionBody>,
     pub unsafe_: bool,
     pub async_: bool,
     pub abi: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum ItemKind {
     Import(Path),
     Constant(Type, Expr),
@@ -110,7 +114,7 @@ pub enum ItemKind {
 }
 
 pub type Type = Node<TypeKind>;
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum TypeKind {
     Path(Path, Vec<Type>),
     Lifetime(String),
@@ -134,9 +138,65 @@ impl Type {
 }
 
 pub type Block = Vec<Stmt>;
+
+type Deferred = std::sync::LazyLock<Block, Box<dyn FnOnce() -> Block + Send + Sync>>;
+/// Parsed statements are shared across module snapshots, method registration
+/// and specialization. A compiler-built body need only decode on first use.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub enum FunctionBody {
+    Parsed(std::sync::Arc<Block>),
+    #[serde(skip)]
+    Embedded(std::sync::Arc<Deferred>),
+}
+
+impl From<Block> for FunctionBody {
+    fn from(block: Block) -> Self {
+        Self::Parsed(block.into())
+    }
+}
+
+impl FunctionBody {
+    pub fn embedded(load: impl FnOnce() -> Block + Send + Sync + 'static) -> Self {
+        Self::Embedded(std::sync::Arc::new(std::sync::LazyLock::new(Box::new(
+            load,
+        ))))
+    }
+    pub fn make_mut(&mut self) -> &mut Block {
+        if let Self::Embedded(data) = self {
+            *self = Self::from((***data).clone());
+        }
+        let Self::Parsed(block) = self else {
+            unreachable!()
+        };
+        std::sync::Arc::make_mut(block)
+    }
+}
+
+impl std::ops::Deref for FunctionBody {
+    type Target = Block;
+    fn deref(&self) -> &Block {
+        match self {
+            Self::Parsed(block) => block,
+            Self::Embedded(data) => data,
+        }
+    }
+}
+
+impl PartialEq for FunctionBody {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl std::fmt::Debug for FunctionBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 pub type Stmt = Node<StmtKind>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum StmtKind {
     Bind {
         mutable: bool,
@@ -156,7 +216,7 @@ pub enum StmtKind {
     Match(Expr, Vec<Case>),
     Unsafe(Block),
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Case {
     pub pat: Pattern,
     pub guard: Option<Expr>,
@@ -164,7 +224,7 @@ pub struct Case {
 }
 
 pub type Pattern = Node<PatKind>;
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum PatKind {
     Wild,
     Range(Literal, Literal, bool),
@@ -179,13 +239,13 @@ pub enum PatKind {
     Or(Vec<Pattern>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum FormatItem {
     Text(String),
     Expr(Expr, FormatSpec),
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct FormatSpec {
     pub align: u8,
     pub width: u16,
@@ -193,7 +253,7 @@ pub struct FormatSpec {
     pub base: u8,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum Literal {
     Int(String),
     Float(String),
@@ -203,7 +263,7 @@ pub enum Literal {
 }
 
 pub type Expr = Node<ExprKind>;
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum ExprKind {
     Name(String),
     Lit(Literal),

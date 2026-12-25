@@ -177,6 +177,7 @@ impl Evaluator<'_> {
         result
     }
     fn evaluate(&mut self, e: &Expr, want: Option<&Ty>) -> DResult<(Ty, Value)> {
+        let _phase = tep_frontend::profile::scope("constant_evaluation");
         let span = e.span;
         let ptr = self.world.config.pointer_width;
         let error = |text: &str| Diagnostic::new("E0301", span, text);

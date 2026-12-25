@@ -1,4 +1,13 @@
-# tep performance lab · 0.9.0-dev.1
+# tep performance lab
+
+## Compiler and incremental builds · 0.9.0-dev.2
+
+[Reproduce the compiler comparison](dev2/README.md) · [Results and limits](../../docs/performance/DEV2.md) · [Interactive dashboard](reports/linux-x64-dev2/index.html) · [Tables](reports/linux-x64-dev2/REPORT.md) · [CSV](results/linux-x64-dev2/measurements.csv) · [Trials](results/linux-x64-dev2/raw.json.gz)
+
+## Original performance laboratory · 0.9.0-dev.1
+
+The commands below describe the original study at `dc2dc0a`. Use that
+revision for the original candidate and fresh output names for any rerun.
 
 [Checkpoint results](../../docs/performance/RESULTS.md) · [Offline dashboard](reports/linux-x64-dev1/index.html) · [All rows](reports/linux-x64-dev1/REPORT.md) · [CSV](results/linux-x64-dev1/measurements.csv) · [Trials](results/linux-x64-dev1/raw.json.gz)
 

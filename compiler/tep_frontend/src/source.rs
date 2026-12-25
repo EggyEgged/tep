@@ -5,7 +5,19 @@ use unicode_width::UnicodeWidthStr;
 
 pub type FileId = usize;
 
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[derive(
+    serde::Serialize,
+    serde::Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+)]
 pub struct Span {
     pub file: FileId,
     pub start: usize,

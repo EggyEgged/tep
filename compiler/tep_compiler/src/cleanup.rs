@@ -76,6 +76,11 @@ impl World {
         }
     }
     pub(crate) fn leaves(&self, place: Place, t: &Ty, out: &mut BTreeMap<Place, usize>) {
+        self.visit_leaves(place, t, &mut |leaf| {
+            out.insert(leaf, out.len());
+        });
+    }
+    fn visit_leaves(&self, place: Place, t: &Ty, emit: &mut impl FnMut(Place)) {
         if !self.needs_drop(t) {
             return;
         }
@@ -88,10 +93,10 @@ impl World {
                 .is_some_and(|(d, _)| !d.is_enum() && d.destructor.is_none()))
         {
             for (i, ty) in self.fields(t).iter().enumerate() {
-                self.leaves(place.clone().project(Projection::Field(i)), ty, out)
+                self.visit_leaves(place.clone().project(Projection::Field(i)), ty, emit)
             }
         } else {
-            out.insert(place, out.len());
+            emit(place);
         }
     }
 }
@@ -99,14 +104,25 @@ impl World {
 struct Plan<'a> {
     world: &'a World,
     body: &'a Body,
-    flags: BTreeMap<Place, usize>,
+    flags: Vec<Place>,
+    first: Vec<usize>,
 }
 impl Plan<'_> {
     fn below<'a>(&'a self, p: &'a Place) -> impl Iterator<Item = (&'a Place, usize)> {
-        self.flags
+        // Depth-first field order is also lexicographic Place order. Keep
+        // flag IDs stable, and search only this local's contiguous interval.
+        let start = self.first[p.base];
+        let local = &self.flags[start..self.first[p.base + 1]];
+        let skip = if p.path.is_empty() {
+            0
+        } else {
+            local.partition_point(|key| key < p)
+        };
+        local[skip..]
             .iter()
-            .filter(move |(k, _)| k.base == p.base && k.path.starts_with(&p.path))
-            .map(|(k, v)| (k, *v))
+            .take_while(move |k| k.path.starts_with(&p.path))
+            .enumerate()
+            .map(move |(i, k)| (k, start + skip + i))
     }
     fn mark(&self, p: &Place, init: bool, span: Span, out: &mut Vec<Instruction>) {
         for (_, flag) in self.below(p) {
@@ -117,9 +133,9 @@ impl Plan<'_> {
         }
     }
     fn destroy(&self, p: &Place, span: Span, out: &mut Vec<Instruction>) {
-        if !self.world.needs_drop(&self.world.place_ty(self.body, p)) {
-            return;
-        }
+        // Every recorded leaf and each of its enclosing fields passed
+        // needs_drop when the plan was built. Only an untracked projection
+        // needs another type query.
         let mut found = false;
         for (leaf, flag) in self.below(p) {
             found = true;
@@ -129,6 +145,14 @@ impl Plan<'_> {
             })
         }
         if !found {
+            let ty = if p.path.is_empty() {
+                self.body.ty(p.base)
+            } else {
+                &self.world.place_ty(self.body, p)
+            };
+            if !self.world.needs_drop(ty) {
+                return;
+            }
             // An indexed element or a reference projection is always initialized on
             // entry. A prior bounds/permission check dominates this operation.
             out.push(Instruction {
@@ -173,23 +197,35 @@ impl Plan<'_> {
 }
 
 pub fn elaborate(world: &World, body: &mut Body) {
-    let mut flags = BTreeMap::new();
+    let mut flags = Vec::new();
     for (i, local) in body.locals.iter().enumerate() {
-        world.leaves(Place::new(i), &local.ty, &mut flags)
+        world.visit_leaves(Place::new(i), &local.ty, &mut |place| flags.push(place));
     }
     if flags.is_empty() {
         return;
     }
     body.drop_flags = flags.len();
-    let plan = Plan { world, body, flags };
+    let mut first = vec![0; body.locals.len() + 1];
+    for place in &flags {
+        first[place.base + 1] += 1;
+    }
+    for i in 1..first.len() {
+        first[i] += first[i - 1];
+    }
+    let plan = Plan {
+        world,
+        body,
+        flags,
+        first,
+    };
     let mut blocks = Vec::with_capacity(body.blocks.len());
     for (id, block) in body.blocks.iter().enumerate() {
         let mut stmts = vec![];
         if id == 0 {
-            for (p, flag) in &plan.flags {
+            for (flag, p) in plan.flags.iter().enumerate() {
                 stmts.push(Instruction {
                     span: body.locals[p.base].span,
-                    kind: Op::Flag(*flag, p.base < body.args),
+                    kind: Op::Flag(flag, p.base < body.args),
                 })
             }
         }

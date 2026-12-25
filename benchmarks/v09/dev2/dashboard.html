@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tep · Compiler performance</title>
+<style>
+:root{--ink:#142e37;--slate:#4e6972;--rule:#d8e2e3;--wash:#edf4f3;--teal:#00785d;--rust:#ac4321}
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6f6;color:var(--ink);font:14px system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#102c37;color:white;padding:22px 4%;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+h1,h2,h3,p{margin:0}h1{font-size:26px;font-weight:550;letter-spacing:-.9px}header b{color:#7fe1c9;font:700 30px monospace}
+header span{color:#c5dadd;margin-left:auto;font-size:13px}header a{color:#99e6d7}
+a{color:#006c59;text-underline-offset:3px}main{max-width:1640px;margin:auto;padding:24px 4% 40px}
+h2{font-size:19px;letter-spacing:-.5px;font-weight:620}h3,label{color:var(--slate);font-size:11px;letter-spacing:1px;text-transform:uppercase;font-weight:680}
+p,footer{color:var(--slate);line-height:1.6;font-size:13px}p{margin:6px 0}
+.grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(360px,1fr);gap:16px;align-items:start}
+section,aside,.cards{background:white;min-width:0;border:1px solid var(--rule);border-radius:9px;overflow:hidden}
+aside,.pad{padding:18px}.head{padding:16px 16px 10px}.cards{display:grid;grid-template-columns:repeat(4,1fr);margin-bottom:20px;gap:1px;background:var(--rule)}
+button,select,input{font:inherit;color:inherit;cursor:pointer;background:transparent;border:0}
+button{text-align:left;padding:0}.cards button{background:white;padding:16px 18px}.cards button:hover{background:#eaf7f3}
+.cards strong{display:block;font-weight:580;letter-spacing:-1px;font-size:28px;margin:6px 0 3px}
+nav{display:flex;gap:20px;flex-wrap:wrap;border-bottom:1px solid var(--rule);margin:0 0 16px}
+nav button{border-bottom:3px solid transparent;padding:6px 0 12px;font-weight:590}
+nav button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
+.filters{display:flex;gap:12px;margin-bottom:15px;flex-wrap:wrap}
+label{flex:1;min-width:144px}input,select{display:block;width:100%;border:1px solid #bfcfd1;background:white;padding:8px 10px;border-radius:6px;font:14px system-ui;letter-spacing:normal;margin-top:5px;text-transform:none}
+input{cursor:text}.scroll{overflow:auto;max-height:610px}
+table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:right;font-size:13px}
+td,th{border-bottom:1px solid #e4ecec;padding:11px 13px}
+th{background:#f0f5f5;color:#435f69;font-weight:600;position:sticky;top:0}
+td:first-child,th:first-child{text-align:left}
+small{display:block;font-size:12px;font-weight:400;color:var(--slate);margin-top:3px}
+#list tr{cursor:pointer}#list tr:hover{background:var(--wash)}
+#list tr[aria-selected=true]{background:#e0f5ef;box-shadow:inset 3px 0 #0b8267}
+.faster{color:var(--teal)}.slower{color:var(--rust)}.muted{color:var(--slate)}
+.track{background:#edf2f3;height:12px;border-radius:3px;position:relative}
+.fill{height:100%;background:#94aabb;border-radius:3px}.current{background:#0a8871}
+.range{height:3px;background:#102c37;position:absolute;top:5px}
+.range:before,.range:after{content:"";position:absolute;top:-3px;width:1px;height:9px;background:inherit}.range:after{right:0}
+.bar{display:grid;grid-template-columns:82px 1fr 96px;align-items:center;gap:8px;margin:13px 0;font-size:13px}
+.bar b:last-child{text-align:right}hr{border:0;border-top:1px solid var(--rule);margin:17px 0}
+footer{margin-top:18px}.note{background:#edf7f4;padding:10px 12px;border-radius:6px;margin:10px 0}
+@media(max-width:990px){.grid{grid-template-columns:1fr}.cards{grid-template-columns:repeat(2,1fr)}.scroll{max-height:380px}header span{margin-left:0}}
+@media(max-width:560px){main{padding:16px 3%}.cards strong{font-size:23px}.cards button{padding:11px}h1{font-size:21px}nav{gap:12px}.filters{gap:6px}aside{padding:12px}td,th{padding:10px}header{gap:10px}h3{font-size:10px}}
+</style>
+<header><b>tep</b><h1>Compiler performance</h1><span>0.9.0-dev.2 &nbsp; / &nbsp; Linux x86-64</span><a href="../linux-x64-dev1/index.html">dev.1 laboratory ↗</a></header>
+<main>
+<div class="cards" id="cards"></div>
+<nav aria-label="Views">
+<button data-view="explore">Compare builds</button>
+<button data-view="goals">Targets</button>
+<button data-view="workers">Worker scaling</button>
+<button data-view="trace">Phases &amp; cache</button>
+<button data-view="resources">Resource use</button>
+</nav>
+<div id="bench">
+<div class="filters">
+<label>Search<input id="search" type="search" placeholder="Workload or metric"></label>
+<label>Boundary<select id="boundary"><option value="">All boundaries</option></select></label>
+<label>Measure<select id="measure"><option value="median">Median · ms</option><option value="p95">p95 · ms</option><option value="p99">p99 · ms</option><option value="cpu_ns">CPU · ms</option><option value="peak_kib">Peak RSS · MiB</option><option value="resident_kib">Session RSS · MiB</option><option value="binary_bytes">Output · KiB</option><option value="bytes_s">Rate · MB/s</option></select></label>
+<label>Compare with<select id="against"><option value="history">dev.1</option><option value="rival">Fastest external tool</option></select></label>
+<label>Median verdict<select id="status"><option value="">All comparisons</option><option>faster</option><option>slower</option><option>inconclusive</option><option>exploratory</option></select></label>
+</div>
+<div class="grid">
+<section><div class="head"><h2 id="heading"></h2><p id="help"></p></div><div class="scroll"><table>
+<thead id="columns"></thead><tbody id="list"></tbody></table></div></section>
+<aside id="detail" aria-live="polite"></aside></div></div>
+<div id="observe" hidden>
+<div class="filters"><label>Profiled action<select id="action"></select></label></div>
+<div class="grid"><section class="pad" id="timeline"></section><aside id="notes"></aside></div>
+</div>
+<footer>Intel Core i5-13420H · CPU 4 for single-core trials. Sessions retain state. Worker trials use eight physical cores. Filesystem pages may be warm.
+The C check includes name and type analysis. Rust emits metadata. Safety guarantees differ.
+<br><a href="REPORT.md">Read the report</a> &nbsp;·&nbsp; <a href="{{RESULTS}}/measurements.csv" download>Download CSV</a> &nbsp;·&nbsp;
+<a href="{{RESULTS}}/raw.json.gz" download>Raw samples</a> &nbsp;·&nbsp; <a href="../../dev2/README.md">Reproduction guide</a>
+</footer></main>
+<script>
+const data=/*DATA*/;
+const $=id=>document.getElementById(id), groups=data.groups;
+const labels={tep08:"tep 0.8",tep1:"tep dev.1",tep:"tep dev.2",make:"Make",cargo:"Cargo",clang:"Clang",gcc:"GCC",rustc:"rustc"};
+const units={median:[1e6,"ms"],p95:[1e6,"ms"],p99:[1e6,"ms"],cpu_ns:[1e6,"ms"],peak_kib:[1024,"MiB"],resident_kib:[1024,"MiB"],binary_bytes:[1024,"KiB"],bytes_s:[1e6,"MB/s"]};
+const clean=t=>t.replaceAll("_"," "), num=x=>x.toLocaleString("en-US",{maximumFractionDigits:x<1?4:2});
+const show=(n,m="median")=>n==null?"—":num(n/units[m][0]);
+const name=g=>clean(g.case)+" · "+clean(g.metric);
+const tool=k=>labels[k]||k;
+const desc=g=>g.boundary+(g.n>1?" · "+num(g.n):"");
+const traceLabels={wide:"Check 1,024 records",small:"Check hello",fresh:"Fresh development build",unchanged:"Unchanged receipt",edit:"Edit program",comment:"Append comment",editor:"Editor session",repl:"REPL session",check:"Check hello",check1024:"Check 1,024 records",modules_8:"LSP · 8 modules",modules_64:"LSP · 64 modules",workers_1:"Large check · serial",workers_8:"Large check · 8 workers"};
+const hints={phase:"Public compiler API. Process startup, setup and result destruction are outside the timer.",project:"Project commands include package management or Make. Edits retain the previous build.",direct:"Fresh command through exit, except diagnostic time ends at the first matching error line.",driver:"Fresh process through a completed version query.",session:"One response after setup in a fresh session. Editor N counts additional arithmetic statements. Modules N counts imported files. Declarations N counts operations in loaded REPL functions. Session RSS is sampled after repair or expression.",workers:"One check of 32,768 dependent operations across 128 helper functions. The same eight physical cores are available to each process. Auto caps body workers at four.","release file":"Release build of one source file. The edit changes the printed string.",overhead:"Matched release controls without cross-crate LTO. The instrumented time includes writing the trace."};
+let view="explore",active=groups.find(g=>g.case==="records"&&g.metric==="check"&&g.n===1024);
+for(const b of new Set(groups.map(g=>g.boundary)))$("boundary").add(new Option(b,b));
+for(const [title,g] of [["Semantic check",active],["Ownership recheck",groups.find(g=>g.metric==="ownership"&&g.n===1024)],["Unchanged project",groups.find(g=>g.case==="hello"&&g.metric==="unchanged")],["Editor diagnostic",groups.find(g=>g.case==="editor"&&g.n===0)]]){
+ if(!g)continue;
+ const btn=document.createElement("button");
+ btn.innerHTML='<h3>'+title+'</h3><strong>'+show(g.series.tep.median)+' ms</strong><small>'+num(g.history.ratio)+'× vs dev.1 · '+(g.n===1024?"1,024 records":g.case==="editor"?"small edit":"hello")+'</small>';
+ btn.onclick=()=>{active=g;change("goals")};$("cards").append(btn)
+}
+function bar(key,val,max,s,m){
+ let interval=s&&s.lo!=null&&m==="median"?'<span class="range" style="left:'+s.lo/max*100+'%;width:'+(s.hi-s.lo)/max*100+'%"></span>':"";
+ return '<div class="bar"><b>'+tool(key)+'</b><div class="track"><div class="fill '+(key==="tep"||key==="auto"?"current":"")+'" style="width:'+val/max*100+'%"></div>'+interval+'</div><b>'+show(val,m)+'</b></div>'
+}
+function table(head,rows){
+ return '<div class="scroll"><table><thead><tr>'+head.map(x=>'<th>'+x+'</th>').join("")+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+x+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>'
+}
+function decision(c){
+ if(!c)return "";
+ return '<p><b class="'+c.status+'">'+num(c.ratio)+'× · '+c.status+'</b> against '+tool(c.against)+(c.lo?' &nbsp; ['+num(c.lo)+', '+num(c.hi)+']':'')+'</p>'
+}
+function inspect(g){
+ const m=$("measure").value, rows=Object.entries(g.series).filter(([,s])=>s[m]!=null);
+ const max=Math.max(1,...rows.map(([,s])=>Math.max(s[m],m==="median"?s.hi:0)));
+ if(g.boundary!=="workers")rows.sort((a,b)=>a[1][m]-b[1][m]);
+ let html='<h3>'+desc(g)+'</h3><h2>'+name(g)+'</h2><p>'+(g.metric.startsWith("run_")?"Execution of the built program including startup. ": "")+hints[g.boundary]+'</p>';
+ html+='<hr><h3>'+$("measure").selectedOptions[0].text+'</h3>'+rows.map(([k,s])=>bar(k,s[m],max,s,m)).join("");
+ if(g.target)html+='<p class="note">Budget '+g.target+' ms · '+num(Math.abs(g.target-g.series.tep.median/1e6))+' ms '+(g.series.tep.median/1e6<g.target?"under":"over")+'</p>';
+ if(g.history||g.rival)html+='<hr><h3>Median time comparisons</h3>'+decision(g.history)+decision(g.rival);
+ html+='<hr>'+table(["Tool","Trials","p50 ms","p95","p99","99% range"],rows.map(([k,s])=>[tool(k),s.trials,show(s.median),show(s.p95),show(s.p99),s.lo==null?"—":show(s.lo)+"–"+show(s.hi)]));
+ html+='<p>Whiskers show the 99% median interval. A ratio above 1 favors dev.2. Below 20 trials, comparisons are exploratory. Tail percentiles describe the observed sample.</p>';
+ if(g.boundary==="workers")html+='<p class="note">Automatic scheduling reaches '+num(g.series["1"].median/g.series.auto.median)+'× the serial throughput on this input.</p>';
+ $("detail").innerHTML=html
+}
+function render(){
+ const m=$("measure").value, b=$("boundary").value, a=$("against").value, status=$("status").value, query=$("search").value.trim().toLowerCase().replaceAll("_"," ");
+ let found=groups.filter(g=>(view!=="goals"||g.target)&&(view!=="workers"||g.boundary==="workers")&&(!b||g.boundary===b)&&(!status||g[a]?.status===status)&&Object.values(g.series).some(s=>s[m]!=null)&&(name(g)+" "+desc(g)).toLowerCase().includes(query));
+ found.sort((a,b)=>Number(!!b.target)-Number(!!a.target));
+ $("heading").textContent=view==="goals"?"Seven investigation targets":view==="workers"?"Parallel body checking":found.length+" measured workloads";
+ $("help").textContent=view==="workers"?"Select the check to see all worker counts.":"Choose a row for the full comparison. Verdicts refer to median time.";
+ $("columns").innerHTML="<tr><th>Experiment</th><th>"+(view==="workers"?"Auto":"dev.2")+" "+units[m][1]+"</th><th>"+(view==="goals"?"Budget ms":view==="workers"?"Serial":"Reference")+"</th><th>Median ratio</th></tr>";
+ if(!found.includes(active))active=found[0];
+ $("list").replaceChildren();
+ for(const g of found){
+  const s=g.series, c=g[a], ref=c?.against, row=document.createElement("tr");
+  const value=(s.tep||s.auto)?.[m], comparison=ref?show(s[ref][m],m)+'<small>'+tool(ref)+'</small>':s.auto?show(s["1"][m],m):"—";
+  row.setAttribute("aria-selected",g===active);
+  row.innerHTML='<td><button>'+name(g)+'<small>'+desc(g)+'</small></button></td><td>'+show(value,m)+'</td><td>'+(view==="goals"?g.target:comparison)+'</td><td class="'+(c?.status||"muted")+'">'+(c?num(c.ratio)+'×<small>'+c.status+'</small>':s.auto?num(s["1"].median/s.auto.median)+"×":"—")+'</td>';
+  row.onclick=()=>{active=g;for(const tr of $("list").children)tr.setAttribute("aria-selected",tr===row);inspect(g)};$("list").append(row)
+ }
+ if(active)inspect(active);else $("detail").innerHTML="<h2>No observations match.</h2><p>Clear a filter or choose another measure.</p>"
+}
+function observe(){
+ const key=$("action").value;
+ if(view==="trace"){
+  const {timers,counts}=data.traces[key], entries=Object.entries(timers).sort((a,b)=>b[1][1]-a[1][1]);
+  $("timeline").innerHTML="<h2>Inclusive phase medians</h2><p>Opt-in timing instrument. Nested phases and worker times overlap. Module and worker traces are single observations. The interval outside main includes startup, profile output and shutdown.</p>"+table(["Phase","Calls","ms"],entries.map(([k,[calls,ns]])=>[clean(k),num(calls),show(ns)]));
+  let cache="";
+  for(const [label,hit,den] of [["Artifact",counts.cache_hits,counts.cache_lookups],["Body",counts.body_hit,(counts.body_hit||0)+(counts.body_miss||0)],["Parse",counts.parse_hit,(counts.parse_hit||0)+(counts.parse_miss||0)]]){
+   if(den)cache+='<p class="note">'+label+' reuse · '+(hit||0)+' / '+den+' hits · '+num(100*(hit||0)/den)+'% &nbsp; / &nbsp; '+(den-(hit||0))+' misses</p>'
+  }
+  $("notes").innerHTML="<h2>Work performed</h2><p>Median counts per command or complete session. Validated prelude entries are recorded separately.</p>"+cache+table(["Counter","Count"],Object.entries(counts).map(([k,n])=>[clean(k),num(n)]))
+ }else{
+  const s=data.resources[key], fields=[...new Set(Object.values(s).flatMap(t=>Object.keys(t)))];
+  $("timeline").innerHTML="<h2>Linux counters</h2><p>Median of separate observation runs, with inherited user-mode events. Unavailable events are omitted.</p>"+table(["Measure","dev.1","dev.2"],fields.map(k=>[clean(k),...["tep1","tep"].map(t=>s[t]?.[k]==null?"—":num(s[t][k]))]));
+  const max=Math.max(1,...Object.values(s).map(t=>t.tree_peak_kib||0));
+  $("notes").innerHTML="<h2>Sampled process tree · MiB</h2>"+Object.entries(s).filter(([,t])=>t.tree_peak_kib!=null).map(([k,t])=>bar(k,t.tree_peak_kib,max,null,"peak_kib")).join("")+"<p>Summing resident pages can count shared libraries twice or miss short peaks. The wait4 value reports the largest individual peak. Syscall tracing uses another run.</p>"
+ }
+}
+function change(next){
+ view=next;
+ for(const el of document.querySelectorAll("nav button"))el.setAttribute("aria-pressed",el.dataset.view===view);
+ const profile=view==="trace"||view==="resources";
+ $("bench").hidden=profile;$("observe").hidden=!profile;
+ if(profile){
+  $("action").replaceChildren();
+  for(const k of Object.keys(view==="trace"?data.traces:data.resources))$("action").add(new Option(traceLabels[k]||k,k));
+  observe()
+ }else{
+  for(const id of ["boundary","against","measure","status"])$(id).selectedIndex=0;
+  $("search").value="";
+  for(const id of ["search","boundary","against","status"])$(id).parentElement.hidden=view!=="explore";
+  $("measure").parentElement.hidden=view==="goals";
+  if(view==="workers")for(const opt of $("measure").options)opt.disabled=!["median","p95","p99","peak_kib"].includes(opt.value);
+  else for(const opt of $("measure").options)opt.disabled=false;
+  render()
+ }
+}
+for(const b of document.querySelectorAll("nav button"))b.onclick=()=>change(b.dataset.view);
+for(const el of document.querySelectorAll("#bench input,#bench select"))el.oninput=render;
+$("action").onchange=observe;
+change("explore")
+</script>
+</html>

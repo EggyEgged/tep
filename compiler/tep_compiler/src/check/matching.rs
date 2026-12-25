@@ -13,6 +13,7 @@ impl Checker<'_> {
         cases: &'a [Case],
         span: Span,
     ) -> DResult<MatchPlan<'a>> {
+        let _phase = tep_frontend::profile::scope("pattern_matching");
         let id = self.expr(expr, None)?;
         let (subject, mode) = self.match_subject(id, span)?;
         let ty = &subject.ty;

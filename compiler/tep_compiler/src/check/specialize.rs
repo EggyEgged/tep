@@ -13,13 +13,18 @@ struct Work {
 }
 
 pub(super) fn expand(world: &mut World, bodies: &mut BTreeMap<String, Body>) -> DResult<()> {
+    let _phase = tep_frontend::profile::scope("specialization");
     let mut work = Work::default();
     let generic_drop = world
         .defs
         .values()
         .any(|d| d.destructor.is_some() && !d.params.is_empty());
-    work.queue
-        .extend(bodies.keys().map(|k| (k.clone(), vec![])));
+    work.queue.extend(
+        bodies
+            .iter()
+            .filter(|(_, body)| generic_drop || !body.instances.is_empty())
+            .map(|(k, _)| (k.clone(), vec![])),
+    );
     while let Some((caller, chain)) = work.queue.pop_front() {
         let mut body = bodies.remove(&caller).unwrap();
         for block in &mut body.blocks {
@@ -119,9 +124,11 @@ impl Work {
         }
         let key = (name.to_owned(), subs.clone());
         if let Some(symbol) = self.instances.get(&key) {
+            tep_frontend::profile::count("instance_hit", 1);
             return Ok(symbol.clone());
         }
-        let item = world.items[name].clone();
+        tep_frontend::profile::count("instance_miss", 1);
+        let item = &world.items[name];
         let mut trail = chain.clone();
         trail.push((span, item.name.kind.clone()));
         let explain = |mut e: Diagnostic| {
@@ -142,7 +149,7 @@ impl Work {
         let sig = world.functions[name].instantiate(world, subs, span)?;
         world.functions.insert(symbol.clone(), sig);
         world.items.insert(symbol.clone(), item.clone());
-        let ItemKind::Function(f) = &item.kind else {
+        let ItemKind::Function(f) = &world.items[name].kind else {
             unreachable!()
         };
         let checker = Checker::new(world, &symbol, &world.functions[&symbol]);

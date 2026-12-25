@@ -6,6 +6,33 @@ The first [byte-counting experiment](../../benchmarks/count/README.md) covers on
 
 ## Reproducing the 0.9 performance checkpoint
 
+For dev.2 use the [compiler comparison protocol](../../benchmarks/v09/dev2/README.md)
+and [recorded validation](../performance/DEV2.md#validation). It preserves
+0.8 and dev.1 and exercises clean and incremental outcomes at the same
+source paths. The opt-in profiler has its own control build. Run timing
+experiments separately from validation jobs. The hosted WASI and
+cross-target ecosystem tests require a working target C driver. Set
+`TEP_ZIG` to the local Zig executable when it is outside PATH. Add the
+QEMU system-emulator directory to PATH for the board tests.
+
+To repeat the additional Linux guest checks, put the QEMU user emulators
+on PATH and point `GUESTS` at the parent of the four glibc sysroots.
+The i386 guest needs an explicit library path on a multilib host.
+Run these separately from timed builds.
+
+```sh
+python3 scripts/targets.py --hosted aarch64-unknown-linux-gnu --simd-cpu neon \
+  --runner "qemu-aarch64 -L $GUESTS/arm64" --cc "$TEP_ZIG cc -target aarch64-linux-gnu.2.36"
+python3 scripts/targets.py --hosted i686-unknown-linux-gnu \
+  --runner "qemu-i386 -L $GUESTS/i386 -E LD_LIBRARY_PATH=/usr/lib/i386-linux-gnu" \
+  --cc "$TEP_ZIG cc -target x86-linux-gnu.2.36"
+python3 scripts/targets.py --hosted riscv64-unknown-linux-gnu --simd-cpu rv64gcv \
+  --runner "qemu-riscv64 -cpu rv64,v=true -L $GUESTS/riscv64" \
+  --cc "$TEP_ZIG cc -target riscv64-linux-gnu.2.36"
+python3 scripts/targets.py --hosted armv7-unknown-linux-gnueabihf \
+  --runner "qemu-arm -L $GUESTS/armhf" --cc "$TEP_ZIG cc -target arm-linux-gnueabihf.2.36"
+```
+
 Run the existing conformance suites below with a locked build. The
 [performance harness](../../benchmarks/v09/README.md) adds independent
 oracles, randomized move and text checks, sanitizer builds of all kernel

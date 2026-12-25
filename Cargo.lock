@@ -65,6 +65,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "bincode"
+version = "1.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -481,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "tep"
-version = "0.9.0-dev.1"
+version = "0.9.0-dev.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -502,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "tep-playground"
-version = "0.9.0-dev.1"
+version = "0.9.0-dev.2"
 dependencies = [
  "serde_json",
  "tep_compiler",
@@ -511,22 +520,25 @@ dependencies = [
 
 [[package]]
 name = "tep_compiler"
-version = "0.9.0-dev.1"
+version = "0.9.0-dev.2"
 dependencies = [
+ "bincode",
+ "serde",
  "tep_frontend",
 ]
 
 [[package]]
 name = "tep_frontend"
-version = "0.9.0-dev.1"
+version = "0.9.0-dev.2"
 dependencies = [
+ "serde",
  "serde_json",
  "unicode-width",
 ]
 
 [[package]]
 name = "tep_llvm"
-version = "0.9.0-dev.1"
+version = "0.9.0-dev.2"
 dependencies = [
  "anyhow",
  "tempfile",

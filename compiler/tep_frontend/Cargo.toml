@@ -9,4 +9,8 @@ workspace = true
 
 [dependencies]
 serde_json.workspace = true
+serde = { workspace = true, features = ["rc"] }
 unicode-width = "0.2"
+
+[features]
+profile = []

@@ -44,7 +44,7 @@ def package(profile):
             if 'build' in relative.parts or doc.is_symlink() or not doc.is_file():
                 continue
             bench_source = (relative.parts[:2] == ('benchmarks', 'v09')
-                            and doc.suffix in {'.py', '.rs', '.csv', '.gz'})
+                            and doc.suffix in {'.py', '.rs', '.csv', '.gz', '.sh', '.cjs'})
             if bench_source or doc.suffix in {'.md', '.tep', '.toml', '.lock', '.txt', '.mjs', '.js',
                               '.c', '.h', '.S', '.s', '.ld', '.cfg', '.json', '.html'}:
                 entries['handbook/' + str(relative)] = doc

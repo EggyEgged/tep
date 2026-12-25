@@ -9,3 +9,10 @@ workspace = true
 
 [dependencies]
 tep_frontend.workspace = true
+serde.workspace = true
+bincode.workspace = true
+
+[build-dependencies]
+tep_frontend.workspace = true
+serde.workspace = true
+bincode.workspace = true

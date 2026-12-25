@@ -1,5 +1,7 @@
 //! A C driver handles platform CRT, libc and linker selection. Only Clang
 //! consumes generated IR. No cross build may use the embedded host object.
+mod live;
+
 use super::*;
 use std::path::PathBuf;
 use tep_compiler::target::Target;
@@ -19,8 +21,15 @@ pub fn find(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+fn run_tool(phase: &'static str, cmd: &mut Command) -> Result<()> {
+    let _phase = tep_frontend::profile::scope(phase);
+    tep_frontend::profile::count("backend_subprocesses", 1);
+    execute(cmd)
+}
+
 impl Toolchain {
     pub fn discover(target: Target, linker: Option<PathBuf>, mut sysroot: Option<PathBuf>) -> Self {
+        let _phase = tep_frontend::profile::scope("toolchain_discovery");
         let linker = linker.or_else(|| {
             if target.triple == HOST || matches!(target.os, "unknown" | "none") {
                 return None;
@@ -126,6 +135,7 @@ impl Toolchain {
     }
 
     pub fn runtime(&self, output: &Path) -> Result<()> {
+        let _phase = tep_frontend::profile::scope("native_runtime");
         if self.embedded() {
             return Ok(fs::write(output, HOST_OBJECT)?);
         }
@@ -180,7 +190,7 @@ impl Toolchain {
         .arg(dir.path().join(if browser { "linear.c" } else { "host.c" }))
         .arg("-o")
         .arg(output);
-        execute(&mut cmd).with_context(||format!("cannot compile {} runtime. Configure a target C driver with --linker and matching headers with --sysroot",t.triple))
+        run_tool("runtime_compile", &mut cmd).with_context(||format!("cannot compile {} runtime. Configure a target C driver with --linker and matching headers with --sysroot",t.triple))
     }
 
     pub fn compile(
@@ -193,7 +203,11 @@ impl Toolchain {
     ) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut source = dir.path().join("module.ll");
-        fs::write(&source, ir)?;
+        {
+            let _phase = tep_frontend::profile::scope("ir_write");
+            tep_frontend::profile::count("ir_bytes", ir.len() as u64);
+            fs::write(&source, ir)?;
+        }
         let object = dir.path().join("module.o");
         let t = self.target;
         // COFF resolves externals before section GC. Unused bundled helpers
@@ -203,11 +217,19 @@ impl Toolchain {
         let debug_link = t.os == "linux"
             && matches!(kind, Artifact::Executable | Artifact::Shared)
             && ir.contains("!llvm.dbg.cu");
+        let unoptimized = matches!(profile, "dev" | "test");
+        let all_live =
+            debug_link && unoptimized && t.triple == HOST && kind == Artifact::Executable && {
+                let _phase = tep_frontend::profile::scope("globaldce_proof");
+                live::all_live(ir)
+            };
         if (debug_link || matches!(t.os, "windows" | "macos" | "wasi" | "unknown"))
-            && matches!(profile, "dev" | "test")
+            && unoptimized
+            && !all_live
         {
             let pruned = dir.path().join("live.bc");
-            execute(
+            run_tool(
+                "globaldce",
                 Command::new("opt")
                     .arg("-passes=globaldce")
                     .arg(&source)
@@ -254,7 +276,8 @@ impl Toolchain {
         .arg(&source)
         .arg("-o")
         .arg(if linking { &object } else { output });
-        execute(&mut cmd).with_context(|| format!("Clang cannot emit {}", t.triple))?;
+        run_tool("clang_codegen", &mut cmd)
+            .with_context(|| format!("Clang cannot emit {}", t.triple))?;
         if !linking {
             return Ok(());
         }
@@ -264,7 +287,7 @@ impl Toolchain {
             if let Some(runtime) = link.runtime {
                 ar.arg(runtime);
             }
-            return execute(&mut ar);
+            return run_tool("archive", &mut ar);
         }
         if t.os == "none" {
             let board = link.board.as_ref().context(
@@ -282,7 +305,8 @@ impl Toolchain {
                 }
                 cc
             };
-            execute(
+            run_tool(
+                "startup_object",
                 bare_clang()
                     .args(["-x", "assembler-with-cpp"])
                     .arg(board.startup)
@@ -308,7 +332,8 @@ impl Toolchain {
                 let linear = dir.path().join("linear.c");
                 for (src, name) in [(provider, "provider.o"), (linear.as_path(), "linear.o")] {
                     let obj = dir.path().join(name);
-                    execute(
+                    run_tool(
+                        "board_object",
                         bare_clang()
                             .args([
                                 "-DTEP_BOARD",
@@ -326,7 +351,7 @@ impl Toolchain {
                     ld.arg(obj);
                 }
             }
-            return execute(ld.arg("-o").arg(output));
+            return run_tool("link", ld.arg("-o").arg(output));
         }
         if t.arch == "wasm32" && kind == Artifact::Shared {
             bail!(
@@ -350,7 +375,8 @@ impl Toolchain {
         {
             let mut flag = std::ffi::OsString::from("/out:");
             flag.push(&binary);
-            execute(
+            run_tool(
+                "link",
                 Command::new("lld-link")
                     .args(["/dll", "/noentry", "/nodefaultlib"])
                     .arg(flag)
@@ -413,7 +439,7 @@ impl Toolchain {
         for lib in link.libraries {
             cmd.arg(format!("-l{lib}"));
         }
-        execute(cmd.arg("-o").arg(&binary)).with_context(|| {
+        run_tool("link", cmd.arg("-o").arg(&binary)).with_context(|| {
             format!(
                 "linking {} failed. Check --linker, --sysroot and target CRT/libraries",
                 t.triple

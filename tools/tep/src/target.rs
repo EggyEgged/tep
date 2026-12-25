@@ -178,7 +178,7 @@ pub fn manage(op: Operation) -> Result<i32> {
                 &Default::default(),
             )?;
             if t.os != "none" {
-                runtime(&driver)?;
+                driver.runtime(&dir.path().join("runtime.o"))?;
             }
             // Persist the discovered local selection so a later shell need not
             // repeat environment hints such as TEP_ZIG or WASI_SDK_PATH.
@@ -214,6 +214,7 @@ impl Common {
     }
 
     pub fn configure(&mut self) -> Result<()> {
+        let _phase = tep_frontend::profile::scope("target_configuration");
         let root = if self.file.is_none() {
             Some(package::discover(self.project.manifest_path.as_deref())?)
         } else {
@@ -287,15 +288,17 @@ impl Common {
             self.tools.sysroot.clone(),
         )
     }
-    pub fn identity(&self) -> String {
-        format!(
+    pub fn identity(&self) -> Identity {
+        let (fingerprint, native) = fingerprint(&self.driver());
+        let key = format!(
             "{} {:?} {:?} {:?} reproducible={}",
-            fingerprint(&self.driver()),
+            fingerprint,
             self.cfg,
             self.target_cpu,
             self.spec(),
             self.project.reproducible
-        )
+        );
+        Identity { key, native }
     }
 
     pub fn command(&self, path: &Path) -> Result<Command> {
@@ -339,13 +342,12 @@ impl Common {
                 kind,
                 Artifact::Executable | Artifact::Shared | Artifact::Static
             ) {
-            if driver.embedded() || driver.sysroot.is_some() {
-                let path = local.path().join("runtime.o");
-                driver.runtime(&path)?;
-                Some(path)
-            } else {
-                Some(runtime(&driver)?)
-            }
+            // The default host copies a precompiled runtime. An external SDK
+            // can select headers that the driver cannot enumerate, so keep
+            // its object private to this invocation.
+            let path = local.path().join("runtime.o");
+            driver.runtime(&path)?;
+            Some(path)
         } else {
             None
         };
@@ -375,9 +377,28 @@ impl Common {
     }
 }
 
-fn fingerprint(driver: &tep_llvm::Toolchain) -> String {
+#[path = "installation.rs"]
+mod installation;
+
+#[derive(Clone)]
+pub struct Identity {
+    pub key: String,
+    native: bool,
+}
+
+impl Identity {
+    /// A version string and driver contents can identify code generation,
+    /// but cannot enumerate an unknown installation's startup objects or CRT.
+    pub fn supports(&self, kind: Artifact) -> bool {
+        self.native || matches!(kind, Artifact::Object | Artifact::Assembly)
+    }
+}
+
+fn fingerprint(driver: &tep_llvm::Toolchain) -> (String, bool) {
+    let _phase = tep_frontend::profile::scope("toolchain_identity");
     let mut hash = blake3::Hasher::new();
     hash.update(format!("{driver:?}").as_bytes());
+    hash.update(env!("TEP_BUILD_ID").as_bytes());
     let clang = tep_llvm::clang();
     let path = driver
         .linker
@@ -398,19 +419,68 @@ fn fingerprint(driver: &tep_llvm::Toolchain) -> String {
             hash.update(format!("{} {:?}", meta.len(), meta.modified()).as_bytes());
         }
     }
-    for (name, source) in tep_llvm::RUNTIME {
-        hash.update(name.as_bytes());
-        hash.update(source);
+    // The build identity already covers the embedded standard library,
+    // compiler sources and every runtime source, including cross runtimes.
+    for key in [
+        "PATH",
+        "TEP_CLANG",
+        "LD_LIBRARY_PATH",
+        "LIBRARY_PATH",
+        "SDKROOT",
+        "TEP_ZIG",
+        "WASI_SDK_PATH",
+        "SOURCE_DATE_EPOCH",
+        "MACOSX_DEPLOYMENT_TARGET",
+    ] {
+        hash.update(key.as_bytes());
+        hash.update(&[0]);
+        if let Some(value) = env::var_os(key) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
     }
-    hash.finalize().to_hex().to_string()
-}
-
-fn runtime(driver: &tep_llvm::Toolchain) -> Result<PathBuf> {
-    let key = fingerprint(driver);
-    let object = cache::single_cache_dir()
-        .join(driver.target.triple)
-        .join("runtime")
-        .join(format!("{key}.o"));
-    artifact::publish(&object, &key, true, |path| driver.runtime(path))?;
-    Ok(object)
+    let files = include_str!(concat!(env!("OUT_DIR"), "/native.txt"));
+    let system = env!("TEP_SYSTEM_SNAPSHOT");
+    let snapshot = installation::system_snapshot(files);
+    if let Some(stamp) = &snapshot {
+        hash.update(stamp.as_bytes());
+    }
+    let native = snapshot.is_some_and(|id| id.to_hex().as_str() == system)
+        && env::var_os("TEP_CLANG").is_none()
+        && ["clang", "ld", "opt", "llvm-ar"].into_iter().all(|tool| {
+            tep_llvm::find(tool).is_some_and(|p| p == Path::new("/usr/bin").join(tool))
+        });
+    if native {
+        if driver.linker.is_some()
+            && let Some(tool) = &full
+            && let Ok(digest) = artifact::file_digest(tool)
+        {
+            hash.update(digest.as_bytes());
+        }
+        tep_frontend::profile::count("system_toolchain_hits", 1);
+        hash.update(system.as_bytes());
+    } else {
+        tep_frontend::profile::count("system_toolchain_misses", 1);
+        // No compatible native snapshot, e.g. a distributed binary. Preserve
+        // ordinary version discovery and include resolved driver contents.
+        if let Ok(version) = tep_llvm::clang().arg("--version").output() {
+            hash.update(&version.stdout);
+        }
+        for path in full
+            .iter()
+            .cloned()
+            .chain(
+                ["clang", "opt", "ld", "llvm-ar"]
+                    .into_iter()
+                    .filter_map(tep_llvm::find),
+            )
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            hash.update(path.as_os_str().as_encoded_bytes());
+            if let Ok(digest) = artifact::file_digest(&path) {
+                hash.update(digest.as_bytes());
+            }
+        }
+    }
+    (hash.finalize().to_hex().to_string(), native)
 }

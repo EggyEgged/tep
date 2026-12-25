@@ -19,7 +19,7 @@ pub enum Layer {
     Std,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub cfg: std::collections::BTreeSet<String>,
     pub layer: Layer,
@@ -93,7 +93,7 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Signature {
     pub args: Vec<Ty>,
     pub output: Ty,
@@ -106,9 +106,12 @@ pub struct Signature {
     pub result_life: Regions,
     pub params: Substitution,
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct World {
+    #[serde(skip)]
     pub config: Config,
+    #[serde(skip)]
+    pub(crate) prevalidated: bool,
     pub traits: crate::traits::Traits,
     pub items: BTreeMap<String, Item>,
     pub functions: BTreeMap<String, Signature>,
@@ -137,81 +140,43 @@ impl World {
         name.to_owned()
     }
     pub fn collect(mut module: Module, config: Config) -> DResult<Self> {
-        let mut world = Self {
-            config,
-            traits: Default::default(),
-            items: BTreeMap::new(),
-            functions: BTreeMap::new(),
-            intrinsics: BTreeMap::new(),
+        let _phase = tep_frontend::profile::scope("resolution");
+        let mut world = if let Some(mut base) = super::prelude::load(&module, &config) {
+            base.config = config;
+            base.prevalidated = true;
+            base.signatures_ready = false;
+            base.data_ready = false;
+            base
+        } else {
+            Self {
+                prevalidated: false,
+                config,
+                traits: Default::default(),
+                items: BTreeMap::new(),
+                functions: BTreeMap::new(),
+                intrinsics: BTreeMap::new(),
 
-            defs: BTreeMap::new(),
-            methods: BTreeMap::new(),
-            builtin_methods: Default::default(),
-            data_ready: false,
-            signatures_ready: false,
+                defs: BTreeMap::new(),
+                methods: BTreeMap::new(),
+                builtin_methods: Default::default(),
+                data_ready: false,
+                signatures_ready: false,
+            }
         };
         world.normalize_interfaces(&mut module)?;
         let mut tests = BTreeMap::new();
         let mut impls = vec![];
-        let prelude = tep_frontend::Source::new(
-            0,
-            "core/prelude.tep",
-            include_str!("../../../library/core/prelude.tep"),
-        );
-        let (prelude, errors) = tep_frontend::parser::frontend(&prelude);
-        assert!(errors.is_empty(), "invalid embedded prelude {errors:?}");
         // Earlier checkpoints allowed local factory traits named Default.
         // Don't attach any implicit implementations to a user declaration.
         let shadows_default = module
             .items
             .iter()
             .any(|candidate| candidate.name.kind == "Default" && world.config.enabled(candidate));
-        for item in prelude.items {
-            if item.name.kind == "Default" && shadows_default {
-                continue;
-            }
-            if world.config.layer == Layer::Core
-                && matches!(item.name.kind.as_str(), "Display" | "Debug")
-            {
-                continue;
-            }
-            world.items.insert(item.name.kind.clone(), item);
-        }
-        let core = tep_frontend::Source::new(
-            0,
-            "core/text.tep",
-            include_str!("../../../library/core/text.tep"),
-        );
-        let (core, errors) = tep_frontend::parser::frontend(&core);
-        assert!(
-            errors.is_empty(),
-            "invalid embedded core text module {errors:?}"
-        );
-        for mut item in core.items {
-            item.name.kind = format!("__core.{}", item.name.kind);
-            world.items.insert(item.name.kind.clone(), item);
-        }
-        if world.config.layer >= Layer::Alloc {
-            let src = tep_frontend::Source::new(
-                0,
-                "core/strings.tep",
-                include_str!("../../../library/core/strings.tep"),
-            );
-            let (strings, errors) = tep_frontend::parser::frontend(&src);
-            assert!(errors.is_empty(), "invalid core string methods {errors:?}");
-            for mut item in strings.items {
-                item.name.kind = format!("__core.{}", item.name.kind);
-                world.items.insert(item.name.kind.clone(), item);
-            }
-        }
-        let outcomes = tep_frontend::Source::new(
-            0,
-            "core/outcomes.tep",
-            include_str!("../../../library/core/outcomes.tep"),
-        );
-        let (outcomes, errors) = tep_frontend::parser::frontend(&outcomes);
-        assert!(errors.is_empty(), "invalid core outcomes {errors:?}");
-
+        let outcomes = if world.prevalidated {
+            None
+        } else {
+            Some(world.prelude_items(shadows_default))
+        };
         for item in module.items {
             if !world.config.enabled(&item) {
                 continue;
@@ -297,37 +262,16 @@ impl World {
         world.associated_constants(&mut impls)?;
         world.collect_data()?;
         world.data_ready = true;
-        let source = tep_frontend::Source::new(
-            0,
-            "core/scalar.tep",
-            include_str!("../../../library/core/scalar.tep"),
-        );
-        let (mut scalar, errors) = tep_frontend::parser::frontend(&source);
-        assert!(errors.is_empty(), "invalid scalar methods {errors:?}");
-        if shadows_default {
-            scalar.items.retain(|item| {
-                !matches!(&item.kind,
-                ItemKind::Impl { interface: Some(t), .. }
-                    if matches!(&t.kind, TypeKind::Path(p, _) if dotted(p) == "Default"))
-            });
+        if let Some(outcomes) = outcomes {
+            world.prelude_methods(shadows_default, outcomes)?;
         }
-        world.collect_methods(scalar.items, true)?;
-        if world.config.layer >= Layer::Alloc {
-            let source = tep_frontend::Source::new(
-                0,
-                "alloc/vec.tep",
-                include_str!("../../../library/alloc/vec.tep"),
-            );
-            let (vec_impls, errors) = tep_frontend::parser::frontend(&source);
-            assert!(errors.is_empty(), "invalid vector methods {errors:?}");
-            world.collect_methods(vec_impls.items, true)?;
-        }
-        world.collect_methods(outcomes.items, true)?;
-        world.builtin_methods.extend(world.methods.keys().cloned());
         world.collect_methods(impls, false)?;
         world.contracts()?;
         world.validate_records()?;
         for (name, item) in &world.items {
+            if world.prevalidated && world.functions.contains_key(name) {
+                continue;
+            }
             let signature = match &item.kind {
                 ItemKind::Function(f) => {
                     if item.attr("const").is_some()
@@ -436,6 +380,94 @@ impl World {
             }
         }
         Ok(world)
+    }
+    fn prelude_items(&mut self, shadows_default: bool) -> Module {
+        let _phase = tep_frontend::profile::scope("prelude_items");
+        let prelude = tep_frontend::Source::new(
+            0,
+            "core/prelude.tep",
+            include_str!("../../../library/core/prelude.tep"),
+        );
+        let (prelude, errors) = tep_frontend::parser::frontend(&prelude);
+        assert!(errors.is_empty(), "invalid embedded prelude {errors:?}");
+        for item in prelude.items {
+            if item.name.kind == "Default" && shadows_default {
+                continue;
+            }
+            if self.config.layer == Layer::Core
+                && matches!(item.name.kind.as_str(), "Display" | "Debug")
+            {
+                continue;
+            }
+            self.items.insert(item.name.kind.clone(), item);
+        }
+        let core = tep_frontend::Source::new(
+            0,
+            "core/text.tep",
+            include_str!("../../../library/core/text.tep"),
+        );
+        let (core, errors) = tep_frontend::parser::frontend(&core);
+        assert!(
+            errors.is_empty(),
+            "invalid embedded core text module {errors:?}"
+        );
+        for mut item in core.items {
+            item.name.kind = format!("__core.{}", item.name.kind);
+            self.items.insert(item.name.kind.clone(), item);
+        }
+        if self.config.layer >= Layer::Alloc {
+            let src = tep_frontend::Source::new(
+                0,
+                "core/strings.tep",
+                include_str!("../../../library/core/strings.tep"),
+            );
+            let (strings, errors) = tep_frontend::parser::frontend(&src);
+            assert!(errors.is_empty(), "invalid core string methods {errors:?}");
+            for mut item in strings.items {
+                item.name.kind = format!("__core.{}", item.name.kind);
+                self.items.insert(item.name.kind.clone(), item);
+            }
+        }
+        let outcomes = tep_frontend::Source::new(
+            0,
+            "core/outcomes.tep",
+            include_str!("../../../library/core/outcomes.tep"),
+        );
+        let (outcomes, errors) = tep_frontend::parser::frontend(&outcomes);
+        assert!(errors.is_empty(), "invalid core outcomes {errors:?}");
+
+        outcomes
+    }
+    fn prelude_methods(&mut self, shadows_default: bool, outcomes: Module) -> DResult<()> {
+        let _phase = tep_frontend::profile::scope("prelude_methods");
+        let source = tep_frontend::Source::new(
+            0,
+            "core/scalar.tep",
+            include_str!("../../../library/core/scalar.tep"),
+        );
+        let (mut scalar, errors) = tep_frontend::parser::frontend(&source);
+        assert!(errors.is_empty(), "invalid scalar methods {errors:?}");
+        if shadows_default {
+            scalar.items.retain(|item| {
+                !matches!(&item.kind,
+                ItemKind::Impl { interface: Some(t), .. }
+                    if matches!(&t.kind, TypeKind::Path(p, _) if dotted(p) == "Default"))
+            });
+        }
+        self.collect_methods(scalar.items, true)?;
+        if self.config.layer >= Layer::Alloc {
+            let source = tep_frontend::Source::new(
+                0,
+                "alloc/vec.tep",
+                include_str!("../../../library/alloc/vec.tep"),
+            );
+            let (vec_impls, errors) = tep_frontend::parser::frontend(&source);
+            assert!(errors.is_empty(), "invalid vector methods {errors:?}");
+            self.collect_methods(vec_impls.items, true)?;
+        }
+        self.collect_methods(outcomes.items, true)?;
+        self.builtin_methods.extend(self.methods.keys().cloned());
+        Ok(())
     }
     fn validate_platform(&self) -> DResult<()> {
         let mut symbols = std::collections::BTreeSet::new();

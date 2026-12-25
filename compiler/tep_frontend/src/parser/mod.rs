@@ -46,6 +46,7 @@ pub fn parse_recording(src: &mut Source, tokens: &[Token]) -> (Module, Vec<Diagn
 }
 
 fn parse_expanded(src: &Source, tokens: &[Token]) -> (Module, Vec<Diagnostic>) {
+    let _phase = crate::profile::scope("parse");
     let mut p = Parser {
         src,
         tokens: tokens

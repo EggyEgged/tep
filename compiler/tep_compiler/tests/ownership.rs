@@ -703,3 +703,91 @@ fn back_edge_keeps_the_later_use_as_a_witness() {
     );
     checked(&text.replace("n = 2", "n = 2\n        break")).unwrap();
 }
+
+#[test]
+fn whole_move_witness_precedes_joined_fields() {
+    let source = format!(
+        "{RECORD}struct Pair:
+    left: Value
+    right: Value
+fn selection(flag: bool):
+    var p = Pair(left=Value(n=1), right=Value(n=2))
+    if flag:
+        drop(p.left)
+    else:
+        drop(p)
+    print(p.left.n)
+"
+    );
+    let expected = source.find("drop(p)").unwrap() + "drop(".len();
+    let moved = reject("E0401", &source).labels[0].0;
+    assert_eq!(moved.start..moved.end, expected..expected + 1);
+    // Splitting the whole move leaves the other field uninitialized.
+    let repaired = source.replace("    print", "    p.left = Value(n=3)\n    print");
+    checked(&repaired).unwrap();
+    reject("E0401", &format!("{repaired}    print(p.right.n)"));
+}
+
+#[test]
+fn late_arriving_predecessor_rechecks_the_join() {
+    let program = function(
+        "let item = Value(n=1)\nif flag:\n    pass\nelse:\n    if item.n > 0:\n        drop(item)\nprint(item.n)",
+    );
+    reject("E0401", &program);
+    checked(&program.replace("drop(item)", "print(item.n)")).unwrap();
+}
+
+#[test]
+fn repeated_projected_uses_restore_the_next_witness() {
+    let source = "struct Views['a]:
+    x: &'a i32
+    y: &'a i32
+fn verify():
+    var x = 1
+    var y = 2
+    let v = Views(x=&x, y=&y)
+    print(*v.x)
+    x += 1
+    print(*v.y)
+    print(*v.x)
+";
+    let future = source.rfind("v.x").unwrap();
+    let conflict = reject("E0410", source);
+    assert!(
+        conflict
+            .labels
+            .iter()
+            .any(|(span, _)| span.start <= future && span.end > future)
+    );
+    checked(&source[..source.rfind("    print").unwrap()]).unwrap();
+}
+
+#[test]
+fn unreachable_predecessors_and_reachable_loops() {
+    use tep_compiler::{
+        borrowck,
+        mir::{BasicBlock, Term},
+    };
+    let mut db = Sources::default();
+    db.add(
+        "orphan.tep",
+        "fn main():\n    var n = 3\n    while n > 0:\n        n -= 1\n    print(n)\n",
+    );
+    let (m, errors) = frontend(&db[0]);
+    assert!(errors.is_empty());
+    let program = check(m, Config::default()).unwrap();
+    let mut body = program.functions["main"].clone();
+    // None of these predecessors can ever send a state. They must neither
+    // stall the entry nor cause an early release before a back edge arrives.
+    for to in 0..body.blocks.len() {
+        body.blocks.push(BasicBlock {
+            stmts: vec![],
+            term: Term::Goto(to),
+        });
+    }
+    borrowck::verify(&program.world, &body).unwrap();
+    let invalid = function(
+        "let x = Value(n=1)\nwhile flag:\n    if flag:\n        drop(x)\n        break\nprint(x.n)",
+    );
+    reject("E0401", &invalid);
+}

@@ -84,6 +84,7 @@ pub struct Platform {
 }
 
 fn manifest(root: &Path) -> Result<Manifest> {
+    let _phase = tep_frontend::profile::scope("manifest");
     let file = root.join("tep.toml");
     toml::from_str(&fs::read_to_string(&file)?)
         .with_context(|| format!("invalid {}", file.display()))
@@ -161,6 +162,7 @@ pub fn valid_name(name: &str) -> bool {
         && !matches!(name, "package" | "core" | "alloc" | "std")
 }
 pub(super) fn discover(manifest: Option<&Path>) -> Result<PathBuf> {
+    let _phase = tep_frontend::profile::scope("discovery");
     if let Some(file) = manifest {
         ensure!(
             file.file_name().is_some_and(|f| f == "tep.toml"),
@@ -194,6 +196,7 @@ fn relative(base: &Path, path: &Path) -> String {
 
 impl Graph {
     pub fn for_project(p: &Project, target: Option<Target>) -> Result<Self> {
+        let _phase = tep_frontend::profile::scope("dependency_graph");
         let root = discover(p.manifest_path.as_deref())?;
         let (graph, pending) = Self::prepare(root, p, None, target)?;
         if let Some(file) = pending {

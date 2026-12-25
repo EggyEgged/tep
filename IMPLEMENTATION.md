@@ -10,6 +10,84 @@ Use stable Rust with Cargo, rustfmt and Clippy. The initial host is x86-64 Linux
 Clang/LLVM 23 and a system C toolchain. Use `cargo test --workspace --locked` as the
 workspace test command. Keep new code formatted and add a regression test for each fix.
 
+## 0.9.0-dev.2 compiler work
+
+### Validation and metadata
+
+`compiler/tep_compiler/build.rs` compiles the same checking modules for the
+build host and runs the complete checker on the bundled standard prelude.
+The build script has no embedded snapshot. Cargo sets `tep_embedded` only
+for the consumer library. A build fails if the prelude emits diagnostics
+or generates standalone roots. Signatures, types, implementation indices
+and syntax ranges are encoded together. A second embedded byte slice
+contains the bodies. The data is private to one compiler build. Never
+deserialize world state supplied by a project or a cache directory.
+
+`prelude.rs` gates reuse by target, layer, configuration, declaration form
+and the names visible to the bundled source. Imports, new implementations,
+complex record fields, shadowing and other unsupported contexts take full
+collection. In particular, deferred array lengths and callback types can
+observe incompletely resolved nominal types. Keep the original placeholder
+order for those fields. The resolver always validates user declarations,
+including unused public functions. Concrete helper calls follow the typed
+call graph. A requested body is decoded once via a shared lazy cell, then
+checked under the caller's active world. Generic instances are still checked
+under concrete substitutions. Changes to bundled sources rebuild metadata.
+
+The frontend shares immutable function blocks with `Arc` and uses copy-on-write
+for source remapping. Token spelling and UTF-8 byte offsets remain available.
+Trait and method posting lists contain implementation indices in registration
+order. The specialization queue skips bodies without instances only when
+there is no generic destructor to discover through their local types.
+
+### Body checks and sessions
+
+`check_with_workers` finishes declaration collection before distributing
+independent bodies. Workers claim four jobs at a time from an atomic counter,
+share a read-only world and return private vectors. Sorting by canonical name
+restores the serial map order before warnings, errors and generated functions
+are published. A failed helper launch leaves work available to the caller.
+Wasm, fewer than 32 jobs and nested workspace workers use one thread. The
+automatic limit is four, capped at one worker per 16 jobs rounded up and by
+available parallelism. The CLI accepts `TEP_THREADS` for standalone checks,
+with a manual cap of 16. Zero or an invalid value selects automatic scheduling.
+
+`CheckSession` retains one successful resolution snapshot and body results
+before specialization. A query key is the canonical function name within
+an exactly matching configuration and expanded declaration sequence. The
+sequence includes header spans, types, bounds, defaults, attributes,
+constants, generic and async bodies and implementation items. Ordinary
+body syntax and the closing byte are replaced on reuse. Bodies themselves
+must compare equal, including expression spans, to reuse their checked MIR,
+lifted functions and diagnostics. This also reuses the verified ownership
+and cleanup results. A failed request cannot publish partial results.
+Specialization, async lowering and final capability checks run again.
+
+The cache is private to an interactive checking thread. Inputs above 8,192
+items or 2 MiB of aggregate item spans bypass it. Retained bodies have fewer
+than 8,192 locals each, with an aggregate cutoff of 65,536 locals. These limits
+govern admission. Total world size can still vary. The editor still
+reparses changed documents and publishes versioned diagnostics synchronously.
+The REPL avoids trying to print bindings. It still replays the checked scope,
+hiding prior output and committing a candidate only after successful execution.
+
+### Native cache and code generation
+
+Read [the native cache invariants](benchmarks/v09/dev2/backend.md) before
+changing a fingerprint. Cache reads verify the receipt over the exact bytes
+decoded, the compiler and native identity, the dependency graph, file digests,
+both positive and negative path probes and the output and header receipts.
+A proven trivia edit can preserve the artifact only if token boundaries,
+source positions and diagnostic behavior remain compatible. Other changes
+must re-enter the frontend. The Unix publication lock covers the final
+validation and replacement. Incomplete publication fails closed.
+
+[The LLVM experiment](benchmarks/v09/dev2/dce.md) documents the restricted
+reachability proof for Linux host development and test executables. Keep
+the normal pruning path for dead code, unsupported IR and other platforms.
+The [profiling protocol](benchmarks/v09/dev2/README.md) explains how to
+instrument the driver without adding clocks to a normal release build.
+
 ## 0.9.0-dev.1 performance work
 
 The development compiler keeps edition 1, checked arithmetic and the existing

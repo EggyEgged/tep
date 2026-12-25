@@ -33,12 +33,19 @@ impl Token {
     }
 }
 
-pub const KEYWORDS: &[&str] = &[
+// One list for completion and for the compiler-generated string dispatch.
+macro_rules! keywords {
+    ($($word:literal),+ $(,)?) => {
+        pub const KEYWORDS: &[&str] = &[$($word),+];
+        fn keyword(s: &str) -> bool { matches!(s, $($word)|+) }
+    }
+}
+keywords!(
     "and", "as", "async", "await", "break", "case", "const", "continue", "dyn", "elif", "else",
     "enum", "extern", "false", "fn", "for", "if", "impl", "import", "in", "let", "match", "move",
     "mut", "or", "not", "pass", "pub", "return", "self", "struct", "test", "trait", "true", "type",
     "unsafe", "var", "while",
-];
+);
 
 pub fn name_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_'
@@ -51,15 +58,17 @@ pub fn valid_name(s: &str) -> bool {
         && s.bytes().all(name_part)
         && !s.starts_with("__")
         && s != "_"
-        && !KEYWORDS.contains(&s)
+        && !keyword(s)
 }
 
 pub fn lex(src: &Source) -> (Vec<Token>, Vec<Diagnostic>) {
+    let _phase = crate::profile::scope("lex");
+    crate::profile::count("source_bytes", src.text.len() as u64);
     Lexer {
         src,
         bytes: src.text.as_bytes(),
         i: 0,
-        tokens: vec![],
+        tokens: Vec::with_capacity((src.text.len() / 4).min(16_384)),
         errors: vec![],
         indents: vec![0],
         groups: vec![],
@@ -211,7 +220,7 @@ impl Lexer<'_> {
                         self.error(t, "names starting with '__' are reserved")
                     }
                     self.emit(
-                        if KEYWORDS.contains(&word) {
+                        if keyword(word) {
                             Kind::Keyword
                         } else {
                             Kind::Name
@@ -240,6 +249,7 @@ impl Lexer<'_> {
             self.emit(Kind::Dedent, self.i)
         }
         self.emit(Kind::Eof, self.i);
+        crate::profile::count("tokens", self.tokens.len() as u64);
         (self.tokens, self.errors)
     }
     fn layout(&mut self, n: usize) {
@@ -274,12 +284,18 @@ impl Lexer<'_> {
     fn symbol(&mut self) {
         let t = self.i;
         let c = self.byte();
-        const MULTI: &[&str] = &[
-            "<<=", ">>=", "..=", "..", "->", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=",
-            "/=", "%=", "&=", "|=", "^=",
-        ];
-        if let Some(op) = MULTI.iter().find(|op| self.rest().starts_with(**op)) {
-            self.i += op.len();
+        // Longest match, before single-character group bookkeeping.
+        let width = match (c, self.peek(1)) {
+            (b'<', b'<') | (b'>', b'>') | (b'.', b'.') => 2 + usize::from(self.peek(2) == b'='),
+            (b'-', b'>')
+            | (
+                b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^',
+                b'=',
+            ) => 2,
+            _ => 0,
+        };
+        if width > 0 {
+            self.i += width;
         } else if b"()[]{},:;.@?=+-*/%&|^~!<>".contains(&c) {
             self.i += 1;
             match c {

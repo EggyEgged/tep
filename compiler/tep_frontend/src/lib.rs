@@ -8,3 +8,4 @@ pub use lexer::{Kind, Token, lex};
 pub use parser::parse;
 pub use source::*;
 pub mod format;
+pub mod profile;

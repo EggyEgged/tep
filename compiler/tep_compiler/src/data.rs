@@ -7,21 +7,21 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use tep_frontend::{DResult, Diagnostic, Span, ast::*};
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Member {
     pub name: String,
     pub ty: Ty,
     pub span: Span,
     pub public: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Arm {
     pub discriminant: u128,
     pub name: String,
     pub fields: Vec<Ty>,
     pub span: Span,
 }
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Definition {
     pub storage: RecordStorage,
     pub params: Vec<String>,
@@ -34,7 +34,7 @@ pub struct Definition {
 }
 /// Non-default record storage. Bitfields occupy a single unsigned word and
 /// store (low bit, width) for each member in source order.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct RecordStorage {
     pub union: bool,
     pub packed: bool,
@@ -177,10 +177,14 @@ pub fn type_params(item: &Item) -> DResult<Vec<String>> {
 
 impl World {
     pub(crate) fn collect_data(&mut self) -> DResult<()> {
+        let mut pending = Vec::new();
         for (name, item) in &self.items {
-            if !matches!(item.kind, ItemKind::Struct(_) | ItemKind::Enum(_)) {
+            if self.defs.contains_key(name)
+                || !matches!(item.kind, ItemKind::Struct(_) | ItemKind::Enum(_))
+            {
                 continue;
             }
+            pending.push(name.clone());
             let params = type_params(item)?;
             if item.params.iter().any(|g| !g.bounds.is_empty()) {
                 return Err(Diagnostic::unsupported(
@@ -204,7 +208,9 @@ impl World {
         }
         // An array length can query the layout of a later declaration.
         // Never use an empty descriptor as that declaration's actual layout.
-        let mut pending = self.defs.keys().cloned().collect::<Vec<_>>();
+        if pending.is_empty() {
+            return Ok(());
+        }
         for round in 0..48 {
             let mut deferred = Vec::new();
             let mut reason = None;

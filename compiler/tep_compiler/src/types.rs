@@ -1,7 +1,9 @@
 use std::fmt::{self, Display};
 use tep_frontend::{DResult, Diagnostic, Span};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd,
+)]
 pub struct Int {
     pub signed: bool,
     /// A zero width denotes a pointer-sized integer.
@@ -83,14 +85,18 @@ impl Display for Int {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd,
+)]
 pub enum AccessMode {
     Shared,
     Exclusive,
     Consume,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd,
+)]
 pub struct Environment {
     pub symbol: String,
     pub signature: Ty,
@@ -108,7 +114,9 @@ impl Environment {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd,
+)]
 pub struct FutureInfo {
     pub symbol: String,
     pub output: Ty,
@@ -116,7 +124,9 @@ pub struct FutureInfo {
     pub static_: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd,
+)]
 pub enum Ty {
     Unit,
     Never,

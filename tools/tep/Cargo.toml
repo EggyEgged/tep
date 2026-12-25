@@ -23,3 +23,9 @@ toml_edit = "0.25"
 getrandom = "0.4"
 rustyline = { version = "17", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[features]
+profile = ["tep_frontend/profile"]
+
+[build-dependencies]
+blake3 = "1"

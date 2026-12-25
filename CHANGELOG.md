@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### 0.9.0-dev.2 · compiler and incremental builds
+
+- Moved validation of the standard prelude into the toolchain build for
+  compatible programs. The compiler loads individual helper bodies on demand.
+- Reduced lexer allocation and syntax copying. Indexed trait and method
+  candidates and reduced traversal during generic specialization.
+- Changed ownership propagation, liveness storage and destructor cleanup
+  while preserving move diagnostics and witness order.
+- Added bounded per-session reuse of successful function checks and
+  deterministic parallel body checking. `TEP_THREADS` controls the worker limit.
+- Added import probes, conservative comment reuse, toolchain identity checks
+  and coordinated artifact publication. Unverified native environments
+  rebuild linked products. Opaque cross SDKs rebuild their runtime objects.
+- Avoided an empty LLVM pruning pass for proven live Linux debug executables.
+  The normal release pipeline still uses Clang at O3.
+- Added opt-in timing, an [independent compiler comparison](benchmarks/v09/dev2/README.md)
+  and an [offline dashboard](benchmarks/v09/reports/linux-x64-dev2/index.html).
+
 ### 0.9.0-dev.1 · performance baselines
 
 - Limited ownership searches to paths with the same local and reused

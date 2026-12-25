@@ -430,6 +430,7 @@ pub(super) fn expand(
     src: &Source,
     tokens: &[Token],
 ) -> DResult<(Vec<Token>, MacroScope, Vec<MacroOrigin>)> {
+    let _phase = crate::profile::scope("macro_expansion");
     let mut p = Parser {
         src,
         tokens: tokens

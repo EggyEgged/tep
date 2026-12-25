@@ -358,7 +358,7 @@ impl Parser<'_> {
                 self.nl()?;
                 None
             } else {
-                Some(self.block()?)
+                Some(self.block()?.into())
             };
             ItemKind::Function(Function {
                 defaults,

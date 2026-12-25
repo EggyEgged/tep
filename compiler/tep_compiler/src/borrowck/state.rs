@@ -78,8 +78,11 @@ pub(super) type Origins = BTreeSet<Origin>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct State {
-    pub missing: BTreeMap<Place, Span>,
-    pub origins: Vec<Origins>,
+    // Every non-argument starts missing. Direct whole-local access is the
+    // common case, but a join can also retain missing fields of that root.
+    missing: Vec<Option<Span>>,
+    fields: BTreeMap<Place, Span>,
+    origins: Vec<Origins>,
     pub reserved: BTreeSet<Place>,
 }
 fn expand_region_path(
@@ -201,22 +204,26 @@ fn ty_at_region_path(world: &World, root: &Ty, path: &[usize]) -> Option<Ty> {
 // Place orders by base first, then projection. A local is a valid vector
 // index, so base + 1 is representable, even for the final local. Restricting
 // searches to this interval preserves the first diagnostic witness.
-pub(super) fn local_places(base: Local) -> std::ops::Range<Place> {
+fn local_places(base: Local) -> std::ops::Range<Place> {
     Place::new(base)..Place::new(base + 1)
 }
 
 impl State {
     pub fn new(world: &World, body: &Body, sig: &crate::resolve::Signature) -> Self {
         let mut state = Self {
-            missing: BTreeMap::new(),
-            origins: vec![Origins::new(); body.locals.len()],
+            missing: body
+                .locals
+                .iter()
+                .enumerate()
+                .map(|(id, local)| (id >= body.args).then_some(local.span))
+                .collect(),
+            fields: BTreeMap::new(),
+            origins: Vec::new(),
             reserved: BTreeSet::new(),
         };
 
-        for (id, local) in body.locals.iter().enumerate() {
-            if id >= body.args {
-                state.missing.insert(Place::new(id), local.span);
-            } else if world.has_ref(&local.ty) {
+        for (id, local) in body.locals.iter().take(body.args).enumerate() {
+            if world.has_ref(&local.ty) {
                 let inputs = &sig.inputs[id];
                 for (path, life) in inputs {
                     // Even a static exclusive argument has its own loan
@@ -240,7 +247,7 @@ impl State {
                                 let mut origin = Origin::new(root.clone(), mutable, id, local.span);
                                 origin.stored = leaf_path.clone();
                                 origin.target.path = leaf_path;
-                                state.origins[id].insert(origin);
+                                state.origins_mut(id).insert(origin);
                             }
                             continue;
                         }
@@ -249,20 +256,50 @@ impl State {
                     let mut origin = Origin::new(root, mutable, id, local.span);
                     origin.stored = path.clone();
                     origin.target.path = path.clone();
-                    state.origins[id].insert(origin);
+                    state.origins_mut(id).insert(origin);
                 }
             }
         }
         state
     }
+    // Trailing empty slots are implicit. Reference-free paths never allocate
+    // or copy an origins table, even at branches and loop joins.
+    pub fn origins(&self, id: Local) -> &Origins {
+        static EMPTY: Origins = Origins::new();
+        self.origins.get(id).unwrap_or(&EMPTY)
+    }
+
+    pub fn origins_mut(&mut self, id: Local) -> &mut Origins {
+        if id >= self.origins.len() {
+            self.origins.resize_with(id + 1, Origins::new);
+        }
+        &mut self.origins[id]
+    }
+
+    pub fn set_origins(&mut self, id: Local, origins: Origins) {
+        if !origins.is_empty() || id < self.origins.len() {
+            *self.origins_mut(id) = origins;
+        }
+    }
+
     /// A future read through &container can observe a reference stored in the
     /// container even when its binding has no remaining direct uses. Follow the
     /// loan graph transitively. The visited set also handles loop back-edges.
-    pub fn reachable_loans(&self, live: &Live) -> Live {
+    pub fn reachable_loans<'a>(&self, live: &'a Live) -> std::borrow::Cow<'a, Live> {
+        // The common case is already closed. A slot must have an origin
+        // *before* the instruction, even if that instruction later adds one.
+        if live.keys().all(|(id, _)| {
+            let origins = self.origins(*id);
+            !origins.is_empty() && origins.iter().all(|origin| {
+                !matches!(origin.target.root, Root::Owner(owner) if !self.origins(owner).is_empty())
+            })
+        }) {
+            return std::borrow::Cow::Borrowed(live);
+        }
         let mut seen = Live::new();
         let mut todo: Vec<_> = live
             .iter()
-            .filter(|((id, _), _)| !self.origins[*id].is_empty())
+            .filter(|((id, _), _)| !self.origins(*id).is_empty())
             .map(|(key, &span)| (key.clone(), span))
             .collect();
         while let Some((key, span)) = todo.pop() {
@@ -270,30 +307,40 @@ impl State {
                 continue;
             }
             let (id, path) = &key;
-            for origin in &self.origins[*id] {
+            for origin in self.origins(*id) {
                 if !related(path, &origin.stored) {
                     continue;
                 }
                 if let Root::Owner(owner) = origin.target.root
-                    && !self.origins[owner].is_empty()
+                    && !self.origins(owner).is_empty()
                 {
                     todo.push(((owner, vec![]), span));
                 }
             }
             seen.insert(key, span);
         }
-        seen
+        std::borrow::Cow::Owned(seen)
     }
 
     pub fn merge(&mut self, other: &Self) -> bool {
         let mut changed = false;
-        for (p, &span) in &other.missing {
-            if !self.missing.contains_key(p) {
-                self.missing.insert(p.clone(), span);
+        for (out, more) in self.missing.iter_mut().zip(&other.missing) {
+            if out.is_none() && more.is_some() {
+                *out = *more;
                 changed = true
             }
         }
-        for (out, more) in self.origins.iter_mut().zip(&other.origins) {
+        for (p, &span) in &other.fields {
+            if !self.fields.contains_key(p) {
+                self.fields.insert(p.clone(), span);
+                changed = true
+            }
+        }
+        for (id, more) in other.origins.iter().enumerate() {
+            if more.is_empty() {
+                continue;
+            }
+            let out = self.origins_mut(id);
             let size = out.len();
             out.extend(more.iter().cloned());
             changed |= size != out.len();
@@ -302,11 +349,36 @@ impl State {
         self.reserved.extend(other.reserved.iter().cloned());
         changed || size != self.reserved.len()
     }
+    pub fn mark_missing(&mut self, p: &Place, span: Span) {
+        if p.path.is_empty() {
+            self.missing[p.base] = Some(span);
+        } else {
+            self.fields.insert(p.clone(), span);
+        }
+    }
+
+    // A missing root precedes every descendant in Place order and matches
+    // both whole/partial overlap and prefix tests.
+    pub fn first_missing(&self, id: Local, test: impl Fn(&Place) -> bool) -> Option<Span> {
+        self.missing[id].or_else(|| {
+            if self.fields.is_empty() {
+                return None;
+            }
+            self.fields
+                .range(local_places(id))
+                .find(|(p, _)| test(p))
+                .map(|(_, &span)| span)
+        })
+    }
+
     pub fn mark_init(&mut self, world: &World, body: &Body, p: &Place) {
         if p.path.is_empty() {
-            self.missing
-                .extract_if(local_places(p.base), |_, _| true)
-                .for_each(drop);
+            self.missing[p.base] = None;
+            if !self.fields.is_empty() {
+                self.fields
+                    .extract_if(local_places(p.base), |_, _| true)
+                    .for_each(drop);
+            }
             return;
         }
         if !p.path.iter().all(|x| matches!(x, Projection::Field(_))) {
@@ -315,16 +387,21 @@ impl State {
         // Split missing parents into sibling paths before initializing just one field.
         let mut parent = Place::new(p.base);
         for proj in &p.path {
-            if let Some(span) = self.missing.remove(&parent) {
+            let moved = if parent.path.is_empty() {
+                self.missing[p.base].take()
+            } else {
+                self.fields.remove(&parent)
+            };
+            if let Some(span) = moved {
                 let count = world.fields(&world.place_ty(body, &parent)).len();
                 for index in 0..count {
-                    self.missing
+                    self.fields
                         .insert(parent.clone().project(Projection::Field(index)), span);
                 }
             }
             parent.path.push(proj.clone());
         }
-        self.missing
+        self.fields
             .extract_if(local_places(p.base), |other, _| prefix(p, other))
             .for_each(drop);
     }

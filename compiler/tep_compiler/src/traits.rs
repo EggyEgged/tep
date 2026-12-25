@@ -3,7 +3,7 @@ use crate::{World, data::parameter_key, types::*};
 use std::collections::{BTreeMap, BTreeSet};
 use tep_frontend::{DResult, Diagnostic, Span, ast::*};
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct ImplDef {
     pub id: usize,
     pub trait_name: Option<String>,
@@ -14,12 +14,15 @@ pub struct ImplDef {
     pub span: Span,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 pub struct Traits {
     pub(crate) drop_instances: BTreeMap<Ty, String>,
     pub callables: BTreeMap<String, (String, Ty)>,
     pub implementations: BTreeMap<(String, String), Span>,
     pub impls: Vec<ImplDef>,
+    // Posting lists keep insertion order for coherent lookup and ambiguity notes.
+    by_trait: BTreeMap<String, Vec<usize>>,
+    by_method: BTreeMap<String, Vec<usize>>,
     pub bounds: BTreeMap<String, BTreeSet<String>>,
     pub projections: BTreeMap<String, Substitution>,
     pub projection_by_trait: BTreeMap<(String, String), Substitution>,
@@ -27,6 +30,35 @@ pub struct Traits {
     pub associated: BTreeMap<(String, String), Substitution>,
     pub methods: BTreeMap<(String, String), BTreeMap<String, String>>,
     pub requirements: BTreeMap<(String, String), Vec<Generic>>,
+}
+
+impl Traits {
+    fn register(&mut self, imp: ImplDef) {
+        debug_assert_eq!(imp.id, self.impls.len());
+        if let Some(name) = &imp.trait_name {
+            self.by_trait.entry(name.clone()).or_default().push(imp.id);
+        }
+        for name in imp.methods.keys() {
+            self.by_method.entry(name.clone()).or_default().push(imp.id);
+        }
+        self.impls.push(imp);
+    }
+
+    fn candidates(&self, name: &str) -> impl Iterator<Item = &ImplDef> {
+        self.by_method
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.impls[i])
+    }
+
+    fn implementations(&self, name: &str) -> impl Iterator<Item = &ImplDef> {
+        self.by_trait
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.impls[i])
+    }
 }
 
 fn impl_type_params(generics: &[Generic]) -> BTreeSet<String> {
@@ -328,10 +360,8 @@ impl World {
         target: &Ty,
         span: Span,
     ) -> DResult<()> {
-        for old in &self.traits.impls {
-            if old.trait_name.as_deref() == Some(trait_name)
-                && unify_impl_targets(&old.target, &old.params, target, params)
-            {
+        for old in self.traits.implementations(trait_name) {
+            if unify_impl_targets(&old.target, &old.params, target, params) {
                 return Err(Diagnostic::new(
                     "E0502",
                     span,
@@ -423,7 +453,7 @@ impl World {
             self.methods.insert(key.clone(), ty.clone());
             self.items.insert(key, method);
         }
-        self.traits.impls.push(ImplDef {
+        self.traits.register(ImplDef {
             id: impl_id,
             trait_name: None,
             params: generics.to_vec(),
@@ -670,7 +700,7 @@ impl World {
         if let Some(m) = supplied.values().next() {
             return Err(Diagnostic::new("E0501", m.span, "trait has no such member"));
         }
-        self.traits.impls.push(ImplDef {
+        self.traits.register(ImplDef {
             id: impl_id,
             trait_name: Some(name),
             params: generics.to_vec(),
@@ -710,18 +740,35 @@ impl World {
         Ok(())
     }
     pub(crate) fn contracts(&mut self) -> DResult<()> {
-        for (key, item) in self.items.clone() {
-            if let ItemKind::Trait(_) = item.kind {
+        // add_bound installs abstract methods. Snapshot just the original
+        // obligations, never a copy of every function body in the program.
+        let obligations: Vec<_> = self
+            .items
+            .iter()
+            .filter_map(|(key, item)| {
+                let interface = matches!(item.kind, ItemKind::Trait(_));
+                if interface && !self.prevalidated
+                    || matches!(item.kind, ItemKind::Function(_))
+                        && !self.functions.contains_key(key)
+                        && item.params.iter().any(|g| !g.bounds.is_empty())
+                {
+                    Some((key.clone(), interface, item.span, item.params.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (key, interface, span, generics) in obligations {
+            if interface {
                 self.add_bound(
                     &format!("__trait_{key}"),
                     &key,
-                    item.span,
+                    span,
                     true,
                     Substitution::new(),
                 )?;
-            } else if matches!(item.kind, ItemKind::Function(_)) {
-                let params: Substitution = item
-                    .params
+            } else {
+                let params: Substitution = generics
                     .iter()
                     .filter(|g| !g.name.kind.starts_with('\''))
                     .map(|g| {
@@ -731,7 +778,7 @@ impl World {
                         )
                     })
                     .collect();
-                for param in item.params {
+                for param in generics {
                     if param.name.kind.starts_with('\'') {
                         continue;
                     }
@@ -1065,13 +1112,11 @@ impl World {
         trait_name: &str,
         depth: usize,
     ) -> Option<(&ImplDef, Substitution)> {
+        let _phase = tep_frontend::profile::scope("trait_lookup");
         if depth == 0 {
             return None;
         }
-        for imp in &self.traits.impls {
-            if imp.trait_name.as_deref() != Some(trait_name) {
-                continue;
-            }
+        for imp in self.traits.implementations(trait_name) {
             let Some(subs) = match_impl_target(&imp.target, ty, &imp.params) else {
                 continue;
             };
@@ -1088,6 +1133,7 @@ impl World {
         explicit: Option<&str>,
         span: Span,
     ) -> DResult<Option<String>> {
+        let _phase = tep_frontend::profile::scope("method_lookup");
         if let Ty::Param(p) = ty {
             if let Some(tr) = explicit {
                 if let Some(k) = self
@@ -1115,7 +1161,7 @@ impl World {
                     candidates.push((tr.clone(), k.clone(), self.items[k].span));
                 }
             }
-            for imp in &self.traits.impls {
+            for imp in self.traits.candidates(method) {
                 let Some(tr) = &imp.trait_name else {
                     continue;
                 };
@@ -1160,7 +1206,7 @@ impl World {
         // Inherent impls take precedence over trait impls when unambiguous.
         let mut inherent: Vec<(&ImplDef, String)> = vec![];
         let mut failed_bound: Option<(&ImplDef, Option<String>)> = None;
-        for imp in &self.traits.impls {
+        for imp in self.traits.candidates(method) {
             if imp.trait_name.is_some() {
                 continue;
             }
@@ -1192,7 +1238,7 @@ impl World {
             return Ok(Some(k));
         }
         let mut trait_hits: Vec<(&str, String, Span)> = vec![];
-        for imp in &self.traits.impls {
+        for imp in self.traits.candidates(method) {
             let Some(tr) = imp.trait_name.as_deref() else {
                 continue;
             };

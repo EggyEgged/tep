@@ -52,6 +52,7 @@ fn send(output: &mut impl Write, payload: Value) -> Result<()> {
 }
 
 pub fn serve() -> Result<i32> {
+    interactive::enable();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut documents = BTreeMap::<String, Document>::new();

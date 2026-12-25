@@ -3,6 +3,7 @@ mod cache;
 mod debugger;
 mod doc;
 mod harness;
+mod interactive;
 mod lsp;
 mod modules;
 mod package;
@@ -342,15 +343,30 @@ impl Common {
     }
 }
 fn main() {
-    let code = match toolchain::forward()
-        .and_then(|status| status.map_or_else(|| execute(Cli::parse().command), Ok))
-    {
+    let main = tep_frontend::profile::scope("main");
+    let code = match {
+        let _phase = tep_frontend::profile::scope("startup");
+        toolchain::forward()
+    }
+    .and_then(|status| {
+        status.map_or_else(
+            || {
+                execute({
+                    let _phase = tep_frontend::profile::scope("arguments");
+                    Cli::parse().command
+                })
+            },
+            Ok,
+        )
+    }) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
             3
         }
     };
+    drop(main);
+    tep_frontend::profile::finish();
     std::process::exit(code)
 }
 impl Action {
@@ -381,6 +397,7 @@ impl Action {
 
 fn execute(mut action: Action) -> Result<i32> {
     if matches!(action, Action::Watch(_) | Action::Test { watch: true, .. }) {
+        interactive::enable();
         return workflow::watch(action);
     }
     if let Action::Test { common, .. } = &mut action {
@@ -438,7 +455,10 @@ fn execute(mut action: Action) -> Result<i32> {
                         handles.push(
                             std::thread::Builder::new()
                                 .stack_size(16 * 1024 * 1024)
-                                .spawn_scoped(scope, move || execute_one(task))?,
+                                .spawn_scoped(scope, move || {
+                                    interactive::workspace_worker();
+                                    execute_one(task)
+                                })?,
                         );
                     }
                     for job in handles {
@@ -758,6 +778,7 @@ struct BuildPlan<'a> {
 }
 impl BuildPlan<'_> {
     fn process(self, file: &Path) -> Result<i32> {
+        let _phase = tep_frontend::profile::scope("target_build");
         let Self {
             common,
             graph,
@@ -861,7 +882,8 @@ impl BuildPlan<'_> {
             )
             && !(matches!(planned_emit, Some(Emit::Ir | Emit::Header))
                 && output.is_none()
-                && out_dir.is_none());
+                && out_dir.is_none())
+            && artifact::can_reuse(common, planned_kind);
         let cache_key = if cache_eligible
             && let Some(p) = planned_path.as_deref()
             && p != file
@@ -953,7 +975,7 @@ impl BuildPlan<'_> {
         let emit = planned_emit;
         let module = unit.module;
         let check_config = config.clone();
-        let mut program = match check(module, config) {
+        let mut program = match interactive::check(module, config) {
             Ok(program) => program,
             Err(errors) => {
                 for e in &errors {
@@ -994,6 +1016,8 @@ impl BuildPlan<'_> {
             bail!("freestanding images cannot request hosted libraries via @link");
         }
         if check_only {
+            let _phase = tep_frontend::profile::scope("program_drop");
+            drop((program, db));
             return Ok(0);
         }
         if emit == Some(Emit::Typed) {
@@ -1100,11 +1124,11 @@ impl BuildPlan<'_> {
             }
         }
         let graph_inputs = graph.map(|g| format!("{:?}", g.nodes)).unwrap_or_default();
+        let identity = cache_key
+            .as_ref()
+            .map_or_else(|| common.identity(), |ck| ck.identity.clone());
         let key = artifact::key(
-            &format!(
-                "{ir} {libs:?} {hosted} {graph_inputs} {}",
-                common.identity()
-            ),
+            &format!("{ir} {libs:?} {hosted} {graph_inputs} {}", identity.key),
             common.profile(),
             emit,
         )?;
@@ -1112,6 +1136,8 @@ impl BuildPlan<'_> {
         // we can fingerprint that resolution, always relink external libraries.
         // Linker scripts can include other scripts. Always relink board images.
         let reuse = board.is_none()
+            && identity.supports(kind)
+            && artifact::can_reuse(common, kind)
             && common.tools.sysroot.is_none()
             && (libs.is_empty() || !matches!(kind, Artifact::Executable | Artifact::Shared));
         let fresh = artifact::publish(&path, &key, reuse, |temp| {
@@ -1159,6 +1185,8 @@ impl BuildPlan<'_> {
                 &db,
                 &check_config,
                 &program.warnings,
+                &unit.probes,
+                &unit.layouts,
             )?;
         }
         if common.verbose {

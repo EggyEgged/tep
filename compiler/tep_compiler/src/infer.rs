@@ -43,6 +43,7 @@ impl Inference {
         t == &Ty::Var(id) || t.children().iter().any(|x| Self::occurs(id, x))
     }
     pub fn unify(&mut self, expected: &Ty, actual: &Ty, span: Span) -> DResult<()> {
+        let _phase = tep_frontend::profile::scope("unify");
         let a = self.resolve(expected);
         let b = self.resolve(actual);
         if a == b {
@@ -102,6 +103,7 @@ impl Inference {
         }
     }
     pub fn finish(&mut self) -> DResult<()> {
+        let _phase = tep_frontend::profile::scope("inference_finish");
         for (class, binding, span) in &mut self.vars {
             if binding.is_none() {
                 *binding = Some(match class {

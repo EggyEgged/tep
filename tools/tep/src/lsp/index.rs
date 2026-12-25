@@ -153,7 +153,7 @@ impl CheckedUnit {
         let library_files = unit.config.library_files.clone();
         let items = unit.module.items.clone();
         let program = if errors.is_empty() {
-            match check(unit.module, unit.config) {
+            match interactive::check(unit.module, unit.config) {
                 Ok(p) => {
                     errors = p.warnings.clone();
                     Some(p)

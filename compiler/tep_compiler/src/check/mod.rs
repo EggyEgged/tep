@@ -22,7 +22,10 @@ mod outcome;
 mod parallel;
 mod pattern;
 mod place;
+mod queries;
+mod schedule;
 mod specialize;
+pub use queries::CheckSession;
 mod sync;
 mod systems;
 mod thread;
@@ -34,51 +37,85 @@ use tep_frontend::{
 };
 
 pub fn check(module: Module, config: Config) -> Result<Program, Vec<Diagnostic>> {
-    let mut world = World::collect(module, config).map_err(|e| vec![e])?;
+    check_with_workers(module, config, 0)
+}
+
+/// Zero selects the automatic limit. One keeps all checks on the caller.
+pub fn check_with_workers(
+    module: Module,
+    config: Config,
+    workers: usize,
+) -> Result<Program, Vec<Diagnostic>> {
+    let _phase = tep_frontend::profile::scope("semantic");
+    let world = World::collect(module, config).map_err(|e| vec![e])?;
+    check_world(world, workers, None, None)
+}
+
+fn check_world(
+    mut world: World,
+    workers: usize,
+    previous: Option<&queries::Queries>,
+    mut next: Option<(&mut queries::Queries, &mut Option<World>)>,
+) -> Result<Program, Vec<Diagnostic>> {
     arguments::validate_defaults(&world).map_err(|e| vec![e])?;
-    constants::validate(&world).map_err(|e| vec![e])?;
+    {
+        let _phase = tep_frontend::profile::scope("constant_check");
+        constants::validate(&world).map_err(|e| vec![e])?;
+    }
     let mut functions = BTreeMap::new();
     let mut generated = vec![];
     let mut errors = vec![];
     let mut warnings = vec![];
-    for (name, sig) in &world.functions {
-        let item = &world.items[name];
-        if let ItemKind::Function(f) = &item.kind
-            && let Some(body) = &f.body
-        {
-            let checker = Checker::new(&world, name, sig);
-            match checker.function(f, body) {
-                Ok(Checked {
+    let mut retained = 0;
+    for (name, result) in schedule::bodies(&world, workers, previous) {
+        match result {
+            Ok(checked) => {
+                if world.items[name].attr("const").is_some()
+                    && let Err(e) = constants::effects(&world, &checked.body)
+                {
+                    errors.push(e);
+                    continue;
+                }
+                retained += checked.body.locals.len();
+                if retained <= 65_536
+                    && let Some((queries, _)) = &mut next
+                {
+                    queries::retain(&world, queries, name, &checked);
+                }
+                let Checked {
                     body,
                     warnings: mut w,
                     lifted,
-                }) => {
-                    if item.attr("const").is_some()
-                        && let Err(e) = constants::effects(&world, &body)
-                    {
-                        errors.push(e);
-                        continue;
-                    }
-                    if !sig.params.values().any(|t| matches!(t, Ty::Param(_))) {
-                        functions.insert(name.clone(), body);
-                        generated.extend(lifted);
-                    }
-                    warnings.append(&mut w);
+                } = checked;
+                if !world.functions[name]
+                    .params
+                    .values()
+                    .any(|t| matches!(t, Ty::Param(_)))
+                {
+                    functions.insert(name.clone(), body);
+                    generated.extend(lifted);
                 }
-                Err(err) => errors.push(err),
+                warnings.append(&mut w);
             }
+            Err(err) => errors.push(err),
         }
     }
     if !errors.is_empty() {
         return Err(errors);
+    }
+    if previous.is_none()
+        && let Some((_, saved)) = next
+    {
+        *saved = Some(world.clone());
     }
     for (sig, body) in generated {
         world.functions.insert(body.name.clone(), sig);
         functions.insert(body.name.clone(), body);
     }
     specialize::expand(&mut world, &mut functions).map_err(|e| vec![e])?;
-    // Check every prelude body, but emit only the internal helpers used
-    // by this program. In particular scalar/core clients require no allocator.
+    // The build-time validation has no lifted roots, warnings or instances.
+    // Materialize reachable concrete helpers here, transitively. Generic
+    // specializations above always see the caller's real substitutions.
     let mut pending: Vec<_> = functions
         .keys()
         .filter(|k| !k.starts_with("__core.") && !world.builtin_methods.contains(*k))
@@ -88,6 +125,19 @@ pub fn check(module: Module, config: Config) -> Result<Program, Vec<Diagnostic>>
     while let Some(name) = pending.pop() {
         if !needed.insert(name.clone()) {
             continue;
+        }
+        if world.prevalidated
+            && !functions.contains_key(&name)
+            && (name.starts_with("__core.") || world.builtin_methods.contains(&name))
+            && let Some(sig) = world.functions.get(&name)
+            && let ItemKind::Function(f) = &world.items[&name].kind
+            && let Some(stmts) = &f.body
+        {
+            let helper = Checker::new(&world, &name, sig)
+                .function(f, stmts)
+                .map_err(|e| vec![e])?;
+            debug_assert!(helper.lifted.is_empty() && helper.body.instances.is_empty());
+            functions.insert(name.clone(), helper.body);
         }
         if let Some(body) = functions.get(&name) {
             for inst in body.blocks.iter().flat_map(|b| &b.stmts) {
@@ -128,6 +178,7 @@ struct Loop {
     depth: usize,
 }
 
+#[derive(Clone)]
 struct Checked {
     body: Body,
     warnings: Vec<Diagnostic>,
@@ -173,10 +224,14 @@ impl<'a> Checker<'a> {
         }
     }
     fn function(mut self, f: &Function, stmts: &ast::Block) -> DResult<Checked> {
+        let _phase = tep_frontend::profile::scope("body");
         for ((arg, _), ty) in f.args.iter().zip(&self.sig.args) {
             self.bind(arg, ty.clone(), false)?;
         }
-        self.statements(stmts)?;
+        {
+            let _phase = tep_frontend::profile::scope("lower_and_infer");
+            self.statements(stmts)?;
+        }
         if self.body.reachable()[self.current] && self.open() {
             if self.sig.output != Ty::Unit {
                 return Err(Diagnostic::new(
@@ -382,7 +437,11 @@ impl<'a> Checker<'a> {
                 .help("copy the field into a local before borrowing it"));
             }
         }
-        crate::borrowck::verify_signature(self.world, &self.body, sig)?;
+        {
+            let _phase = tep_frontend::profile::scope("ownership");
+            crate::borrowck::verify_signature(self.world, &self.body, sig)?;
+        }
+        let _phase = tep_frontend::profile::scope("cleanup");
         crate::cleanup::elaborate(self.world, &mut self.body);
         Ok(())
     }

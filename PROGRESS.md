@@ -1,6 +1,6 @@
 # tep implementation status
 
-**2026-12-25 UTC · 0.9.0-dev.1 · edition 1 · performance baselines and initial optimizations**
+**2026-12-25 UTC · 0.9.0-dev.2 · edition 1 · compiler performance and incremental builds**
 
 This is a development checkpoint — **not** a stable release. The language,
 bundled interfaces, and private ABI can still change, and no independent
@@ -14,10 +14,59 @@ longer-term designs. Commit `eb84842` is the 0.3.0-dev.2 baseline,
 
 ## 0.9 performance checkpoint
 
+The workspace reports `0.9.0-dev.2`. The implementation started at dev.1
+`dc2dc0ab5a8f0ffa6a28225b235168853105e698`. The original 0.8 and dev.1
+measurements remain available. Edition 1, the Rust compiler, the native
+LLVM backend, core/alloc/std and the 17 target descriptions are retained.
+
+[Compiler study](docs/performance/DEV2.md) · [Dashboard](benchmarks/v09/reports/linux-x64-dev2/index.html) · [Reproduction](benchmarks/v09/dev2/README.md) · [Implementation](IMPLEMENTATION.md#090-dev2-compiler-work)
+
+- A 1,024-record semantic check took 6.18 ms and ownership verification
+  took 0.58 ms on the reference machine. Dev.1 spent much of its time
+  rechecking 246 prelude bodies, independent of the user input.
+- A small editor edit took 2.02 ms to diagnose. Simple REPL expressions
+  took 0.90 ms. An unchanged hello project took 2.79 ms. A private
+  project edit still took 48.01 ms. The Clang object and link steps alone
+  exceeded the edit budget.
+- The driver performs conservative trivia and receipt validation. The
+  live checker reuses successful body checks under an unchanged declaration
+  set. A changed signature or moved declaration can cause broad invalidation.
+- The 1,024-query trait workload recovered. The unification microbenchmark
+  remains about 4% slower in the 40-round repeat. The dashboard includes
+  slower and inconclusive results.
+- [Validation](docs/performance/DEV2.md#validation) passed 274 workspace
+  tests in each profile, 107 differential edits, 15 application packages
+  in three configurations and the 17-target IR and object matrix.
+  The Windows and macOS compilers were cross-built on Linux. Native
+  installation and execution on those two hosts remain unverified.
+
+### Next compiler work
+
+1. Profile the serial token, AST and destruction costs on the 32,768-update
+   fixture. A compact token design needs full raw spellings, macro origins,
+   UTF-8 spans and exact diagnostic parity. Eight workers reached 1.54×
+   overall on that single source file.
+2. Replace the one-world header comparison incrementally. Start with
+   explicit edges for names, layouts, traits, substitutions, constants and
+   macro origins. Test a private edit which shifts every later byte offset
+   against clean MIR and DWARF before reusing any additional results.
+3. Prototype separate native objects with stable symbol identities and
+   receipts. Compare release runtime, output size, debug ranges and build
+   time against the existing whole-module optimizer. Keep the current
+   path when ABI, toolchain or transitive inputs cannot be proven equal.
+4. Evaluate cancellation between LSP phases and transactional interpreter
+   checkpoints for REPL history. Measure resource finalization, trap
+   rollback and memory retention before adding a persistent service.
+5. Carry the regression and verification protocols into dev.3 generated
+   code work. Native Windows, macOS and ARM timings still require those
+   hosts. Keep earlier portability and ecosystem limitations in scope.
+
+### Historical dev.1 baseline
+
 Work started from `783eb311e9629bcf88ccd798e3b5080610a0f8c3`
 (0.8.0-dev.1). The reference tree, debug and release binaries, original
-trials and earlier distribution bundles were preserved. The workspace now
-reports `0.9.0-dev.1`.
+trials and earlier distribution bundles were preserved. That workspace
+reported `0.9.0-dev.1`.
 
 - [Reproduce the performance suite](benchmarks/v09/README.md) or inspect
   the [results](docs/performance/RESULTS.md), [individual comparisons](benchmarks/v09/reports/linux-x64-dev1/REPORT.md)
