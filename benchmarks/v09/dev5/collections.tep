@@ -1,0 +1,32 @@
+# Generate, sort and consume fresh 64-bit arrays, including every allocation.
+@export("collections")
+pub extern "C" fn collections(which: usize, n: usize, seed: usize) -> usize:
+    var a: Vec[usize] = Vec.with_capacity(n)
+    var x = seed
+    for i in 0..n:
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        var item = x
+        if which == 1:
+            item = i
+        elif which == 2:
+            item = n - i
+        elif which == 3:
+            item = i
+            if i % 251 == 0:
+                item = x % n
+        elif which == 4:
+            item = x >> 59
+        elif which == 5 and (x & 15) != 0:
+            item = 0
+        elif which == 6:
+            item = i
+            if i > n / 2:
+                item = n - i
+        elif which == 7:
+            item = (i + n / 4) % n
+        a.push(item)
+    a.sort_unstable()
+    var total: usize = 0
+    for i in 0..n:
+        total = total.wrapping_add(a[i].wrapping_mul(i + 1))
+    return total

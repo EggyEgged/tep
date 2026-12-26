@@ -6,6 +6,32 @@ The first [byte-counting experiment](../../benchmarks/count/README.md) covers on
 
 ## Reproducing the 0.9 performance checkpoint
 
+For dev.6 run the [ten-way protocol](../../benchmarks/v09/dev6/README.md).
+The [record](../../benchmarks/v09/results/linux-x64-dev6/validation.json)
+separates native, emulated and cross-link results. Check the join and
+ring interleaving models, randomized cancellation, disconnect and timeout
+stress, allocation failure and repeated cleanup. Check message order and
+exact bytes at every HTTP framing boundary. Preserve dropped offers when
+testing overload. The historical matrix, replay, applications and latency
+budgets have independent denominators.
+
+For dev.5 run the [nine-way protocol](../../benchmarks/v09/dev5/README.md)
+against the uncommitted dev.4 snapshot. The [validation record](../../benchmarks/v09/results/linux-x64-dev5/validation.json)
+summarizes both workspaces, target coverage and independent checks.
+Verify owner escape, capacity, malformed UTF-8 across vector boundaries,
+ordering and destruction, typed limits, escaped CSV fields at every
+chunk boundary, JSON errors and callback order. Include both scalar
+and SSE2 validators under sanitizers. Retain the separate heap, RSS,
+relink and held-out timing passes when interpreting [results](../performance/DEV5.md).
+
+For dev.4 follow the [frozen reference and five-way protocol](../../benchmarks/v09/dev4/README.md).
+Run both workspace profiles. The async tests distinguish stored handles
+from immediate yields and cover cancellation during concurrent child
+destruction. The pool checks include alignment, overflow, join and drop.
+Run `python3 tests/runtime/text_differential.py` and
+`python3 benchmarks/v09/dev4/numeric.py` against the frozen reference
+before collecting timings. See the [results and limitations](../performance/DEV4.md).
+
 For dev.3 see the [seven-way comparison](../../benchmarks/v09/dev3/README.md),
 [compiler modes](../performance/MODES.md) and [validation record](../performance/DEV3.md#validation).
 The loop checks compare exact results and first failures. Run the

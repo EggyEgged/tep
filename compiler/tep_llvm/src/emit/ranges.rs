@@ -211,6 +211,7 @@ impl Proof {
         let mut proof = Self::default();
         let mut upper = BTreeMap::from([(index, Upper::Last)]);
         let mut receivers = BTreeMap::new();
+        let mut units = BTreeSet::new();
         for (pos, inst) in run.stmts.iter().enumerate() {
             let get = |id: &Local| {
                 upper.get(id).copied().or_else(|| {
@@ -241,6 +242,7 @@ impl Proof {
             }
             let ty = body.ty(dst.base);
             let previous = receivers.remove(&dst.base);
+            units.remove(&dst.base);
             let bound = match rv {
                 Rvalue::Borrow(true, p)
                     if p.path.is_empty()
@@ -250,7 +252,16 @@ impl Proof {
                     receivers.insert(dst.base, p.base);
                     None
                 }
-                Rvalue::Builtin(Builtin::Push, args) if scalar(body.ty(args[1])) => {
+                // Fieldless variants such as None can be constructed just
+                // as safely as scalars. Track the actual reaching definition
+                // and emit the usual aggregate, including custom repr tags.
+                Rvalue::Aggregate(Some(_), fields) if fields.is_empty() => {
+                    units.insert(dst.base);
+                    None
+                }
+                Rvalue::Builtin(Builtin::Push, args)
+                    if scalar(body.ty(args[1])) || units.contains(&args[1]) =>
+                {
                     if proof.push.is_some() {
                         return None;
                     }
@@ -302,6 +313,41 @@ impl Proof {
             || !proof.arithmetic.is_empty())
         .then_some(proof)
     }
+}
+
+// A range whose only effect is appending the same all-zero variant. The
+// ordinary (non-repr) enum lowering initializes every field and the tag to
+// zero. No reads of the vector, projections or other assignments are allowed.
+fn zero_run<'a>(
+    program: &Program,
+    body: &'a Body,
+    run: &BasicBlock,
+    index: Local,
+) -> Option<&'a Ty> {
+    let mut ops = run.stmts.iter().filter_map(|s| match &s.kind {
+        Op::End(_) => None,
+        op => Some(op),
+    });
+    let Op::Set(binding, Rvalue::Read(iter)) = ops.next()? else {
+        return None;
+    };
+    let Op::Set(receiver, Rvalue::Borrow(true, _)) = ops.next()? else {
+        return None;
+    };
+    let Op::Set(item, Rvalue::Aggregate(Some(0), fields)) = ops.next()? else {
+        return None;
+    };
+    let Op::Set(_, Rvalue::Builtin(Builtin::Push, args)) = ops.next()? else {
+        return None;
+    };
+    let ty = body.ty(item.base);
+    (binding.path.is_empty()
+        && iter == &Place::new(index)
+        && fields.is_empty()
+        && args.as_slice() == [receiver.base, item.base]
+        && program.world.def(ty)?.0.repr.is_none()
+        && ops.next().is_none())
+    .then_some(ty)
 }
 
 impl Emitter<'_> {
@@ -489,6 +535,31 @@ impl Emitter<'_> {
             "  br i1 {failed}, label %bb{run_id}, label %fast{header}"
         ));
         self.line(format!("fast{header}:"));
+        if let Some(id) = proof.push
+            && let Some(item) = zero_run(self.program, body, run, *index)
+        {
+            // Capacity preflight proves the byte count fits. Fill all but
+            // the final element, then emit the last iteration as usual so
+            // the loop's outgoing locals keep their exact values.
+            let end = self.load(body, *limit);
+            let last = self.reg(format!("sub {word} {end}, 1"));
+            let start = self.load(body, *index);
+            let count = self.reg(format!("sub {word} {last}, {start}"));
+            let bytes = self.reg(format!("mul {word} {count}, {}", self.stride(item)));
+            let buf = self.load(body, id);
+            let ty = self.ty(body.ty(id));
+            let data = self.reg(format!("extractvalue {ty} {buf}, 0"));
+            let len = self.reg(format!("extractvalue {ty} {buf}, 1"));
+            let dst = self.reg(format!(
+                "getelementptr {}, ptr {data}, {word} {len}",
+                self.ty(item)
+            ));
+            self.zero_bytes(&dst, &bytes);
+            let next = self.reg(format!("add {word} {len}, {count}"));
+            let len_ptr = self.reg(format!("getelementptr {ty}, ptr %l{id}, i32 0, i32 1"));
+            self.line(format!("  store {word} {next}, ptr {len_ptr}"));
+            self.line(format!("  store {word} {last}, ptr %l{index}"));
+        }
         let product = product.map(|(pos, inner, k, slot)| {
             let value = self.reg(format!("load {word}, ptr {slot}"));
             let next = self.reg(format!("add {word} {value}, {k}"));

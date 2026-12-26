@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tep · Algorithms &amp; memory / dev.5</title>
+<style>
+:root{font-family:system-ui,sans-serif;color:#142e35;background:#f5f6f1;--line:#d5ded8;--green:#00674f;--rust:#a44616}
+*{box-sizing:border-box}body{margin:0}header{background:#10343b;color:white}header>div,main{max-width:1520px;margin:auto;padding:20px 4%}nav,.flex{display:flex;align-items:center;gap:18px;flex-wrap:wrap}nav{font-size:14px;color:#cae0dc}nav b{color:#a1f1cc;font:700 22px monospace}a{color:inherit}nav a:first-of-type{margin-left:auto}
+h1{font-size:clamp(29px,4vw,51px);letter-spacing:-.045em;margin:24px 0 8px}p{font-size:14px;line-height:1.55;margin:6px 0;color:#496065}header p{color:#d0e0df}h2{font-size:21px;margin:0 0 4px;overflow-wrap:anywhere;letter-spacing:-.02em}label,small,.label{font-size:12px;font-weight:600;color:#506569}select,input{display:block;margin-top:5px;background:white;border:1px solid #acbdb7;padding:9px 10px;border-radius:5px;color:#142e35;font:14px system-ui;width:100%}label{flex:1;min-width:120px}.search{flex:1.6;min-width:170px}
+#totals{margin:19px 0;display:flex;gap:3px;flex-wrap:wrap}#totals span{flex:1;min-width:85px;background:white;padding:12px;border-top:3px solid #97aaa7;font-size:13px}#totals b{font:600 25px/1.2 ui-monospace,monospace;display:block}#totals .win{border-color:#00886a}#totals .loss{border-color:#c57233}.win{color:var(--green)}.loss{color:var(--rust)}
+section{display:grid;grid-template-columns:minmax(0,1.07fr) minmax(0,1fr);gap:18px}article{background:white;border:1px solid var(--line);border-radius:6px;overflow:hidden}article>div{padding:18px}.scroll{overflow:auto;max-height:625px;padding:0}table{width:100%;font:13px/1.45 ui-monospace,monospace;text-align:right;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{padding:9px;border-bottom:1px solid #e7ece8}th{background:#edf1ed;font:600 12px system-ui;position:sticky;top:0;text-align:right;z-index:1}th:first-child,td:first-child{text-align:left;padding-left:14px}td:last-child,th:last-child{padding-right:14px}tbody tr[data-id]{cursor:pointer}tbody tr[data-id]:hover{background:#f3f7f1}tr[aria-selected=true]{background:#dff6eb;box-shadow:inset 4px 0 #00886a}button{font:inherit;color:inherit;background:none;border:none;padding:0;cursor:pointer}#detail{min-height:340px}#detail .flex{justify-content:space-between}#detail select{width:auto;max-width:100%}.bars{margin:18px 0}.bar{display:grid;grid-template-columns:58px 1fr 98px;gap:9px;align-items:center;margin:11px 0;font:13px monospace}.bar i{height:14px;background:#edf0ec}.bar em{display:block;height:100%;background:#7593a3}.bar:first-child em{background:#00886a}.bar b{text-align:right}#detail table{font:12px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}#detail th,#detail td{padding:7px 5px}#detail .scroll{max-height:355px}details{padding:14px 0}summary{cursor:pointer;font-weight:600;font-size:14px}footer{padding:16px 0}
+@media(max-width:1090px){section{grid-template-columns:1fr}.scroll{max-height:385px}.flex{gap:10px}nav{gap:12px}nav a:first-of-type{margin-left:0}}
+#detail th:first-child,#detail td:first-child{position:sticky;left:0;background:#f0f5f3;font-weight:600}
+#detail th:first-child{z-index:2}#detail td:first-child{box-shadow:1px 0 #d5ded8}
+#controls label:nth-child(5){flex:1.25;min-width:155px}
+#list tr[aria-selected=true] button{font-weight:bold}
+#totals .tie{border-color:#4277a0}.tie{color:#325d7f}
+#detail .summary{font-size:13px;margin:12px 0}#detail strong{text-transform:uppercase;letter-spacing:.04em;margin-right:6px}#detail summary{font-size:13px;color:#165744}
+#detail :is(.gcc,.clang,.rust) em{background:#bc713d}
+:focus-visible{outline:2px solid #17877c;outline-offset:1px}
+@media(max-width:560px){nav{font-size:12px}.bar{grid-template-columns:44px 1fr 98px}article>div{padding:13px}#totals span{min-width:30%}.scroll{max-height:295px}#detail td:first-child{white-space:normal;min-width:86px}}
+</style>
+<header><div>
+<nav><b>tep</b> 0.9.0-dev.5 · Linux x86-64 <a href="REPORT.md">Full results</a><a href="SUPPLEMENT.md">Studies</a><a href="REGRESSIONS.md">Regressions</a><a href="../../results/linux-x64-dev5/measurements.csv">CSV</a><a href="../../results/linux-x64-dev5/gaps.csv">Differences</a><a href="../../dev5/README.md">Method</a></nav>
+<h1>Algorithms &amp; memory</h1>
+<p>Explore 86 kernels at three sizes across portable and native builds. Select a row to compare all nine implementations.</p>
+</div></header>
+<main>
+<div class="flex" id="controls">
+<label class="search">Workload<input id="query" type="search" placeholder="Filter by name"></label>
+<label>Suite<select id="group"><option value="">All kernels</option><option>compute</option><option>library</option><option>systems</option><option value="replay">Held-out replay</option><option value="distributions">Sort distributions</option><option value="retention">Cache study</option><option value="apps">Applications</option><option value="large">Large inputs</option><option value="deployment">Startup &amp; image</option></select></label>
+<label>Build<select id="profile"><option value="">Both profiles</option><option>portable</option><option>native</option></select></label>
+<label>Compare against<select id="rival"><option value="dev4">tep dev.4</option><option value="dev3">tep dev.3</option><option value="dev2">tep dev.2</option><option value="dev1">tep dev.1</option><option value="tep08">tep 0.8</option><option value="best">Best C or Rust</option><option value="gcc">GCC</option><option value="clang">Clang</option><option value="rust">Rust</option></select></label>
+<label>Outcome metric<select id="metric"><option value="time">Runtime</option><option value="rss">Peak RSS</option><option value="heap">Peak live heap</option><option value="traffic">Requested bytes</option><option value="efficient">Faster + heap ≤</option><option value="bounded">+ RSS ≤ 64 KiB rise</option><option value="joint">Strict joint</option></select></label>
+<label>Show<select id="decision"><option value="">All outcomes</option><option>win</option><option>loss</option><option>tie</option><option>open</option><option>n/a</option></select></label>
+</div>
+<div id="totals" aria-live="polite"></div>
+<section>
+<article>
+<div><h2 id="count"></h2><p id="hint"></p></div>
+<div class="scroll"><table><thead><tr><th><button data-sort="name">Workload ↕</button></th><th>Build</th><th><button data-sort="n">N ↕</button></th><th>dev.5</th><th><button data-sort="ratio">Ratio ↕</button></th><th>Result</th></tr></thead><tbody id="list"></tbody></table></div>
+</article>
+<article><div id="detail"></div></article>
+</section>
+<footer><details open><summary>Reading the results</summary>
+<p>Ratios above 1 favor dev.5. The best control can differ by metric. Time and RSS use 99% sign intervals for each median, giving at least 95% simultaneous coverage within a row for the three controls and tep under stable independent sampling. Open means unresolved. Ties require identical, constant heap readings. No suite-wide statistical guarantee applies.</p>
+<p>Live heap counts requested bytes for wrapped allocations and returned asprintf and getline buffers. Shared-library calls and inlined copies can escape tracing. Three-run ranges describe allocation variability. Faster + heap ≤ allows an exact live-heap tie. The RSS limit also requires the upper median bound to stay within 64 KiB of the rival’s lower bound. A strict joint win requires lower time, peak RSS and peak live heap. A loss on any one of these metrics rules it out. Unavailable metrics are marked n/a. Replay and sort panels report time only. Startup, applications, distributions, replay and cache studies are separate from the 516 kernel rows.</p></details></footer>
+</main>
+<script>
+const data=/*ROWS*/;
+const el=id=>document.getElementById(id);
+const names={tep:'dev.5',dev4:'dev.4',dev3:'dev.3',dev2:'dev.2',dev1:'dev.1',tep08:'0.8',gcc:'GCC',clang:'Clang',rust:'Rust'};
+const fields={time:'Median · µs',p95:'p95 · µs',p99:'p99 · µs',cold:'First call · µs',calls_s:'Calls / s',rss:'Peak RSS · KiB',peak_live:'Peak live · B',peak_usable:'Peak usable · B',retained_live:'Live at return · B',requested:'Requested · B',allocations:'Requests',reallocations:'Resizes',max_slack:'Peak slack · B',moved_payload:'Relocated payload · B',copy_calls_bytes:'Copy calls · B',sampled_stack:'Stack sample · B',arena:'Arena · B',retained_arena:'In-use arena · B',arena_32:'Arena ×32 · B',retained_32:'In-use ×32 · B',non_top_free:'Non-top free · B',instructions:'Instructions',cycles:'Cycles',branch_misses:'Branch misses',cache_misses:'Cache misses',scheduled:'Counter rounds',logical_GB_s:'Logical GB / s',stripped:'Image · B',build_ms:'Group build · ms'};
+const val=(n,f)=>n==null?'—':(n/(['time','p95','p99','cold'].includes(f)?1000:1)).toLocaleString('en-US',{maximumFractionDigits:3});
+let selected=data.findIndex(r=>r.name==='format_interpolate'), sort='', direction=1, field='time';
+function interval(result,key){
+ const ci=result[key+'_ci'];
+ return ci?ci.map(x=>val(x,key)).join(' – '):'—';
+}
+function detail(){
+ const row=data[selected], d=el('detail');
+ if(!row){d.textContent='No matching rows.';return}
+ const results=row.results, langs=Object.keys(names).filter(l=>l in results);
+ const metric=el('metric').value, comp=el('rival').value;
+ const controls=comp==='best'?['gcc','clang','rust']:[comp];
+ const key=['efficient','joint','bounded'].includes(metric)?'time':metric;
+ const pairs=controls.filter(k=>results[k]?.[key]!=null).sort((a,b)=>results[a][key]-results[b][key]);
+ const compare=pairs.length===controls.length?pairs[0]:null;
+ const change=compare&&results.tep[key]!=null?results.tep[key]-results[compare][key]:null;
+ const score=row.scores[comp][metric], unit=key==='time'?' µs':key==='rss'?' KiB':' B';
+ const diff=change==null?'':(change>0?'+':'')+val(change,key)+unit+' vs '+names[compare];
+ const summary='<p class="summary"><strong class="'+score+'">'+score+'</strong> '+diff+'</p>';
+ const keys=Object.keys(fields).filter(f=>langs.some(l=>results[l][f]!=null));
+ if(!keys.includes(field))field='time';
+ const max=Math.max(Number.EPSILON,...langs.map(l=>results[l][field]||0));
+ const bars=langs.map(l=>{let v=results[l][field];return '<div class="bar '+l+'">'+names[l]+'<i><em style="width:'+((v||0)*100/max)+'%"></em></i><b>'+val(v,field)+'</b></div>'}).join('');
+ d.innerHTML='<div class="flex"><div><h2>'+row.name+'</h2><small>'+row.profile+' · N = '+val(row.n)+'</small></div><select aria-label="Chart measure" id="field">'+keys.map(k=>'<option value="'+k+'">'+fields[k]+'</option>').join('')+'</select></div>'+summary+'<div class="bars">'+bars+'</div><div class="scroll"><table><thead><tr><th>Measure</th>'+langs.map(l=>'<th>'+names[l]+'</th>').join('')+'</tr></thead><tbody>'+keys.map(k=>'<tr><td>'+fields[k]+'</td>'+langs.map(l=>'<td>'+val(results[l][k],k)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div><details><summary>Intervals &amp; observed ranges</summary><div class="scroll"><table><thead><tr><th>Build</th><th>Time · µs</th><th>RSS · KiB</th><th>Live · B</th></tr></thead><tbody>'+langs.map(l=>'<tr><td>'+names[l]+'</td>'+['time','rss','heap'].map(k=>'<td>'+interval(results[l],k)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div></details><p>dev.5 median interval '+interval(results.tep,'time')+' µs. Kernel tails describe per-call batch averages. A dash indicates missing data or an undefined ratio.</p>';
+ el('field').value=field;el('field').onchange=e=>{field=e.target.value;detail()};
+}
+function render(){
+ const [q,g,p,a,m,s]=['query','group','profile','rival','metric','decision'].map(k=>el(k).value);
+ const key=['joint','efficient','bounded'].includes(m)?'time':m, rivals=a==='best'?['gcc','clang','rust']:[a];
+ const list=[];
+ data.forEach((r,i)=>{
+ if((g?g!==r.group:!['compute','library','systems'].includes(r.group))||(p&&r.profile!==p)||!r.name.includes(q.trim().toLowerCase()))return;
+ const value=r.results.tep[key], other=Math.min(...rivals.map(l=>r.results[l]?.[key]??NaN));
+ const ratio=value>0&&Number.isFinite(other)?other/value:null;
+ list.push({id:i,name:r.name,n:r.n,profile:r.profile,value,ratio,result:r.scores[a][m]});
+ });
+ el('totals').innerHTML=['win','loss','tie','open','n/a'].map(k=>'<span class="'+k+'"><b>'+list.filter(x=>x.result===k).length+'</b>'+({win:'Wins',loss:'Losses',tie:'Ties',open:'Open','n/a':'Unavailable'})[k]+'</span>').join('');
+ const shown=list.filter(x=>!s||x.result===s);
+ if(sort)shown.sort((x,y)=>direction*(sort==='name'?x.name.localeCompare(y.name):(x[sort]??-1)-(y[sort]??-1)));
+ if(!shown.some(x=>x.id===selected))selected=shown[0]?.id;
+ el('count').textContent=shown.length+' comparisons';
+ el('hint').textContent=(['replay','distributions'].includes(g)?'Separate timing study · ':'')+(['joint','efficient','bounded'].includes(m)?'Combined result, time ratio · ':'')+(key==='time'?'Time in µs':key==='rss'?'RSS in KiB':'Bytes')+' · Control divided by dev.5. Totals include all outcomes.';
+ el('list').innerHTML=shown.map(x=>'<tr data-id="'+x.id+'" aria-selected="'+(selected===x.id)+'"><td><button>'+x.name+'</button></td><td>'+x.profile+'</td><td>'+val(x.n)+'</td><td>'+val(x.value,key)+'</td><td>'+ (x.ratio==null?'—':x.ratio.toFixed(2)+'×')+'</td><td class="'+x.result+'">'+x.result+'</td></tr>').join('');
+ const active=el('list').querySelector('tr[aria-selected="true"]');
+ if(active){
+   const area=active.closest('.scroll'), box=active.getBoundingClientRect(), viewport=area.getBoundingClientRect();
+   if(box.top<viewport.top+38||box.bottom>viewport.bottom)area.scrollTop+=box.top-viewport.top-area.clientHeight/2;
+ }
+ detail();
+}
+el('list').onclick=e=>{const tr=e.target.closest('tr');if(tr){selected=Number(tr.dataset.id);render()}};
+document.querySelectorAll('[data-sort]').forEach(b=>b.onclick=()=>{direction=sort===b.dataset.sort?-direction:1;sort=b.dataset.sort;render()});
+el('controls').oninput=e=>{if(e.target.id==='metric')field=({heap:'peak_live',traffic:'requested',joint:'time',efficient:'time',bounded:'time'})[e.target.value]||e.target.value;render()};
+render();
+</script>
+</html>

@@ -144,15 +144,19 @@ impl Emitter<'_> {
             return Ok(self.optional(target, &ok, value));
         }
         if let Ty::Float(_) = from {
-            let trunc = format!("@llvm.trunc.f{}", if src == "float" { 32 } else { 64 });
-            self.declare(format!("{src} {trunc}({src})"));
-            let integral = self.reg(format!("call {src} {trunc}({src} {value})"));
-            let low = self.reg(format!("fcmp oge {src} {integral}, -2147483648.0"));
-            let high = self.reg(format!("fcmp olt {src} {integral}, 2147483648.0"));
+            // fptosi already truncates toward zero. In f64 the exact input
+            // interval is (-2^31 - 1, 2^31). In f32 there is no representable
+            // number between -2^31 - 1 and -2^31, so include -2^31 directly.
+            let low = if src == "float" {
+                self.reg(format!("fcmp oge float {value}, -2147483648.0"))
+            } else {
+                self.reg(format!("fcmp ogt double {value}, -2147483649.0"))
+            };
+            let high = self.reg(format!("fcmp olt {src} {value}, 2147483648.0"));
             let ok = self.reg(format!("and i1 {low}, {high}"));
             // Ordered comparisons exclude NaNs, infinities and unrepresentable
             // values. LLVM fptosi must only see a representable input.
-            let safe = self.reg(format!("select i1 {ok}, {src} {integral}, {src} 0.0"));
+            let safe = self.reg(format!("select i1 {ok}, {src} {value}, {src} 0.0"));
             let n = self.reg(format!("fptosi {src} {safe} to i32"));
             return Ok(self.optional(target, &ok, &n));
         }

@@ -31,12 +31,13 @@ typedef struct TepParTask {
     TepParTaskRunFn run;
     void *arg;
     _Atomic int done;
-    int notify;
     struct TepParTask *next;
 } TepParTask;
 
 typedef struct TepParDeque {
     pthread_mutex_t mu;
+    struct TepParPool *pool;
+    TepParTask *small[2];
     TepParTask **buf;
     size_t cap;
     size_t head;
@@ -61,11 +62,6 @@ typedef struct TepParPool {
     int joined;
 } TepParPool;
 
-typedef struct TepParWorkerArg {
-    TepParPool *pool;
-    size_t index;
-} TepParWorkerArg;
-
 static _Alignas(max_align_t) unsigned char tep_par_zst_storage;
 
 static pthread_mutex_t g_tep_par_global_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -80,7 +76,6 @@ static _Thread_local int g_tep_par_is_worker = 0;
 
 static const size_t TEP_PAR_DEFAULT_MAX_THREADS = 64;
 static const size_t TEP_PAR_EXPLICIT_MAX_THREADS = 1024;
-static const size_t TEP_PAR_DEQUE_INIT_CAP = 32;
 static const size_t TEP_PAR_SORT_INSERT_THRESHOLD = 32;
 static const size_t TEP_PAR_SORT_PAR_THRESHOLD = 256;
 
@@ -123,19 +118,15 @@ void tep_rt_par_free(void *ptr) {
 
 static int tep_par_deque_init(TepParDeque *d) {
     if (pthread_mutex_init(&d->mu, NULL) != 0) return -1;
-    d->buf = (TepParTask **)calloc(TEP_PAR_DEQUE_INIT_CAP, sizeof(TepParTask *));
-    if (!d->buf) {
-        pthread_mutex_destroy(&d->mu);
-        return -1;
-    }
-    d->cap = TEP_PAR_DEQUE_INIT_CAP;
+    d->buf = d->small;
+    d->cap = sizeof(d->small) / sizeof(*d->small);
     d->head = 0;
     d->tail = 0;
     return 0;
 }
 
 static void tep_par_deque_destroy(TepParDeque *d) {
-    free(d->buf);
+    if (d->buf != d->small) free(d->buf);
     d->buf = NULL;
     d->cap = 0;
     d->head = 0;
@@ -153,7 +144,7 @@ static int tep_par_deque_grow_locked(TepParDeque *d) {
     for (size_t i = 0; i < len; ++i) {
         nb[i] = d->buf[(d->head + i) & (d->cap - 1)];
     }
-    free(d->buf);
+    if (d->buf != d->small) free(d->buf);
     d->buf = nb;
     d->cap = new_cap;
     d->head = 0;
@@ -274,6 +265,9 @@ static TepParTask *tep_par_pop_injector(TepParPool *p) {
 }
 
 static TepParTask *tep_par_try_get_task(TepParPool *p, int has_wi, size_t wi, size_t steal_seed) {
+    // Avoid locking every empty deque. A missed concurrent submission
+    // is rechecked under p->mu before parking, as for a failed steal.
+    if (atomic_load_explicit(&p->queued, memory_order_acquire) == 0) return NULL;
     if (has_wi) {
         TepParTask *t = tep_par_deque_pop_back(p, wi);
         if (t) return t;
@@ -298,21 +292,17 @@ static void tep_par_exec_task(TepParPool *p, TepParTask *task) {
     task->run(task->arg);
     g_tep_par_active_pool = prev_active;
 
-    if (task->notify) {
-        pthread_mutex_lock(&p->mu);
-        atomic_store_explicit(&task->done, 1, memory_order_release);
+    pthread_mutex_lock(&p->mu);
+    atomic_store_explicit(&task->done, 1, memory_order_release);
+    if (atomic_load_explicit(&p->waiters, memory_order_relaxed))
         pthread_cond_broadcast(&p->wait_cv);
-        pthread_mutex_unlock(&p->mu);
-    } else {
-        atomic_store_explicit(&task->done, 1, memory_order_release);
-    }
+    pthread_mutex_unlock(&p->mu);
 }
 
 static void *tep_par_worker(void *raw_arg) {
-    TepParWorkerArg *arg = (TepParWorkerArg *)raw_arg;
-    TepParPool *p = arg->pool;
-    size_t wi = arg->index;
-    free(arg);
+    TepParDeque *local = raw_arg;
+    TepParPool *p = local->pool;
+    size_t wi = (size_t)(local - p->deques);
 
     g_tep_par_active_pool = p;
     g_tep_par_worker_pool = p;
@@ -472,17 +462,10 @@ static TepParPool *tep_par_pool_create(size_t num_threads, int *out_err) {
     }
 
     for (size_t i = 0; i < num_threads; ++i) {
-        TepParWorkerArg *warg = (TepParWorkerArg *)malloc(sizeof(*warg));
-        if (!warg) {
-            if (out_err) *out_err = ENOMEM;
-            tep_rt_par_pool_drop(p);
-            return NULL;
-        }
-        warg->pool = p;
-        warg->index = i;
-        int rc = pthread_create(&p->workers[i], NULL, tep_par_worker, warg);
+        // The deque array stays at a fixed address until all workers join.
+        p->deques[i].pool = p;
+        int rc = pthread_create(&p->workers[i], NULL, tep_par_worker, &p->deques[i]);
         if (rc != 0) {
-            free(warg);
             if (out_err) *out_err = rc;
             tep_rt_par_pool_drop(p);
             return NULL;
@@ -600,7 +583,6 @@ void tep_rt_par_join(void *pool_ptr, void *env_a, TepParJoinFn fn_a, void *out_a
     task_b.run = tep_par_join_task_run;
     task_b.arg = &arg_b;
     atomic_init(&task_b.done, 0);
-    task_b.notify = 1;
     task_b.next = NULL;
 
     if (tep_par_push_task(p, &task_b) != 0) {
@@ -680,29 +662,47 @@ void tep_rt_par_for_range(void *pool_ptr, size_t start, size_t end, size_t min_c
     tep_par_range_split(&ctx, NULL);
 }
 
-typedef struct TepParChunksCtx {
-    TepParPool *pool;
-    size_t start;
-    size_t end;
+// A chunk index fixes both the input slice and result position. Issue
+// at most one runner per worker, dynamically claiming contiguous batches
+// so that tiny chunks do not each need a task, queue lock and join.
+typedef struct {
+    _Atomic size_t next;
+    size_t batches;
+    size_t grain;
+    size_t count;
     void *env;
     TepParChunkFn body;
-} TepParChunksCtx;
+} TepParChunks;
 
-static void tep_par_chunks_split(void *raw, void *unused_out) {
-    (void)unused_out;
-    TepParChunksCtx *ctx = (TepParChunksCtx *)raw;
-    size_t len = ctx->end - ctx->start;
-    if (len <= 1) {
-        ctx->body(ctx->env, ctx->start);
+typedef struct {
+    TepParPool *pool;
+    TepParChunks *chunks;
+    size_t workers;
+} TepParRunner;
+
+static void tep_par_chunks_run(void *raw, void *unused) {
+    (void)unused;
+    TepParRunner *runner = raw;
+    if (runner->workers > 1) {
+        size_t half = runner->workers / 2;
+        TepParRunner left = *runner, right = *runner;
+        left.workers = half;
+        right.workers -= half;
+        tep_rt_par_join(runner->pool, &left, tep_par_chunks_run, NULL,
+                        &right, tep_par_chunks_run, NULL);
         return;
     }
-    size_t mid = ctx->start + len / 2;
-    TepParChunksCtx left = *ctx;
-    left.end = mid;
-    TepParChunksCtx right = *ctx;
-    right.start = mid;
-    tep_rt_par_join(ctx->pool, &left, tep_par_chunks_split, NULL,
-                    &right, tep_par_chunks_split, NULL);
+    TepParChunks *chunks = runner->chunks;
+    for (;;) {
+        // The ticket only partitions work. Publication and completion
+        // remain ordered by the queue locks and the join release/acquire.
+        size_t batch = atomic_fetch_add_explicit(&chunks->next, 1, memory_order_relaxed);
+        if (batch >= chunks->batches) return;
+        size_t start = batch * chunks->grain;
+        size_t left = chunks->count - start;
+        size_t end = left <= chunks->grain ? chunks->count : start + chunks->grain;
+        for (size_t i = start; i < end; ++i) chunks->body(chunks->env, i);
+    }
 }
 
 void tep_rt_par_for_chunks(void *pool_ptr, size_t num_chunks, void *env, TepParChunkFn body) {
@@ -714,8 +714,14 @@ void tep_rt_par_for_chunks(void *pool_ptr, size_t num_chunks, void *env, TepParC
         }
         return;
     }
-    TepParChunksCtx ctx = { p, 0, num_chunks, env, body };
-    tep_par_chunks_split(&ctx, NULL);
+    size_t workers = num_chunks < p->num_threads ? num_chunks : p->num_threads;
+    // ceil divisions avoid overflow, even when num_chunks == SIZE_MAX.
+    // Each runner claims at most 32*workers batches plus one end ticket.
+    size_t grain = 1 + (num_chunks - 1) / (32 * workers);
+    size_t batches = 1 + (num_chunks - 1) / grain;
+    TepParChunks chunks = { 0, batches, grain, num_chunks, env, body };
+    TepParRunner runner = { p, &chunks, workers };
+    tep_par_chunks_run(&runner, NULL);
 }
 
 // ---- Parallel stable merge sort ----
@@ -843,3 +849,62 @@ void tep_rt_par_sort(void *pool_ptr, void *data, size_t len, size_t elem_size,
     tep_par_mergesort_rec(&ctx, NULL);
     free(scratch);
 }
+
+// Equal primitive integer keys have identical bits. Partition in place,
+// then hand disjoint slices to the adaptive integer sorter. This path is
+// never used for user comparators or for records with a stability payload.
+typedef struct {
+    TepParPool *pool;
+    TepBuffer view;
+    size_t workers;
+    size_t stride;
+    unsigned is_signed;
+    void (*sort)(TepBuffer *, unsigned);
+    size_t (*split)(unsigned char *, size_t, unsigned);
+} TepParIntSort;
+
+enum { TEP_PAR_INT_GRAIN = 16384 };
+
+static void tep_par_sort_int(void *raw, void *unused) {
+    (void)unused;
+    TepParIntSort *job = raw;
+    size_t n = job->view.len;
+    if (job->workers > 1 && n >= 2 * TEP_PAR_INT_GRAIN) {
+        size_t cut = job->split(job->view.data, n, job->is_signed);
+        // Never recurse on a pathological split. The serial algorithm
+        // has its own duplicate-key shortcut and heapsort fallback.
+        if (cut >= n / 8 && cut <= n - n / 8) {
+            TepParIntSort left = *job, right = *job;
+            left.view.len = left.view.cap = cut;
+            right.view.data += cut * job->stride;
+            right.view.len = right.view.cap = n - cut;
+            left.workers = job->workers / 2;
+            right.workers -= left.workers;
+            tep_rt_par_join(job->pool, &left, tep_par_sort_int, NULL,
+                            &right, tep_par_sort_int, NULL);
+            return;
+        }
+    }
+    job->sort(&job->view, job->is_signed);
+}
+
+#define TEP_PAR_INT_SORT(bits, T)                                                   \
+static size_t tep_par_split##bits(unsigned char *raw, size_t n, unsigned neg) {      \
+    T *a = (T *)raw;                                                                \
+    T sign = neg ? (T)(UINT64_C(1) << (bits - 1)) : 0;                              \
+    T pivot = sort_pivot##bits(a, n, sign);                                         \
+    return sort_split##bits(a, n, sign, pivot);                                     \
+}                                                                                   \
+void tep_rt_par_sort##bits(unsigned char *data, size_t n, unsigned neg) {            \
+    if (n <= 1) return;                                                             \
+    TepParPool *pool = n >= 2 * TEP_PAR_INT_GRAIN ? tep_par_resolve_pool(NULL) : NULL; \
+    TepParIntSort job = {pool, {data, n, n}, pool ? pool->num_threads : 1,          \
+                         sizeof(T), neg, tep_rt_sort##bits, tep_par_split##bits};    \
+    tep_par_sort_int(&job, NULL);                                                   \
+}
+
+TEP_PAR_INT_SORT(8, uint8_t)
+TEP_PAR_INT_SORT(16, uint16_t)
+TEP_PAR_INT_SORT(32, uint32_t)
+TEP_PAR_INT_SORT(64, uint64_t)
+#undef TEP_PAR_INT_SORT

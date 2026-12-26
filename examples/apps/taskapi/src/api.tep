@@ -143,16 +143,59 @@ fn task_value(task: &sqlite.Task) -> Result[json.Value, json.Error]:
     ]
     return json.object(&entries)
 
-## Serialize a single `Task` to compact JSON.
-pub fn task_to_json(task: &sqlite.Task) -> Result[String, json.Error]:
-    return Ok(task_value(task)?.format(false))
+# The schema has eight distinct, fixed keys. Only field values need
+# encoding. No tree or extra copies of decoded fields cross the reply queue.
+fn append_task(out: &mut String, task: &sqlite.Task) -> Result[(), json.Error]:
+    out.push_str("{\"id\":")
+    out.push_str(&f"{task.id}")
+    out.push_str(",\"title\":")
+    json.append_quoted(out, &task.title)?
+    out.push_str(",\"description\":")
+    json.append_quoted(out, &task.description)?
+    out.push_str(",\"status\":")
+    json.append_quoted(out, &task.status)?
+    out.push_str(",\"priority\":")
+    json.append_quoted(out, &task.priority)?
+    out.push_str(",\"due_date\":")
+    match &task.due_date:
+        case Some(d):
+            json.append_quoted(out, d.as_str())?
+        case None:
+            out.push_str("null")
+    out.push_str(",\"created_at\":")
+    json.append_quoted(out, &task.created_at)?
+    out.push_str(",\"updated_at\":")
+    json.append_quoted(out, &task.updated_at)?
+    return close_json(out, '}')
 
-## Serialize a slice of `Task` items to a compact JSON array.
+fn close_json(out: &mut String, end: char) -> Result[(), json.Error]:
+    if out.len() >= 4194304:
+        return Err(json.Error(line=1, column=1, message=String.from("encoded value exceeds 4 MiB")))
+    out.push(end)
+    return Ok(())
+
+## Serialize a single task to compact JSON.
+pub fn task_to_json(task: &sqlite.Task) -> Result[String, json.Error]:
+    var out = String.with_capacity(256)
+    append_task(&mut out, task)?
+    return Ok(out)
+
+## Serialize a slice of tasks to a compact JSON array.
 pub fn tasks_to_json(tasks: &[sqlite.Task]) -> Result[String, json.Error]:
-    var items: Vec[json.Value] = Vec.with_capacity(tasks.len())
+    # Each task has 17 nodes plus one for the array. Preserve the generic
+    # serializer's ordering of node and size errors above the safe bound.
+    if tasks.len() > 99999 / 17:
+        var items: Vec[json.Value] = Vec.with_capacity(tasks.len())
+        for i in 0..tasks.len():
+            items.push(task_value(&tasks[i])?)
+        return Ok(json.array(&items)?.format(false))
+    var out = String.from("[")
     for i in 0..tasks.len():
-        items.push(task_value(&tasks[i])?)
-    return Ok(json.array(&items)?.format(false))
+        if i != 0:
+            out.push(',')
+        append_task(&mut out, &tasks[i])?
+    close_json(&mut out, ']')?
+    return Ok(out)
 
 fn is_json_content_type(req: &http.Request) -> bool:
     match req.header("Content-Type"):

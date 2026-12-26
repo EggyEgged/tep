@@ -1,0 +1,44 @@
+const assert = require('node:assert/strict');
+const {pathToFileURL} = require('node:url');
+const {chromium} = require('playwright-core');
+
+(async () => {
+  const browser = await chromium.launch({executablePath: process.env.BROWSER, headless: true});
+  try {
+    const page = await browser.newPage({offline: true, viewport: {width: 1370, height: 880}});
+    const errors = [];
+    page.on('pageerror', err => errors.push(err));
+    await page.goto(pathToFileURL(process.argv[2]).href);
+    const rows = page.locator('#list tr');
+    assert.equal(await rows.count(), 516);
+    assert.equal(await page.locator('.bar').count(), 5);
+    assert.match(await page.innerText('#detail'), /future_poll/);
+    await page.fill('#query', 'csv_roundtrip');
+    assert.equal(await rows.count(), 6);
+    await page.selectOption('#profile', 'native');
+    assert.equal(await rows.count(), 3);
+    await rows.last().click();
+    assert.match(await page.innerText('#detail'), /N = 512/);
+    await page.selectOption('#rival', 'best');
+    for (const metric of ['heap', 'traffic', 'rss', 'joint', 'time']) {
+      await page.selectOption('#metric', metric);
+      assert.equal(await rows.count(), 3);
+    }
+    await page.selectOption('#field', 'p95');
+    await page.fill('#query', '');
+    await page.selectOption('#profile', '');
+    await page.click('[data-sort=ratio]');
+    for (const [group, n] of [['retention', 12], ['apps', 24], ['deployment', 3]]) {
+      await page.selectOption('#group', group);
+      assert.equal(await rows.count(), n);
+    }
+    await page.setViewportSize({width: 375, height: 800});
+    assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+    await page.fill('#query', 'unmatched');
+    assert.equal(await rows.count(), 0);
+    assert.deepEqual(errors, []);
+    console.log('Offline dashboard navigation, comparisons and mobile width passed');
+  } finally {
+    await browser.close();
+  }
+})().catch(e => { console.error(e); process.exitCode = 1; });

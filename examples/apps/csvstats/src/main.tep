@@ -2,33 +2,40 @@ import std.csv
 import std.env
 import std.fs
 
-fn report(rows: &Vec[Vec[String]]):
-    if rows.is_empty():
-        print("0 rows, 0 columns")
-        return
-    let n = rows.len()
-    let width = rows[0].len()
+struct Column:
+    count: usize
+    sum: f64
+    lo: f64
+    hi: f64
+
+struct Statistics:
+    columns: Vec[Column]
+
+impl csv.Visitor for Statistics:
+    fn field(&mut self, column: usize, text: &str):
+        if self.columns.len() == column:
+            self.columns.push(Column(count=0, sum=0.0, lo=0.0, hi=0.0))
+        match text.trim().parse_f64():
+            case Some(x):
+                let s = &mut self.columns[column]
+                if s.count == 0 or x < s.lo:
+                    s.lo = x
+                if s.count == 0 or x > s.hi:
+                    s.hi = x
+                s.count += 1
+                s.sum += x
+            case None:
+                pass
+
+fn report(n: usize, stats: &Statistics):
+    let width = stats.columns.len()
     print(f"{n} rows, {width} columns")
     for i in 0..width:
-        var count: usize = 0
-        var sum = 0.0
-        var lo = 0.0
-        var hi = 0.0
-        for row in rows:
-            match row[i].trim().parse_f64():
-                case Some(x):
-                    if count == 0 or x < lo:
-                        lo = x
-                    if count == 0 or x > hi:
-                        hi = x
-                    count += 1
-                    sum += x
-                case None:
-                    pass
-        if count > 0:
-            let mean = sum / count.to_f64()
+        let s = &stats.columns[i]
+        if s.count > 0:
+            let mean = s.sum / s.count.to_f64()
             let column = i + 1
-            print(f"column {column}: count={count} sum={sum} min={lo} max={hi} mean={mean}")
+            print(f"column {column}: count={s.count} sum={s.sum} min={s.lo} max={s.hi} mean={mean}")
 
 fn main() -> i32:
     let args = env.args().expect("invalid arguments")
@@ -40,12 +47,13 @@ fn main() -> i32:
             eprint(e)
             return 1
         case Ok(text):
-            match csv.parse(&text):
+            var stats = Statistics(columns=[])
+            match csv.visit(&text, &mut stats):
                 case Err(e):
                     eprint(e)
                     return 1
                 case Ok(rows):
-                    report(&rows)
+                    report(rows, &stats)
                     return 0
 
 test "quoted separators, multiline fields and doubled quotes":

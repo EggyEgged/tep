@@ -1,0 +1,55 @@
+import alloc.collections.BinaryHeap
+import alloc.collections.TreeMap
+
+struct Item:
+    rank: i32
+    id: i32
+
+impl Ord for Item:
+    fn less(&self, other: &Item) -> bool:
+        print(self.id * 10 + other.id)
+        return self.rank < other.rank
+
+impl Drop for Item:
+    fn drop(&mut self):
+        print(self.id)
+
+fn check_heap(n: usize, spare: usize):
+    var values: Vec[usize] = Vec.with_capacity(n + spare)
+    var pushes: BinaryHeap[usize] = BinaryHeap.new()
+    for i in 0..n:
+        let x = (i * 73 + n * 19) % 13
+        values.push(x)
+        pushes.push(x)
+    let sorted = BinaryHeap.from_vec(values).into_sorted_vec()
+    assert(sorted.len() == n and sorted.capacity() == n)
+    for i in 0..n:
+        assert(sorted[n - 1 - i] == pushes.pop().expect("max"))
+        if i > 0:
+            assert(sorted[i - 1] <= sorted[i])
+    assert(pushes.pop().is_none())
+
+fn main():
+    for n in 0..34:
+        check_heap(n, 0)
+        check_heap(n, 3)
+    var heap: BinaryHeap[Item] = BinaryHeap.from_vec([Item(rank=1, id=1), Item(rank=2, id=2), Item(rank=1, id=3)])
+    heap.push(Item(rank=2, id=4))
+    heap.push(Item(rank=1, id=5))
+    heap.push(Item(rank=0, id=6))
+    for v in heap.into_sorted_vec():
+        print(v.id + 100)
+    var tree: TreeMap[usize, usize] = TreeMap.new()
+    for i in 0..127:
+        assert(*tree.get_or_insert((i * 31) % 127, i) == i)
+    for i in 0..127:
+        if i % 3 == 1:
+            assert(tree.remove(&i).is_some())
+    for i in 0..127:
+        assert(tree.insert(i, i).is_none() == (i % 3 == 1))
+        assert(*tree.get_or_insert(i, 999) == i)
+    var count: usize = 0
+    for (k, v) in tree.iter_lazy():
+        assert(*k == count and *v == count)
+        count += 1
+    assert(count == 127)

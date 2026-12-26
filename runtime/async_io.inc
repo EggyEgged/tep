@@ -733,16 +733,15 @@ void tep_rt_async_tcp_read_new(uint64_t fd, size_t limit, size_t ok_off, size_t 
 
 typedef struct TepAsyncIoTcpWriteState {
     uint64_t fd;
-    unsigned char *buf;
     size_t len;
     size_t sent;
-    int init_err;
     size_t err_off;
+    int init_err;
+    unsigned char buf[];
 } TepAsyncIoTcpWriteState;
 
 static void tep_async_io_tcp_write_drop(void *raw) {
     TepAsyncIoTcpWriteState *s = (TepAsyncIoTcpWriteState *)raw;
-    free(s->buf);
     (void)tep_rt_async_fd_close(s->fd);
     free(s);
 }
@@ -791,16 +790,36 @@ static const void *const tep_async_io_tcp_write_vtable[2] = {
     (const void *)tep_async_io_tcp_write_poll,
 };
 
-void tep_rt_async_tcp_write_all_new(uint64_t fd, const unsigned char *data, size_t len,
-                                    size_t err_off, TepAsyncFuture *out_fut) {
-    TepAsyncIoTcpWriteState *s = (TepAsyncIoTcpWriteState *)calloc(1, sizeof(*s));
+// A future may outlive the source stream and both input buffers. Duplicate
+// the descriptor and copy directly into the final pinned allocation. The
+// unchanged poll loop tracks one contiguous offset across both slices.
+void tep_rt_async_tcp_write_pair_new(uint64_t fd, const unsigned char *a, size_t an,
+                                     const unsigned char *b, size_t bn,
+                                     size_t err_off, TepAsyncFuture *out_fut) {
+    TepAsyncIoTcpWriteState *s = NULL;
+    int err = 0;
+    if ((an && !a) || (bn && !b)) err = EINVAL;
+    else if (an > SIZE_MAX - bn || an + bn > PTRDIFF_MAX - sizeof(*s)) err = ENOMEM;
+    else if (!(s = malloc(sizeof(*s) + an + bn))) err = ENOMEM;
+    // Preserve the fallible payload copy even when the combined block fails.
+    if (!s) s = malloc(sizeof(*s));
     if (!s) tep_async_panic("async tcp write allocation failed");
     s->init_err = tep_async_io_dup_fd(fd, &s->fd);
-    s->len = len;
+    if (!s->init_err) s->init_err = err;
+    s->len = s->init_err ? 0 : an + bn;
+    s->sent = 0;
     s->err_off = err_off;
-    if (!s->init_err) s->init_err = tep_async_io_dup_bytes(data, len, &s->buf);
+    if (!s->init_err) {
+        if (an) memcpy(s->buf, a, an);
+        if (bn) memcpy(s->buf + an, b, bn);
+    }
     out_fut->state = s;
     out_fut->vtable = tep_async_io_tcp_write_vtable;
+}
+
+void tep_rt_async_tcp_write_all_new(uint64_t fd, const unsigned char *data, size_t len,
+                                    size_t err_off, TepAsyncFuture *out_fut) {
+    tep_rt_async_tcp_write_pair_new(fd, data, len, NULL, 0, err_off, out_fut);
 }
 
 typedef struct TepAsyncIoTcpHeadersState {
@@ -897,21 +916,7 @@ static uint8_t tep_async_io_tcp_headers_poll(void *raw, void *cx, void *out) {
             tep_async_io_write_err(out, s->err_off, ECONNRESET);
             return 1;
         }
-        size_t tail_len = s->buf.len < 3 ? s->buf.len : 3;
-        unsigned char tail[3];
-        if (tail_len) memcpy(tail, s->buf.data + s->buf.len - tail_len, tail_len);
-        size_t total = tail_len + (size_t)n;
-        size_t found_end = 0;
-        for (size_t i = 0; i + 4 <= total; ++i) {
-            unsigned char b0 = i < tail_len ? tail[i] : peek[i - tail_len];
-            unsigned char b1 = i + 1 < tail_len ? tail[i + 1] : peek[i + 1 - tail_len];
-            unsigned char b2 = i + 2 < tail_len ? tail[i + 2] : peek[i + 2 - tail_len];
-            unsigned char b3 = i + 3 < tail_len ? tail[i + 3] : peek[i + 3 - tail_len];
-            if (b0 == '\r' && b1 == '\n' && b2 == '\r' && b3 == '\n') {
-                found_end = (i + 4) - tail_len;
-                break;
-            }
-        }
+        size_t found_end = net_header_end(&s->buf, peek, (size_t)n);
         s->consume_rem = found_end ? found_end : (size_t)n;
         s->found_end = found_end ? 1 : 0;
     }

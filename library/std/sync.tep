@@ -885,6 +885,12 @@ impl[K: Eq + Hash, V] SyncMapBuf[K, V]:
                         case SyncMapSlot.Empty:
                             panic("occupied slot missing")
                 if empty:
+                    # The write guard makes this probe valid until insertion.
+                    # Only a resize invalidates the index.
+                    if self.size < cap - cap / 4:
+                        self.slots[idx] = SyncMapSlot.Occupied(h, key, value)
+                        self.size += 1
+                        return None
                     break
                 idx = (idx + 1) & mask
         self.reserve_one()

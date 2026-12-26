@@ -10,19 +10,17 @@ struct Report:
 
 fn analyze(text: &str) -> Report:
     var counts: HashMap[String, usize] = HashMap.new()
-    var lines: usize = 0
+    var tokens = io.Words.new(text)
     var words: usize = 0
-    for line in text.lines():
-        lines += 1
-        for word in line.split_whitespace():
-            words += 1
-            let key = word.to_ascii_lowercase()
-            match counts.get_mut(&key):
-                case Some(n):
-                    *n += 1
-                case None:
-                    let _ = counts.insert(key, 1)
-    return Report(lines=lines, words=words, counts=counts)
+    while true:
+        match tokens.next():
+            case Some(word):
+                words += 1
+                let count = counts.get_or_insert_ascii_lowercase(word, 0)
+                *count += 1
+            case None:
+                break
+    return Report(lines=tokens.line_count(), words=words, counts=counts)
 
 fn main() -> Result[(), io.Error]:
     let args = env.args()?

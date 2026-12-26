@@ -1,79 +1,198 @@
+## Consume fields in source order, with a zero-based column number.
+## The slice is valid for the duration of this call. Discard partial results
+## if a later field or record separator is malformed.
+pub trait Visitor:
+    ## Once per record. A zero width means there is no useful capacity hint.
+    fn start_row(&mut self, width: usize):
+        pass
+
+    fn field(&mut self, column: usize, text: &str)
+
+struct State:
+    width: usize
+    line: usize
+    rows: usize
+    scratch: String
+
+fn state() -> State:
+    return State(width=0, line=1, rows=0, scratch=String.new())
+
+# Only doubled quotes require copying. Keep one reusable buffer for those
+# fields, releasing unusually large allocations at the field boundary.
+fn scan[T: Visitor](text: &str, visitor: &mut T, progress: &mut State) -> Result[(), String]:
+    let bytes = text.bytes()
+    var line = progress.line
+    var width = progress.width
+    var i: usize = 0
+    while i < bytes.len():
+        if width > 0 and bytes.len() - i >= width - 1:
+            visitor.start_row(width)
+        else:
+            visitor.start_row(0)
+        var column: usize = 0
+        while true:
+            var start = i
+            if i < bytes.len() and bytes[i] == 34:
+                i += 1
+                start = i
+                while true:
+                    if i == bytes.len():
+                        return Err(f"unclosed quote at line {line}")
+                    if bytes[i] == 34:
+                        i += 1
+                        if i == bytes.len() or bytes[i] != 34:
+                            let tail = text.get_range(start..i - 1).expect("closing quote")
+                            if progress.scratch.is_empty():
+                                visitor.field(column, tail)
+                            else:
+                                progress.scratch.push_str(tail)
+                                visitor.field(column, &progress.scratch)
+                                if progress.scratch.len() > 65536:
+                                    progress.scratch = String.new()
+                                else:
+                                    progress.scratch.clear()
+                            break
+                        progress.scratch.push_str(text.get_range(start..i).expect("doubled quote"))
+                        start = i + 1
+                    elif bytes[i] == 10:
+                        line += 1
+                    i += 1
+            else:
+                while i < bytes.len():
+                    let c = bytes[i]
+                    if c == 44 or c == 13 or c == 10:
+                        break
+                    if c == 34:
+                        return Err(f"unexpected quote at line {line}")
+                    i += 1
+                visitor.field(column, text.get_range(start..i).expect("field boundary"))
+            column += 1
+            if i == bytes.len() or bytes[i] == 13 or bytes[i] == 10:
+                break
+            if bytes[i] != 44:
+                return Err(f"unexpected text after quote at line {line}")
+            i += 1
+        if width == 0:
+            width = column
+        if width != column:
+            return Err(f"inconsistent column count at line {line}")
+        progress.rows += 1
+        if i < bytes.len():
+            line += 1
+            if bytes[i] == 13:
+                i += 1
+                if i == bytes.len():
+                    return Err(String.from("expected LF after final CR"))
+                if bytes[i] != 10:
+                    return Err(f"expected LF after CR at line {line}")
+            i += 1
+    progress.line = line
+    progress.width = width
+    return Ok(())
+
+## Validate a complete CSV input and visit borrowed fields, returning the row count.
+pub fn visit[T: Visitor](text: &str, visitor: &mut T) -> Result[usize, String]:
+    var progress = state()
+    scan(text, visitor, &mut progress)?
+    return Ok(progress.rows)
+
+## Incremental UTF-8 input. Only a record split across chunks needs staging.
+## Feed chunks in order, using one visitor, and finish to check the last row.
+## Discard a failed decoder and its visitor's partial results.
+pub struct Decoder:
+    progress: State
+    pending: String
+    quoted: bool
+    failed: bool
+
+impl Decoder:
+    pub fn new() -> Decoder:
+        return Decoder(progress=state(), pending=String.new(), quoted=false, failed=false)
+
+    pub fn feed[T: Visitor](&mut self, chunk: &str, visitor: &mut T) -> Result[(), String]:
+        if self.failed:
+            return Err(String.from("CSV decoder already failed"))
+        self.failed = true
+        var start: usize = 0
+        var end: usize = 0
+        let bytes = chunk.bytes()
+        for i in 0..bytes.len():
+            # In valid CSV each doubled quote toggles twice, even when the
+            # pair spans chunks. The shared scanner checks the full syntax.
+            if bytes[i] == 34:
+                self.quoted = not self.quoted
+            elif bytes[i] == 10 and not self.quoted:
+                end = i + 1
+                if not self.pending.is_empty():
+                    self.pending.push_str(chunk.get_range(0..end).expect("record prefix"))
+                    scan(&self.pending, visitor, &mut self.progress)?
+                    if self.pending.len() > 65536:
+                        self.pending = String.new()
+                    else:
+                        self.pending.clear()
+                    start = end
+        if end > start:
+            scan(chunk.get_range(start..end).expect("records"), visitor, &mut self.progress)?
+        if end < chunk.len():
+            self.pending.push_str(chunk.get_range(end..chunk.len()).expect("unfinished record"))
+        self.failed = false
+        return Ok(())
+
+    pub fn finish[T: Visitor](self, visitor: &mut T) -> Result[usize, String]:
+        if self.failed:
+            return Err(String.from("CSV decoder already failed"))
+        var progress = self.progress
+        scan(&self.pending, visitor, &mut progress)?
+        return Ok(progress.rows)
+
+struct Table:
+    rows: Vec[Vec[String]]
+
+impl Visitor for Table:
+    fn start_row(&mut self, width: usize):
+        self.rows.push(Vec.with_capacity(width))
+
+    fn field(&mut self, column: usize, text: &str):
+        let last = self.rows.len() - 1
+        self.rows[last].push(String.from(text))
+
 ## A strict comma-separated table with LF or CRLF records.
 pub fn parse(text: &str) -> Result[Vec[Vec[String]], String]:
-    var rows: Vec[Vec[String]] = []
-    var row: Vec[String] = []
-    var field = String.new()
-    var quoted = false
-    var after_quote = false
-    var cr = false
-    var pending = false
-    var width: usize = 0
-    var line: usize = 1
-    for c in text.chars():
-        if cr:
-            cr = false
-            if c == '\n':
-                continue
-            return Err(f"expected LF after CR at line {line}")
-        if quoted:
-            if c == '"':
-                quoted = false
-                after_quote = true
-            else:
-                if c == '\n':
-                    line += 1
-                field.push(c)
-            continue
-        if c == '"':
-            if after_quote:
-                field.push('"')
-            elif not field.is_empty():
-                return Err(f"unexpected quote at line {line}")
-            quoted = true
-            after_quote = false
-            pending = true
-        elif c == ',' or c == '\n' or c == '\r':
-            row.push(core.mem.take(&mut field))
-            after_quote = false
-            pending = true
-            if c != ',':
-                if width == 0:
-                    width = row.len()
-                if width != row.len():
-                    return Err(f"inconsistent column count at line {line}")
-                rows.push(core.mem.take(&mut row))
-                pending = false
-                cr = c == '\r'
-                line += 1
-        elif after_quote:
-            return Err(f"unexpected text after quote at line {line}")
-        else:
-            field.push(c)
-            pending = true
-    if quoted:
-        return Err(f"unclosed quote at line {line}")
-    if cr:
-        return Err(String.from("expected LF after final CR"))
-    if pending:
-        row.push(field)
-        if width != 0 and width != row.len():
-            return Err(f"inconsistent column count at line {line}")
-        rows.push(row)
-    return Ok(rows)
+    var table = Table(rows=[])
+    let _ = visit(text, &mut table)?
+    return Ok(table.rows)
 
 pub fn write(rows: &Vec[Vec[String]]) -> String:
+    # Count output bytes including the second copy of each interior quote.
+    var size: usize = 0
+    for row in rows:
+        size += 2
+        if not row.is_empty():
+            size += row.len() * 3 - 1
+        for field in row:
+            size += field.len()
+            for b in field.bytes():
+                if *b == 34:
+                    size += 1
     var result = String.new()
+    result.reserve(size)
     for row in rows:
         var first = true
         for field in row:
-            if not first:
-                result.push(',')
-            result.push('"')
-            for c in field.chars():
-                if c == '"':
-                    result.push('"')
-                result.push(c)
-            result.push('"')
+            if first:
+                result.push('"')
+            else:
+                result.push_str("\",\"")
+            let bytes = field.bytes()
+            var start: usize = 0
+            for i in 0..bytes.len():
+                if bytes[i] == 34:
+                    result.push_str(field.get_range(start..i + 1).expect("quote boundary"))
+                    start = i
+            result.push_str(field.get_range(start..bytes.len()).expect("field suffix"))
             first = false
-        result.push_str("\r\n")
+        if first:
+            result.push_str("\r\n")
+        else:
+            result.push_str("\"\r\n")
     return result

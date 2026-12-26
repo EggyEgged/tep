@@ -61,6 +61,29 @@ impl Emitter<'_> {
         format!("ptrtoint (ptr getelementptr ({{ i1, {ty} }}, ptr null, i32 0, i32 1) to {word})")
     }
 
+    // The runtime aligns the payload immediately after TepArc. Let LLVM
+    // fold that layout expression into the address instead of re-reading
+    // the header on every access to a contended cache line.
+    pub(super) fn arc_data(&mut self, handle: &str, elem: &Ty) -> String {
+        self.declare("ptr @tep_rt_arc_data(ptr)");
+        if !self.optimize || self.ptr_width() != 64 {
+            return self.reg(format!("call ptr @tep_rt_arc_data(ptr {handle})"));
+        }
+        let id = self.id();
+        let bad = self.reg(format!("icmp eq ptr {handle}, null"));
+        self.line(format!(
+            "  br i1 {bad}, label %arc_null{id}, label %arc_ok{id}"
+        ));
+        self.line(format!("arc_null{id}:"));
+        self.line("  call ptr @tep_rt_arc_data(ptr null)");
+        self.line("  unreachable");
+        self.line(format!("arc_ok{id}:"));
+        let ty = self.ty(elem);
+        self.reg(format!(
+            "getelementptr inbounds {{ i64, i64, i64, i64, ptr, {ty} }}, ptr {handle}, i32 0, i32 5"
+        ))
+    }
+
     fn sync_drop_fn(&mut self, inner: &Ty) -> String {
         if self.program.world.needs_drop(inner) {
             self.drop_name(inner)
@@ -287,7 +310,6 @@ impl Emitter<'_> {
     }
 
     pub(super) fn drop_sync_contents(&mut self, t: &Ty) -> bool {
-        let word = self.word();
         let Ty::Adt(name, args) = t else {
             return false;
         };
@@ -361,20 +383,10 @@ impl Emitter<'_> {
             }
             "SemaphorePermit" => {
                 let p = self.reg("load ptr, ptr %self");
-                let id = self.id();
-                let valid = self.reg(format!("icmp ne ptr {p}, null"));
+                self.declare("void @tep_rt_semaphore_permit_drop(ptr)");
                 self.line(format!(
-                    "  br i1 {valid}, label %sp_rel{id}, label %sp_skip{id}"
+                    "  call void @tep_rt_semaphore_permit_drop(ptr {p})"
                 ));
-                self.line(format!("sp_rel{id}:"));
-                self.declare(format!("void @tep_rt_semaphore_release(ptr, {word})"));
-                self.line(format!(
-                    "  call void @tep_rt_semaphore_release(ptr {p}, {word} 1)"
-                ));
-                self.declare("void @tep_rt_semaphore_drop(ptr)");
-                self.line(format!("  call void @tep_rt_semaphore_drop(ptr {p})"));
-                self.line(format!("  br label %sp_skip{id}"));
-                self.line(format!("sp_skip{id}:"));
                 true
             }
             "Once" => {
@@ -521,8 +533,10 @@ impl Emitter<'_> {
             SyncOp::ArcDeref => {
                 let r = self.load(body, args[0]);
                 let p = self.reg(format!("load ptr, ptr {r}"));
-                self.declare("ptr @tep_rt_arc_data(ptr)");
-                Ok(self.reg(format!("call ptr @tep_rt_arc_data(ptr {p})")))
+                let Ty::Ref(_, elem) = out else {
+                    bail!("expected reference output for ArcDeref")
+                };
+                Ok(self.arc_data(&p, elem))
             }
             SyncOp::WeakNew => {
                 self.declare("ptr @tep_rt_weak_new()");
@@ -1269,9 +1283,45 @@ impl Emitter<'_> {
                 self.declare(format!(
                     "{atomic_result} @{sym}(ptr, {atomic_arg}, {int_arg})"
                 ));
-                Ok(self.reg(format!(
+                let fallback = format!(
                     "call {atomic_result} @{sym}(ptr {slot}, {atomic_arg} {val}, {int_arg} {order})"
-                )))
+                );
+                if !self.optimize || self.ptr_width() != 64 {
+                    return Ok(self.reg(fallback));
+                }
+
+                // The public wrapper usually inlines with a constant order.
+                // Preserve runtime diagnostics for an invalid order or slot.
+                // LLVM can discard the old value when the caller ignores it.
+                let opcode = match (op_name, suffix.starts_with('u')) {
+                    ("min", true) => "umin",
+                    ("max", true) => "umax",
+                    _ => op_name,
+                };
+                let orders = ["monotonic", "acquire", "release", "acq_rel", "seq_cst"];
+                let id = self.id();
+                let bad = self.reg(format!("icmp eq ptr {slot}, null"));
+                let tag = self.reg(format!("select i1 {bad}, i32 -1, i32 {order}"));
+                // The debug emitter attaches a location per instruction line.
+                let mut cases = String::new();
+                for (i, name) in orders.iter().enumerate() {
+                    write!(cases, " i32 {i}, label %rmw_{name}{id}").unwrap();
+                }
+                self.line(format!("  switch i32 {tag}, label %rmw_bad{id} [{cases} ]"));
+                self.line(format!("rmw_bad{id}:"));
+                let prev = self.reg(fallback);
+                self.line(format!("  br label %rmw_done{id}"));
+                let mut incoming = format!("[ {prev}, %rmw_bad{id} ]");
+                for name in orders {
+                    self.line(format!("rmw_{name}{id}:"));
+                    let prev = self.reg(format!(
+                        "atomicrmw {opcode} ptr {slot}, {c_ty} {val} {name}"
+                    ));
+                    self.line(format!("  br label %rmw_done{id}"));
+                    write!(incoming, ", [ {prev}, %rmw_{name}{id} ]").unwrap();
+                }
+                self.line(format!("rmw_done{id}:"));
+                Ok(self.reg(format!("phi {c_ty} {incoming}")))
             }
         }
     }

@@ -281,10 +281,14 @@ impl Checker<'_> {
                     self.world
                         .resolve_method_for_ty(&elem_d, "less", Some("Ord"), span)?
                 {
-                    let r = elem_d.clone().reference(false);
-                    let fn_ty = Ty::Fn(vec![r.clone(), r], Box::new(Ty::Bool));
-                    let cmp_fn = self.value(fn_ty, Rvalue::Function(key), span);
-                    sort_args.push(cmp_fn);
+                    // Only the prelude's built-in integer order is identical
+                    // to a primitive comparison. Carry custom methods through.
+                    if !matches!(elem_d, Ty::Int(_)) || !self.world.builtin_methods.contains(&key) {
+                        let r = elem_d.clone().reference(false);
+                        let fn_ty = Ty::Fn(vec![r.clone(), r], Box::new(Ty::Bool));
+                        let cmp_fn = self.value(fn_ty, Rvalue::Function(key), span);
+                        sort_args.push(cmp_fn);
+                    }
                 } else if !elem_d.numeric() && elem_d != Ty::Char {
                     return Err(Diagnostic::new(
                         "E0501",
@@ -488,7 +492,7 @@ impl Checker<'_> {
     ) -> DResult<Local> {
         let signature = Ty::Fn(inputs, Box::new(result));
         let id = if let ExprKind::Closure(m, params, body) = &e.kind {
-            self.closure(*m, params, body, Some(&signature), e.span)?
+            self.closure_with_capture_policy(*m, params, body, Some(&signature), e.span, true)?
         } else {
             self.expr(e, None)?
         };

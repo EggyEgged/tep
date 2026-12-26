@@ -157,104 +157,12 @@ impl Emitter<'_> {
                 let data = self.reg(format!("extractvalue {buf_ty} {value}, 0"));
                 let len = self.reg(format!("extractvalue {buf_ty} {value}, 1"));
                 let id = self.id();
-                self.line(format!("  br label %u_pre{id}"));
-                self.line(format!("u_pre{id}:"));
-                self.line(format!("  br label %u_head{id}"));
-                self.line(format!("u_head{id}:"));
-                self.line(format!(
-                    "  %ui{id} = phi {word} [ 0, %u_pre{id} ], [ %ui_next{id}, %u_adv{id} ]"
+                self.declare(format!("{int_result} @tep_rt_valid_utf8(ptr, {word})"));
+                let valid = self.reg(format!(
+                    "call {int_result} @tep_rt_valid_utf8(ptr {data}, {word} {len})"
                 ));
-                let has = self.reg(format!("icmp ult {word} %ui{id}, {len}"));
-                self.line(format!("  br i1 {has}, label %u_byte{id}, label %u_ok{id}"));
-                self.line(format!("u_byte{id}:"));
-                let p0 = self.reg(format!("getelementptr i8, ptr {data}, {word} %ui{id}"));
-                let b0 = self.reg(format!("load i8, ptr {p0}"));
-                let b0z = self.reg(format!("zext i8 {b0} to i32"));
-                let is_ascii = self.reg(format!("icmp ult i32 {b0z}, 128"));
-                self.line(format!(
-                    "  br i1 {is_ascii}, label %u_adv1{id}, label %u_mb{id}"
-                ));
-                self.line(format!("u_adv1{id}:"));
-                let i1 = self.reg(format!("add {word} %ui{id}, 1"));
-                self.line(format!("  br label %u_adv{id}"));
-                self.line(format!("u_mb{id}:"));
-                let too_lo = self.reg(format!("icmp ult i32 {b0z}, 194"));
-                let too_hi = self.reg(format!("icmp ugt i32 {b0z}, 244"));
-                let bad_lead = self.reg(format!("or i1 {too_lo}, {too_hi}"));
-                self.line(format!(
-                    "  br i1 {bad_lead}, label %u_err{id}, label %u_len{id}"
-                ));
-                self.line(format!("u_len{id}:"));
-                let lt224 = self.reg(format!("icmp ult i32 {b0z}, 224"));
-                let lt240 = self.reg(format!("icmp ult i32 {b0z}, 240"));
-                let m23 = self.reg(format!("select i1 {lt240}, {word} 2, {word} 3"));
-                let more = self.reg(format!("select i1 {lt224}, {word} 1, {word} {m23}"));
-                let rem = self.reg(format!("sub {word} {len}, %ui{id}"));
-                let rem1 = self.reg(format!("sub {word} {rem}, 1"));
-                let short = self.reg(format!("icmp ugt {word} {more}, {rem1}"));
-                self.line(format!(
-                    "  br i1 {short}, label %u_err{id}, label %u_init{id}"
-                ));
-                self.line(format!("u_init{id}:"));
-                let m32 = if word == "i32" {
-                    more.clone()
-                } else {
-                    self.reg(format!("trunc {word} {more} to i32"))
-                };
-                let mask = self.reg(format!("lshr i32 63, {m32}"));
-                let scalar0 = self.reg(format!("and i32 {b0z}, {mask}"));
-                self.line(format!("  br label %u_cont{id}"));
-                self.line(format!("u_cont{id}:"));
-                self.line(format!(
-                    "  %uj{id} = phi {word} [ 0, %u_init{id} ], [ %uj1{id}, %u_cont_ok{id} ]"
-                ));
-                self.line(format!(
-                    "  %us{id} = phi i32 [ {scalar0}, %u_init{id} ], [ %us1{id}, %u_cont_ok{id} ]"
-                ));
-                self.line(format!("  %uj1{id} = add {word} %uj{id}, 1"));
-                let off = self.reg(format!("add {word} %ui{id}, %uj1{id}"));
-                let pj = self.reg(format!("getelementptr i8, ptr {data}, {word} {off}"));
-                let bj = self.reg(format!("load i8, ptr {pj}"));
-                let bjz = self.reg(format!("zext i8 {bj} to i32"));
-                let top = self.reg(format!("and i32 {bjz}, 192"));
-                let is_cont = self.reg(format!("icmp eq i32 {top}, 128"));
-                self.line(format!(
-                    "  br i1 {is_cont}, label %u_cont_ok{id}, label %u_err{id}"
-                ));
-                self.line(format!("u_cont_ok{id}:"));
-                let low6 = self.reg(format!("and i32 {bjz}, 63"));
-                let sh = self.reg(format!("shl i32 %us{id}, 6"));
-                self.line(format!("  %us1{id} = or i32 {sh}, {low6}"));
-                let done_j = self.reg(format!("icmp eq {word} %uj1{id}, {more}"));
-                self.line(format!(
-                    "  br i1 {done_j}, label %u_chk{id}, label %u_cont{id}"
-                ));
-                self.line(format!("u_chk{id}:"));
-                let is2 = self.reg(format!("icmp eq {word} {more}, 2"));
-                let ov2 = self.reg(format!("icmp ult i32 %us1{id}, 2048"));
-                let bad2 = self.reg(format!("and i1 {is2}, {ov2}"));
-                let is3 = self.reg(format!("icmp eq {word} {more}, 3"));
-                let ov3 = self.reg(format!("icmp ult i32 %us1{id}, 65536"));
-                let bad3 = self.reg(format!("and i1 {is3}, {ov3}"));
-                let sur_lo = self.reg(format!("icmp uge i32 %us1{id}, 55296"));
-                let sur_hi = self.reg(format!("icmp ule i32 %us1{id}, 57343"));
-                let sur = self.reg(format!("and i1 {sur_lo}, {sur_hi}"));
-                let over = self.reg(format!("icmp ugt i32 %us1{id}, 1114111"));
-                let b12 = self.reg(format!("or i1 {bad2}, {bad3}"));
-                let b34 = self.reg(format!("or i1 {sur}, {over}"));
-                let bad_sc = self.reg(format!("or i1 {b12}, {b34}"));
-                self.line(format!(
-                    "  br i1 {bad_sc}, label %u_err{id}, label %u_advmb{id}"
-                ));
-                self.line(format!("u_advmb{id}:"));
-                let step = self.reg(format!("add {word} {more}, 1"));
-                let imb = self.reg(format!("add {word} %ui{id}, {step}"));
-                self.line(format!("  br label %u_adv{id}"));
-                self.line(format!("u_adv{id}:"));
-                self.line(format!(
-                    "  %ui_next{id} = phi {word} [ {i1}, %u_adv1{id} ], [ {imb}, %u_advmb{id} ]"
-                ));
-                self.line(format!("  br label %u_head{id}"));
+                let ok = self.reg(format!("icmp ne i32 {valid}, 0"));
+                self.line(format!("  br i1 {ok}, label %u_ok{id}, label %u_err{id}"));
                 self.line(format!("u_ok{id}:"));
                 let ok_val = self.reg(format!(
                     "insertvalue {out_ty} zeroinitializer, {buf_ty} {value}, 1, 0"
@@ -589,6 +497,29 @@ impl Emitter<'_> {
         }
         Ok("zeroinitializer".into())
     }
+    pub(super) fn magnitude(&mut self, n: &Int, x: &str) -> (String, String, String) {
+        let ty = self.ty(&Ty::Int(*n));
+        let v = if n.width(self.ptr_width()) == 128 {
+            x.into()
+        } else {
+            let cast = if n.signed { "sext" } else { "zext" };
+            self.reg(format!("{cast} {ty} {x} to i128"))
+        };
+        let (magnitude, neg) = if n.signed {
+            let sign = self.reg(format!("icmp slt i128 {v}, 0"));
+            let inv = self.reg(format!("sub i128 0, {v}"));
+            let abs = self.reg(format!("select i1 {sign}, i128 {inv}, i128 {v}"));
+            let flag = self.reg(format!("zext i1 {sign} to i32"));
+            (abs, flag)
+        } else {
+            (v, "0".into())
+        };
+        let low = self.reg(format!("trunc i128 {magnitude} to i64"));
+        let high = self.reg(format!("lshr i128 {magnitude}, 64"));
+        let high = self.reg(format!("trunc i128 {high} to i64"));
+        (low, high, neg)
+    }
+
     fn print(
         &mut self,
         t: &Ty,
@@ -621,24 +552,7 @@ impl Emitter<'_> {
                 ));
             }
             Ty::Int(n) => {
-                let v = if n.width(self.ptr_width()) == 128 {
-                    x.into()
-                } else {
-                    let cast = if n.signed { "sext" } else { "zext" };
-                    self.reg(format!("{cast} {ty} {x} to i128"))
-                };
-                let (magnitude, neg) = if n.signed {
-                    let sign = self.reg(format!("icmp slt i128 {v}, 0"));
-                    let inv = self.reg(format!("sub i128 0, {v}"));
-                    let abs = self.reg(format!("select i1 {sign}, i128 {inv}, i128 {v}"));
-                    let flag = self.reg(format!("zext i1 {sign} to i32"));
-                    (abs, flag)
-                } else {
-                    (v, "0".into())
-                };
-                let low = self.reg(format!("trunc i128 {magnitude} to i64"));
-                let high = self.reg(format!("lshr i128 {magnitude}, 64"));
-                let high = self.reg(format!("trunc i128 {high} to i64"));
+                let (low, high, neg) = self.magnitude(n, x);
                 if spec.base != 0 {
                     self.declare(format!(
                         "void @tep_rt_fmt_radix(ptr, i64, i64, {int_arg}, {int_arg})"

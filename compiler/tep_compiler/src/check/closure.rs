@@ -227,6 +227,22 @@ impl Checker<'_> {
         expected: Option<&Ty>,
         span: Span,
     ) -> DResult<Local> {
+        self.closure_with_capture_policy(moved, params, expr, expected, span, false)
+    }
+
+    // A stateless parallel callback can keep its symbol in the closure
+    // type across a trampoline. Its empty field tuple occupies no storage,
+    // so InvokeEnv calls the symbol directly with just the original inputs.
+    // Ordinary stateless closures still coerce to function pointers.
+    pub(super) fn closure_with_capture_policy(
+        &mut self,
+        moved: bool,
+        params: &[Name],
+        expr: &Expr,
+        expected: Option<&Ty>,
+        span: Span,
+        keep_symbol: bool,
+    ) -> DResult<Local> {
         let mut free = vec![];
         let mut bound = params.iter().map(|p| p.kind.clone()).collect();
         names(expr, &mut bound, &mut free);
@@ -314,7 +330,7 @@ impl Checker<'_> {
         }
         self.lifted.push((sig, body));
         let signature = Ty::Fn(inputs, Box::new(output));
-        if free.is_empty() {
+        if free.is_empty() && !keep_symbol {
             return Ok(self.value(signature, Rvalue::Function(symbol), span));
         }
         let mut values = vec![];

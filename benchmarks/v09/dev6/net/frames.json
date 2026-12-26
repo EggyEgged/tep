@@ -1,0 +1,446 @@
+{
+  "dev5": {
+    "sha256": "953d1f48f035e5a78aef01d8ca5e14a4c7aa5640769dc6b00142d4c18f63ad4e",
+    "sites": [
+      {
+        "caller": "tep.__poll_____instance28______lib3__AsyncServer_dserve",
+        "bytes": 4560,
+        "instructions": [
+          "4402:\tmov    $0x11d0,%edi",
+          "4407:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____instance47______lib3__handle__async__conn",
+        "bytes": 12536,
+        "instructions": [
+          "6647:\tmov    $0x30f8,%edi",
+          "664c:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____instance47______lib3__handle__async__conn",
+        "bytes": 4448,
+        "instructions": [
+          "88d8:\tmov    $0x1160,%edi",
+          "88dd:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____instance47______lib3__handle__async__conn",
+        "bytes": 4448,
+        "instructions": [
+          "a745:\tmov    $0x1160,%edi",
+          "a74a:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____instance47______lib3__handle__async__conn",
+        "bytes": 200,
+        "instructions": [
+          "aca7:\tmov    $0xc8,%edi",
+          "acac:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dfill",
+        "bytes": 2776,
+        "instructions": [
+          "b265:\tmov    $0xad8,%edi",
+          "b26a:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__body",
+        "bytes": 7408,
+        "instructions": [
+          "c5d5:\tmov    $0x1cf0,%edi",
+          "c5da:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__body",
+        "bytes": 1592,
+        "instructions": [
+          "c71b:\tmov    $0x638,%edi",
+          "c720:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__body",
+        "bytes": 1552,
+        "instructions": [
+          "c8b4:\tmov    $0x610,%edi",
+          "c8b9:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__byte",
+        "bytes": 984,
+        "instructions": [
+          "d9ea:\tmov    $0x3d8,%edi",
+          "d9ef:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__chunked",
+        "bytes": 4488,
+        "instructions": [
+          "f920:\tmov    $0x1188,%edi",
+          "f925:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__chunked",
+        "bytes": 1552,
+        "instructions": [
+          "1034f:\tmov    $0x610,%edi",
+          "10354:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__chunked",
+        "bytes": 4488,
+        "instructions": [
+          "10612:\tmov    $0x1188,%edi",
+          "10617:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__chunked",
+        "bytes": 4488,
+        "instructions": [
+          "1356b:\tmov    $0x1188,%edi",
+          "13570:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__crlf__line",
+        "bytes": 1008,
+        "instructions": [
+          "16936:\tmov    $0x3f0,%edi",
+          "1693b:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__crlf__line",
+        "bytes": 1008,
+        "instructions": [
+          "1708c:\tmov    $0x3f0,%edi",
+          "17091:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__exact",
+        "bytes": 984,
+        "instructions": [
+          "1b189:\tmov    $0x3d8,%edi",
+          "1b18e:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__until__eof",
+        "bytes": 984,
+        "instructions": [
+          "1c711:\tmov    $0x3d8,%edi",
+          "1c716:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__read__next__request__or__shutdown",
+        "bytes": 1600,
+        "instructions": [
+          "2c172:\tmov    $0x640,%edi",
+          "2c177:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__write__response__async__inner",
+        "bytes": 2240,
+        "instructions": [
+          "359a0:\tmov    $0x8c0,%edi",
+          "359a5:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__write__response__async__inner",
+        "bytes": 2240,
+        "instructions": [
+          "35ed8:\tmov    $0x8c0,%edi",
+          "35edd:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_serve__http",
+        "bytes": 1136,
+        "instructions": [
+          "39cfc:\tmov    $0x470,%edi",
+          "39d01:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_serve__http",
+        "bytes": 1480,
+        "instructions": [
+          "3a529:\tmov    $0x5c8,%edi",
+          "3a52e:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_serve__tcp",
+        "bytes": 432,
+        "instructions": [
+          "3bba6:\tmov    $0x1b0,%edi",
+          "3bbab:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "main",
+        "bytes": 784,
+        "instructions": [
+          "3d3c5:\tmov    $0x310,%edi",
+          "3d3ca:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "main",
+        "bytes": 856,
+        "instructions": [
+          "3d3f8:\tmov    $0x358,%edi",
+          "3d3fd:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "main",
+        "bytes": 1424,
+        "instructions": [
+          "3d44b:\tmov    $0x590,%edi",
+          "3d450:\tcall   3f2f0 <tep_rt_async_alloc>"
+        ]
+      }
+    ]
+  },
+  "tep": {
+    "sha256": "a03d0180a3a3b022d1d90b91a660e57f657e3d8bdc2227a64819c05fcc2ab4b3",
+    "sites": [
+      {
+        "caller": "tep.__poll_____instance29______lib3__AsyncServer_dserve",
+        "bytes": 3696,
+        "instructions": [
+          "40d1:\tmov    $0xe70,%edi",
+          "40d6:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____instance48______lib3__handle__async__conn",
+        "bytes": 13168,
+        "instructions": [
+          "61f7:\tmov    $0x3370,%edi",
+          "61fc:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____instance48______lib3__handle__async__conn",
+        "bytes": 1696,
+        "instructions": [
+          "8018:\tmov    $0x6a0,%edi",
+          "801d:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____instance48______lib3__handle__async__conn",
+        "bytes": 1696,
+        "instructions": [
+          "99eb:\tmov    $0x6a0,%edi",
+          "99f0:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____instance48______lib3__handle__async__conn",
+        "bytes": 128,
+        "instructions": [
+          "9f47:\tmov    $0x80,%edi",
+          "9f4c:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dfill",
+        "bytes": 2576,
+        "instructions": [
+          "a4ca:\tmov    $0xa10,%edi",
+          "a4cf:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__body",
+        "bytes": 7184,
+        "instructions": [
+          "b76b:\tmov    $0x1c10,%edi",
+          "b770:\tmov    %rsi,0x10(%rsp)",
+          "b775:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__body",
+        "bytes": 1344,
+        "instructions": [
+          "b811:\tmov    $0x540,%edi",
+          "b816:\tmov    %rsi,%r14",
+          "b819:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__body",
+        "bytes": 1272,
+        "instructions": [
+          "b911:\tmov    $0x4f8,%edi",
+          "b916:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__chunked",
+        "bytes": 2136,
+        "instructions": [
+          "db3b:\tmov    $0x858,%edi",
+          "db40:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__chunked",
+        "bytes": 1272,
+        "instructions": [
+          "e506:\tmov    $0x4f8,%edi",
+          "e50b:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__chunked",
+        "bytes": 2136,
+        "instructions": [
+          "e7c9:\tmov    $0x858,%edi",
+          "e7ce:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__chunked",
+        "bytes": 2136,
+        "instructions": [
+          "116fc:\tmov    $0x858,%edi",
+          "11701:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__crlf__line",
+        "bytes": 888,
+        "instructions": [
+          "14471:\tmov    $0x378,%edi",
+          "14476:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__exact",
+        "bytes": 888,
+        "instructions": [
+          "16ac8:\tmov    $0x378,%edi",
+          "16acd:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__AsyncByteReader_dread__until__eof",
+        "bytes": 888,
+        "instructions": [
+          "17e77:\tmov    $0x378,%edi",
+          "17e7c:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__read__next__request__or__shutdown",
+        "bytes": 1480,
+        "instructions": [
+          "27f87:\tmov    $0x5c8,%edi",
+          "27f8c:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__write__response__async__inner",
+        "bytes": 2280,
+        "instructions": [
+          "2fbf9:\tmov    $0x8e8,%edi",
+          "2fbfe:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__write__response__async__inner",
+        "bytes": 2280,
+        "instructions": [
+          "3017a:\tmov    $0x8e8,%edi",
+          "3017f:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__write__stream__timed",
+        "bytes": 1320,
+        "instructions": [
+          "30b41:\tmov    $0x528,%edi",
+          "30b46:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_____lib3__write__stream__timed",
+        "bytes": 1320,
+        "instructions": [
+          "31469:\tmov    $0x528,%edi",
+          "3146e:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_serve__http",
+        "bytes": 1064,
+        "instructions": [
+          "350fb:\tmov    $0x428,%edi",
+          "35100:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_serve__http",
+        "bytes": 1328,
+        "instructions": [
+          "358de:\tmov    $0x530,%edi",
+          "358e3:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "tep.__poll_serve__tcp",
+        "bytes": 336,
+        "instructions": [
+          "36e06:\tmov    $0x150,%edi",
+          "36e0b:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "main",
+        "bytes": 616,
+        "instructions": [
+          "38535:\tmov    $0x268,%edi",
+          "3853a:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "main",
+        "bytes": 736,
+        "instructions": [
+          "38568:\tmov    $0x2e0,%edi",
+          "3856d:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      },
+      {
+        "caller": "main",
+        "bytes": 1328,
+        "instructions": [
+          "385bb:\tmov    $0x530,%edi",
+          "385c0:\tcall   3a270 <tep_rt_async_alloc>"
+        ]
+      }
+    ]
+  }
+}

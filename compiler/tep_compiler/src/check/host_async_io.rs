@@ -179,8 +179,12 @@ impl Checker<'_> {
                     span,
                 ))
             }
-            "tcp_write_all" => {
-                let vals = self.aio_async_args(vec![u64_ty, bytes], args, span)?;
+            "tcp_write_all" | "tcp_write_pair" => {
+                let mut inputs = vec![u64_ty, bytes.clone()];
+                if method == "tcp_write_pair" {
+                    inputs.push(bytes);
+                }
+                let vals = self.aio_async_args(inputs, args, span)?;
                 let out_ty = self.aio_expected_future_result(expected, Ty::Unit, span)?;
                 Ok(self.value(
                     out_ty,

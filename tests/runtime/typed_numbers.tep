@@ -1,0 +1,31 @@
+import std.env
+import std.json
+
+fn main():
+    let args = env.args().expect("arguments")
+    for i in 1..args.len():
+        let text = args[i].as_str()
+        let signed: Result[Vec[i64], json.Error] = json.decode(text)
+        match signed:
+            case Err(e):
+                print(e)
+            case Ok(v):
+                print(json.encode(&v).expect("signed"))
+        let unsigned: Result[Vec[usize], json.Error] = json.decode(text)
+        match unsigned:
+            case Err(e):
+                print(e)
+            case Ok(v):
+                print(json.encode(&v).expect("unsigned"))
+        let small: Result[Vec[u8], json.Error] = json.decode(text)
+        match small:
+            case Err(e):
+                print(e)
+            case Ok(v):
+                print(json.encode(&v).expect("narrow"))
+        let scalar: Result[i32, json.Error] = json.decode(text)
+        match scalar:
+            case Err(e):
+                print(e)
+            case Ok(n):
+                print(n)

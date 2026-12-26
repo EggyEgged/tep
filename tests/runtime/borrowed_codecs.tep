@@ -1,0 +1,78 @@
+import std.csv
+import std.json
+import std.io
+
+struct Fields:
+    values: Vec[String]
+
+impl csv.Visitor for Fields:
+    fn field(&mut self, column: usize, text: &str):
+        assert(column == self.values.len() % 3)
+        self.values.push(String.from(text))
+
+fn chunks(parts: &[&str]) -> Result[usize, String]:
+    var fields = Fields(values=[])
+    var decoder = csv.Decoder.new()
+    for p in parts:
+        decoder.feed(*p, &mut fields)?
+    return decoder.finish(&mut fields)
+
+fn main():
+    let sample = "λ,\"x\"\"y\nz\",\r\n,,🐍\n1,2,3"
+    for split in 0..sample.len() + 1:
+        match sample.get_range(0..split):
+            case None:
+                pass
+            case Some(left):
+                let right = sample.get_range(split..sample.len()).expect("suffix")
+                var fields = Fields(values=[])
+                var decoder = csv.Decoder.new()
+                decoder.feed(left, &mut fields).expect("first")
+                decoder.feed("", &mut fields).expect("empty")
+                decoder.feed(right, &mut fields).expect("second")
+                assert(decoder.finish(&mut fields).expect("valid") == 3)
+                assert(fields.values.len() == 9)
+                assert(fields.values[0].as_str() == "λ" and fields.values[1].as_str() == "x\"y\nz")
+                assert(fields.values[2].is_empty() and fields.values[5].as_str() == "🐍")
+                assert(fields.values[8].as_str() == "3")
+    assert(chunks(&["a,b,c\n", "a,b\r"]).unwrap_err().as_str() == "inconsistent column count at line 2")
+    assert(chunks(&["a,b,c\n", "a,\"b\n", "cc"]).unwrap_err().as_str() == "unclosed quote at line 3")
+    assert(chunks(&["a,b,c\r", "x"]).unwrap_err().as_str() == "expected LF after CR at line 2")
+    var bad = csv.Decoder.new()
+    var fields = Fields(values=[])
+    assert(bad.feed("a,\"b\"x,c\n", &mut fields).is_err())
+    assert(bad.feed("", &mut fields).is_err() and bad.finish(&mut fields).is_err())
+
+    for text in ["{}", " [ ] ", " \"\\uD83D\\uDC0D\"  ", " { \"x\" : 1e02, \"x\": [ {},true , -0, \"a b\" ] } \n"]:
+        let doc = json.parse(text).expect("valid")
+        for pretty in [true, false]:
+            let out = json.reformat(text, pretty).expect("format")
+            assert(out.as_str() == doc.format(pretty).as_str())
+    for text in ["[1e999]", "{\"λ\":\n\"\\uD800\"}", "[1,]", "0x", "true false", "\"\n\""]:
+        let ordinary = json.parse(text).unwrap_err()
+        let direct = json.reformat(text, false).unwrap_err()
+        assert(ordinary.line == direct.line and ordinary.column == direct.column)
+        assert(ordinary.message.as_str() == direct.message.as_str())
+    let ints: Vec[i64] = json.decode("[-9223372036854775808, -0, 9223372036854775807]").expect("signed")
+    assert(json.encode(&ints).expect("int").as_str() == "[-9223372036854775808,0,9223372036854775807]")
+    let positive: Vec[u64] = json.decode("\n[18446744073709551615, 0]\r").expect("unsigned")
+    assert(positive[0] == u64.MAX)
+    let signed: Result[Vec[u64], json.Error] = json.decode("[-0]")
+    assert(signed.is_err())
+    let narrow: Result[Vec[i8], json.Error] = json.decode("[127,128]")
+    assert(narrow.unwrap_err().message.as_str() == "[1]: expected i8")
+    for bad_input in ["[00]", "[+1]", "[01]", "[-01]", "[1,]", "[1,\u{b}2]", "[1.0]", "[1e0]"]:
+        let result: Result[Vec[i64], json.Error] = json.decode(bad_input)
+        assert(result.is_err())
+    let malformed: Result[Vec[u8], json.Error] = json.decode("[256,]")
+    assert(malformed.unwrap_err().message.as_str() == "expected JSON value")
+
+    for raw in ["", "\n", "x\r\ny\r", "  λ\t\n\n🦀\n", "\t ", "a\0b"]:
+        var words = io.Words.new(raw)
+        var n: usize = 0
+        for line in raw.lines():
+            for w in line.split_whitespace():
+                assert(words.next().expect("word") == w)
+            n += 1
+        assert(words.next().is_none() and words.next().is_none())
+        assert(words.line_count() == n)

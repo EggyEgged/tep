@@ -1,0 +1,42 @@
+import std.env
+import std.par
+import std.sync
+
+fn bump(piece: &mut [usize]):
+    piece[0] += 1
+
+fn run(n: usize, reps: usize, mode: usize) -> usize:
+    var total: usize = 0
+    if mode == 1:
+        for r in 0..reps:
+            let map: sync.ConcurrentMap[usize, usize] = sync.ConcurrentMap.new()
+            for i in 0..n:
+                let _ = map.insert(i, i + r)
+            for i in 0..n:
+                total += map.get(&i).expect("key")
+        return total
+    var data: Vec[usize] = Vec.with_capacity(n)
+    for i in 0..n:
+        data.push(i)
+    for r in 0..reps:
+        if mode == 0:
+            par.chunks_mut(&mut data, 1, |part| bump(part))
+        else:
+            for i in 0..n:
+                if mode == 2:
+                    data[i] = (i * 37 + r) % 1009
+                else:
+                    data[i] = ((i * 76543 + r) ^ (i * 363287)) % 40000000
+            par.sort(&mut data)
+        for i in 0..n:
+            total = total.wrapping_add((i + 1).wrapping_mul(data[i]))
+    return total
+
+fn main():
+    let args = env.args().expect("args")
+    let n = args[1].parse_usize().expect("n")
+    let reps = args[2].parse_usize().expect("repetitions")
+    let mode = args[3].parse_usize().expect("mode")
+    let pool = par.ParPool.new(4).expect("pool")
+    print(pool.install(|| run(n, reps, mode)))
+    pool.shutdown()

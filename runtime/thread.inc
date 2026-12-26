@@ -481,7 +481,7 @@ typedef struct TepThreadHandle {
     size_t name_len;
     TepThreadEntry entry;
     void *env_buf;
-    TepDropFn env_drop;
+    _Alignas(void *) unsigned char inline_env[sizeof(void *)];
     void *ret_buf;
     size_t ret_size;
     TepDropFn ret_drop;
@@ -489,8 +489,12 @@ typedef struct TepThreadHandle {
     TepCurrentThread *init_ct;
     _Atomic int state;
     _Atomic int joined;
-    int is_scoped;
+    unsigned char is_scoped, inline_ret;
 } TepThreadHandle;
+
+static void tep_thread_free_result(TepThreadHandle *h) {
+    if (!h->inline_ret) tep_thread_free_slot(h->ret_buf);
+}
 
 static void *tep_thread_trampoline(void *arg) {
     TepThreadHandle *h = (TepThreadHandle *)arg;
@@ -507,7 +511,7 @@ static void *tep_thread_trampoline(void *arg) {
     void *env_buf = h->env_buf;
     void *ret_buf = h->ret_buf;
     entry(env_buf, ret_buf);
-    tep_thread_free_slot(env_buf);
+    if (env_buf != h->inline_env) tep_thread_free_slot(env_buf);
 
     if (!h->is_scoped) {
         int expected = TEP_THREAD_RUNNING;
@@ -515,7 +519,7 @@ static void *tep_thread_trampoline(void *arg) {
                 &h->state, &expected, TEP_THREAD_FINISHED,
                 memory_order_acq_rel, memory_order_acquire)) {
             if (h->ret_drop) h->ret_drop(h->ret_buf);
-            tep_thread_free_slot(h->ret_buf);
+            tep_thread_free_result(h);
             tep_parker_release(h->parker);
             free(h->name);
             free(h);
@@ -537,20 +541,33 @@ static int tep_thread_spawn_common(TepThreadEntry entry,
     *out_handle = NULL;
     tep_thread_ensure_init();
 
-    TepThreadHandle *h = (TepThreadHandle *)calloc(1, sizeof(*h));
+    // The entry owns its captures after a successful spawn. A one-word
+    // capture fits where the unused drop pointer previously lived.
+    (void)env_drop;
+    int inline_ret = ret_size && ret_size <= sizeof(void *)
+                     && ret_align <= _Alignof(TepThreadHandle);
+    TepThreadHandle *h = calloc(1, sizeof(*h) + (inline_ret ? ret_size : 0));
     if (!h) return ENOMEM;
-
-    int rc = tep_thread_alloc_slot(env_size, env_align, &h->env_buf);
-    if (rc != 0) {
-        free(h);
-        return rc;
+    int rc;
+    if (env_size && env_size <= sizeof(h->inline_env) && env_align <= _Alignof(void *)) {
+        h->env_buf = h->inline_env;
+    } else {
+        rc = tep_thread_alloc_slot(env_size, env_align, &h->env_buf);
+        if (rc != 0) {
+            free(h);
+            return rc;
+        }
     }
-    if (env_size > 0) memcpy(h->env_buf, env_src, env_size);
-    h->env_drop = env_drop;
+    if (env_size) memcpy(h->env_buf, env_src, env_size);
 
-    rc = tep_thread_alloc_slot(ret_size, ret_align, &h->ret_buf);
-    if (rc != 0) goto fail_drop_env;
-    if (ret_size > 0) memset(h->ret_buf, 0, ret_size);
+    if (inline_ret) {
+        h->ret_buf = h + 1;
+        h->inline_ret = 1;
+    } else {
+        rc = tep_thread_alloc_slot(ret_size, ret_align, &h->ret_buf);
+        if (rc != 0) goto fail_drop_env;
+        if (ret_size) memset(h->ret_buf, 0, ret_size);
+    }
 
     if (name_len > 0) {
         h->name = (char *)malloc(name_len);
@@ -615,8 +632,8 @@ fail_unregister:
     h->init_ct = NULL;
 fail_drop_env:
     // On failure the caller still owns the environment and drops it outside the scope lock.
-    tep_thread_free_slot(h->env_buf);
-    tep_thread_free_slot(h->ret_buf);
+    if (h->env_buf != h->inline_env) tep_thread_free_slot(h->env_buf);
+    tep_thread_free_result(h);
     tep_parker_release(h->parker);
     free(h->name);
     free(h);
@@ -641,7 +658,7 @@ void tep_rt_thread_join(void *handle, void *out_ret) {
     if (h->is_scoped) tep_rt_panic("thread", "cannot join scoped handle with thread_join", 41);
     (void)pthread_join(h->pthread, NULL);
     if (h->ret_size > 0 && out_ret) memcpy(out_ret, h->ret_buf, h->ret_size);
-    tep_thread_free_slot(h->ret_buf);
+    tep_thread_free_result(h);
     tep_parker_release(h->parker);
     free(h->name);
     free(h);
@@ -660,7 +677,7 @@ void tep_rt_thread_detach_or_drop(void *handle) {
     } else {
         (void)pthread_join(pt, NULL);
         if (h->ret_drop) h->ret_drop(h->ret_buf);
-        tep_thread_free_slot(h->ret_buf);
+        tep_thread_free_result(h);
         tep_parker_release(h->parker);
         free(h->name);
         free(h);
@@ -752,7 +769,7 @@ void tep_rt_scope_join(void *handle, void *out_ret) {
     (void)pthread_join(h->pthread, NULL);
     if (h->ret_size > 0 && out_ret) memcpy(out_ret, h->ret_buf, h->ret_size);
     if (!out_ret && h->ret_drop) h->ret_drop(h->ret_buf);
-    tep_thread_free_slot(h->ret_buf);
+    tep_thread_free_result(h);
     h->ret_buf = NULL;
 }
 
@@ -771,7 +788,7 @@ void tep_rt_scope_finish(void *scope) {
         if (atomic_exchange_explicit(&h->joined, 1, memory_order_acq_rel) == 0) {
             (void)pthread_join(h->pthread, NULL);
             if (h->ret_drop) h->ret_drop(h->ret_buf);
-            tep_thread_free_slot(h->ret_buf);
+            tep_thread_free_result(h);
             h->ret_buf = NULL;
         }
         tep_parker_release(h->parker);
@@ -935,18 +952,31 @@ void tep_rt_tls_destroy(void *tls_ptr) {
 
 // ---- ThreadPool and work queue ----
 
-typedef struct TepPoolTask {
-    TepThreadEntry entry;
-    void *env_buf;
-    void *ret_buf;
-    size_t ret_size;
-    TepDropFn ret_drop;
-    int has_handle;
+// Each handle can be joined OR discarded exactly once. Its owner and
+// the worker exchange a state pointer. Only a join that may block needs
+// a condition variable. The worker finishes using the stack waiter
+// before the joiner can leave the predicate loop and destroy it.
+typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     int done;
-    int dropped;
+} TepPoolWaiter;
+
+static char tep_pool_finished;
+static char tep_pool_dropped;
+
+typedef struct TepPoolTask {
+    TepThreadEntry entry;
+    union {
+        void *ptr;
+        unsigned char bytes[sizeof(void *)];
+    } env;
+    void *ret_buf;
+    size_t ret_size;
+    TepDropFn ret_drop;
+    _Atomic(void *) state; // NULL, one of the sentinels above, or a waiter
     struct TepPoolTask *next;
+    unsigned char has_handle, small_env, separate_ret;
 } TepPoolTask;
 
 typedef struct TepPool {
@@ -960,7 +990,7 @@ typedef struct TepPool {
     TepPoolTask *tail;
     size_t queued;
     size_t active;
-    int shutting_down;
+    _Atomic int shutting_down;
     int joining;
     int joined;
 } TepPool;
@@ -970,12 +1000,18 @@ typedef struct TepPoolWorkerArg {
     TepCurrentThread *ct;
 } TepPoolWorkerArg;
 
+static void tep_pool_free_env(TepPoolTask *task) {
+    if (!task->small_env) tep_thread_free_slot(task->env.ptr);
+}
+
+static void tep_pool_free_task(TepPoolTask *task) {
+    if (task->separate_ret) tep_thread_free_slot(task->ret_buf);
+    free(task);
+}
+
 static void tep_pool_task_destroy_with_ret(TepPoolTask *task) {
     if (task->ret_drop) task->ret_drop(task->ret_buf);
-    tep_thread_free_slot(task->ret_buf);
-    pthread_cond_destroy(&task->cv);
-    pthread_mutex_destroy(&task->mu);
-    free(task);
+    tep_pool_free_task(task);
 }
 
 static void *tep_pool_worker(void *raw_arg) {
@@ -990,8 +1026,8 @@ static void *tep_pool_worker(void *raw_arg) {
     }
     tep_thread_set_os_name("tep-pool", 8);
 
+    pthread_mutex_lock(&p->mu);
     for (;;) {
-        pthread_mutex_lock(&p->mu);
         while (p->head == NULL && !p->shutting_down) {
             pthread_cond_wait(&p->work_cv, &p->mu);
         }
@@ -1007,27 +1043,31 @@ static void *tep_pool_worker(void *raw_arg) {
         p->active += 1;
         pthread_mutex_unlock(&p->mu);
 
-        task->entry(task->env_buf, task->ret_buf);
-        tep_thread_free_slot(task->env_buf);
-        task->env_buf = NULL;
+        void *env = task->small_env ? (void *)task->env.bytes : task->env.ptr;
+        task->entry(env, task->ret_buf);
+        tep_pool_free_env(task);
 
         if (task->has_handle) {
-            pthread_mutex_lock(&task->mu);
-            task->done = 1;
-            if (task->dropped) {
-                pthread_mutex_unlock(&task->mu);
+            // Publish the result. A late join/drop may immediately free
+            // task after this exchange, so touch it only if drop was first.
+            void *owner = atomic_exchange_explicit(&task->state, &tep_pool_finished,
+                                                   memory_order_acq_rel);
+            if (owner == &tep_pool_dropped) {
                 tep_pool_task_destroy_with_ret(task);
-            } else {
-                pthread_cond_signal(&task->cv);
-                pthread_mutex_unlock(&task->mu);
+            } else if (owner) {
+                TepPoolWaiter *w = owner;
+                pthread_mutex_lock(&w->mu);
+                w->done = 1;
+                pthread_cond_signal(&w->cv);
+                pthread_mutex_unlock(&w->mu);
             }
         } else {
             free(task);
         }
 
         pthread_mutex_lock(&p->mu);
+        // Retire this task and take the next one under one queue lock.
         p->active -= 1;
-        pthread_mutex_unlock(&p->mu);
     }
     return NULL;
 }
@@ -1065,6 +1105,7 @@ void *tep_rt_pool_new(size_t num_threads) {
         return NULL;
     }
 
+    atomic_init(&p->shutting_down, 0);
     p->num_threads = num_threads;
     for (size_t i = 0; i < num_threads; ++i) {
         TepParker *parker = tep_parker_new();
@@ -1111,49 +1152,46 @@ static int tep_pool_enqueue(TepPool *p, TepThreadEntry entry,
         *out_handle = NULL;
     }
 
-    pthread_mutex_lock(&p->mu);
-    if (p->shutting_down) {
-        pthread_mutex_unlock(&p->mu);
-        return ESHUTDOWN;
-    }
-    pthread_mutex_unlock(&p->mu);
+    // Preserve the closed-pool error before doing any allocation. The
+    // second test under the queue mutex orders publication vs shutdown.
+    if (atomic_load_explicit(&p->shutting_down, memory_order_acquire)) return ESHUTDOWN;
 
-    TepPoolTask *task = (TepPoolTask *)calloc(1, sizeof(*task));
+    // Results live exactly as long as their task. Captures may die much
+    // earlier, so only inline those that fit in the existing pointer slot.
+    int separate = ret_align > _Alignof(TepPoolTask);
+    size_t tail = separate ? 0 : ret_size;
+    if (tail > SIZE_MAX - sizeof(TepPoolTask)) return ENOMEM;
+    TepPoolTask *task = calloc(1, sizeof(*task) + tail);
     if (!task) return ENOMEM;
 
-    int rc = tep_thread_alloc_slot(env_size, env_align, &task->env_buf);
-    if (rc != 0) {
-        free(task);
-        return rc;
-    }
-    if (env_size > 0) memcpy(task->env_buf, env_src, env_size);
-
-    rc = tep_thread_alloc_slot(ret_size, ret_align, &task->ret_buf);
-    if (rc != 0) {
-        tep_thread_free_slot(task->env_buf);
-        free(task);
-        return rc;
-    }
-    if (ret_size > 0) memset(task->ret_buf, 0, ret_size);
-
-    if (has_handle) {
-        rc = pthread_mutex_init(&task->mu, NULL);
-        if (rc != 0) {
-            tep_thread_free_slot(task->ret_buf);
-            tep_thread_free_slot(task->env_buf);
+    int rc;
+    task->small_env = env_size > 0 && env_size <= sizeof(task->env.bytes)
+                      && env_align <= _Alignof(void *);
+    if (task->small_env) {
+        memcpy(task->env.bytes, env_src, env_size);
+    } else {
+        rc = tep_thread_alloc_slot(env_size, env_align, &task->env.ptr);
+        if (rc) {
             free(task);
             return rc;
         }
-        rc = pthread_cond_init(&task->cv, NULL);
-        if (rc != 0) {
-            pthread_mutex_destroy(&task->mu);
-            tep_thread_free_slot(task->ret_buf);
-            tep_thread_free_slot(task->env_buf);
+        if (env_size) memcpy(task->env.ptr, env_src, env_size);
+    }
+
+    task->separate_ret = separate;
+    if (separate) {
+        rc = tep_thread_alloc_slot(ret_size, ret_align, &task->ret_buf);
+        if (rc) {
+            tep_pool_free_env(task);
             free(task);
             return rc;
         }
+        if (ret_size) memset(task->ret_buf, 0, ret_size);
+    } else {
+        task->ret_buf = ret_size ? (void *)(task + 1) : &tep_thread_zst_storage;
     }
 
+    atomic_init(&task->state, NULL);
     task->entry = entry;
     task->ret_size = ret_size;
     task->ret_drop = ret_drop;
@@ -1162,13 +1200,8 @@ static int tep_pool_enqueue(TepPool *p, TepThreadEntry entry,
     pthread_mutex_lock(&p->mu);
     if (p->shutting_down) {
         pthread_mutex_unlock(&p->mu);
-        if (has_handle) {
-            pthread_cond_destroy(&task->cv);
-            pthread_mutex_destroy(&task->mu);
-        }
-        tep_thread_free_slot(task->ret_buf);
-        tep_thread_free_slot(task->env_buf);
-        free(task);
+        tep_pool_free_env(task);
+        tep_pool_free_task(task);
         return ESHUTDOWN;
     }
     if (p->tail) p->tail->next = task;
@@ -1202,28 +1235,28 @@ int tep_rt_pool_submit(void *pool, TepThreadEntry entry,
 void tep_rt_pool_task_join(void *handle, void *out_ret) {
     TepPoolTask *task = (TepPoolTask *)handle;
     if (!task) return;
-    pthread_mutex_lock(&task->mu);
-    while (!task->done) {
-        pthread_cond_wait(&task->cv, &task->mu);
+    if (atomic_load_explicit(&task->state, memory_order_acquire) != &tep_pool_finished) {
+        TepPoolWaiter waiter = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0 };
+        void *expected = NULL;
+        if (atomic_compare_exchange_strong_explicit(&task->state, &expected, &waiter,
+                                                    memory_order_acq_rel, memory_order_acquire)) {
+            pthread_mutex_lock(&waiter.mu);
+            while (!waiter.done) pthread_cond_wait(&waiter.cv, &waiter.mu);
+            pthread_mutex_unlock(&waiter.mu);
+        }
+        pthread_cond_destroy(&waiter.cv);
+        pthread_mutex_destroy(&waiter.mu);
     }
-    pthread_mutex_unlock(&task->mu);
     if (task->ret_size > 0 && out_ret) memcpy(out_ret, task->ret_buf, task->ret_size);
-    tep_thread_free_slot(task->ret_buf);
-    pthread_cond_destroy(&task->cv);
-    pthread_mutex_destroy(&task->mu);
-    free(task);
+    tep_pool_free_task(task);
 }
 
 void tep_rt_pool_task_drop(void *handle) {
     TepPoolTask *task = (TepPoolTask *)handle;
     if (!task) return;
-    pthread_mutex_lock(&task->mu);
-    if (task->done) {
-        pthread_mutex_unlock(&task->mu);
+    if (atomic_exchange_explicit(&task->state, &tep_pool_dropped,
+                                 memory_order_acq_rel) == &tep_pool_finished) {
         tep_pool_task_destroy_with_ret(task);
-    } else {
-        task->dropped = 1;
-        pthread_mutex_unlock(&task->mu);
     }
 }
 

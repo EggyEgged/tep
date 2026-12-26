@@ -123,6 +123,12 @@ typedef struct {
     TepDropFn drop_fn;
 } TepArc;
 
+#if UINTPTR_MAX == UINT64_MAX
+// The optimized Arc projection in emit/sync.rs rounds this size up to
+// the payload's ABI alignment. Other pointer widths call tep_rt_arc_data.
+_Static_assert(sizeof(TepArc) == 40 && _Alignof(TepArc) == 8, "Arc payload layout");
+#endif
+
 void *tep_rt_arc_new(const void *item, size_t size, size_t align, TepDropFn drop_fn) {
     size_t data_offset = 0;
     TepArc *hdr = tep_sync_alloc_struct(sizeof(TepArc), _Alignof(TepArc), size, align, &data_offset);
@@ -628,8 +634,18 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     size_t permits;
-    _Atomic size_t refs;
+    size_t refs;
+    size_t waiting;
 } TepSemaphore;
+
+// All permit transitions already hold mu, so it also serializes owner
+// and permit references. Only the last releaser destroys the semaphore.
+static void tep_semaphore_take_locked(TepSemaphore *sem) {
+    if (sem->refs >= PTRDIFF_MAX)
+        tep_sync_panic("sync", "too many outstanding guards");
+    ++sem->refs;
+    --sem->permits;
+}
 
 void *tep_rt_semaphore_new(size_t initial) {
     TepSemaphore *s = malloc(sizeof(TepSemaphore));
@@ -639,7 +655,8 @@ void *tep_rt_semaphore_new(size_t initial) {
         tep_sync_panic("semaphore", "mutex_init failed");
     }
     tep_sync_cond_init_monotonic(&s->cv);
-    atomic_init(&s->refs, 1);
+    s->refs = 1;
+    s->waiting = 0;
     s->permits = initial;
     return s;
 }
@@ -650,14 +667,15 @@ void tep_rt_semaphore_acquire(void *s) {
     if (pthread_mutex_lock(&sem->mu) != 0)
         tep_sync_panic("semaphore", "mutex_lock failed");
     while (sem->permits == 0) {
+        ++sem->waiting;
         int rc = pthread_cond_wait(&sem->cv, &sem->mu);
+        --sem->waiting;
         if (rc != 0) {
             pthread_mutex_unlock(&sem->mu);
             tep_sync_panic("semaphore", "cond_wait failed");
         }
     }
-    tep_sync_retain(&sem->refs);
-    sem->permits -= 1;
+    tep_semaphore_take_locked(sem);
     pthread_mutex_unlock(&sem->mu);
 }
 
@@ -668,8 +686,7 @@ int tep_rt_semaphore_try_acquire(void *s) {
         tep_sync_panic("semaphore", "mutex_lock failed");
     int ok = 0;
     if (sem->permits > 0) {
-        tep_sync_retain(&sem->refs);
-        sem->permits -= 1;
+        tep_semaphore_take_locked(sem);
         ok = 1;
     }
     pthread_mutex_unlock(&sem->mu);
@@ -684,7 +701,9 @@ int tep_rt_semaphore_acquire_timeout_ms(void *s, uint64_t ms) {
     if (pthread_mutex_lock(&sem->mu) != 0)
         tep_sync_panic("semaphore", "mutex_lock failed");
     while (sem->permits == 0) {
+        ++sem->waiting;
         int rc = tep_cond_wait_until(&sem->cv, &sem->mu, &ts);
+        --sem->waiting;
         if (rc == ETIMEDOUT) {
             if (sem->permits > 0) break;
             pthread_mutex_unlock(&sem->mu);
@@ -695,16 +714,12 @@ int tep_rt_semaphore_acquire_timeout_ms(void *s, uint64_t ms) {
             tep_sync_panic("semaphore", "cond_timedwait failed");
         }
     }
-    tep_sync_retain(&sem->refs);
-    sem->permits -= 1;
+    tep_semaphore_take_locked(sem);
     pthread_mutex_unlock(&sem->mu);
     return 1;
 }
 
-void tep_rt_semaphore_release(void *s, size_t permits) {
-    if (!s) tep_sync_panic("semaphore", "null Semaphore pointer");
-    if (permits == 0) return;
-    TepSemaphore *sem = (TepSemaphore *)s;
+static void tep_semaphore_release(TepSemaphore *sem, size_t permits, int drop_ref) {
     if (pthread_mutex_lock(&sem->mu) != 0)
         tep_sync_panic("semaphore", "mutex_lock failed");
     if (permits > SIZE_MAX - sem->permits) {
@@ -712,9 +727,28 @@ void tep_rt_semaphore_release(void *s, size_t permits) {
         tep_sync_panic("semaphore", "permit overflow");
     }
     sem->permits += permits;
-    int rc = permits == 1 ? pthread_cond_signal(&sem->cv) : pthread_cond_broadcast(&sem->cv);
+    int rc = 0;
+    if (permits && sem->waiting)
+        rc = permits == 1 ? pthread_cond_signal(&sem->cv) : pthread_cond_broadcast(&sem->cv);
+    int last = drop_ref && --sem->refs == 0;
     pthread_mutex_unlock(&sem->mu);
     if (rc != 0) tep_sync_panic("semaphore", "cond_signal failed");
+    if (last) {
+        if (pthread_cond_destroy(&sem->cv) != 0)
+            tep_sync_panic("semaphore", "cond_destroy failed");
+        if (pthread_mutex_destroy(&sem->mu) != 0)
+            tep_sync_panic("semaphore", "mutex_destroy failed");
+        free(sem);
+    }
+}
+
+void tep_rt_semaphore_release(void *s, size_t permits) {
+    if (!s) tep_sync_panic("semaphore", "null Semaphore pointer");
+    if (permits) tep_semaphore_release(s, permits, 0);
+}
+
+void tep_rt_semaphore_permit_drop(void *s) {
+    if (s) tep_semaphore_release(s, 1, 1);
 }
 
 size_t tep_rt_semaphore_available(void *s) {
@@ -728,14 +762,7 @@ size_t tep_rt_semaphore_available(void *s) {
 }
 
 void tep_rt_semaphore_drop(void *s) {
-    if (!s) return;
-    if (!tep_sync_last(&((TepSemaphore *)s)->refs)) return;
-    TepSemaphore *sem = (TepSemaphore *)s;
-    if (pthread_cond_destroy(&sem->cv) != 0)
-        tep_sync_panic("semaphore", "cond_destroy failed");
-    if (pthread_mutex_destroy(&sem->mu) != 0)
-        tep_sync_panic("semaphore", "mutex_destroy failed");
-    free(sem);
+    if (s) tep_semaphore_release(s, 0, 1);
 }
 
 // ---------------------------------------------------------------------------

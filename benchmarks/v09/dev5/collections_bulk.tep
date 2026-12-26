@@ -1,0 +1,44 @@
+import alloc.collections.BinaryHeap
+import alloc.collections.HashMap
+
+# Start from one owned batch. Consume up to 32 maxima, and drop the remainder.
+fn heap(which: usize, n: usize, seed: usize) -> usize:
+    var batch: Vec[usize] = Vec.with_capacity(n)
+    for i in 0..n:
+        batch.push(((i + seed) * 48271) % 65521)
+    var q: BinaryHeap[usize] = BinaryHeap.new()
+    if which == 0:
+        for item in batch:
+            q.push(item)
+    elif which == 1:
+        q.extend(batch)
+    else:
+        q = BinaryHeap.from_vec(batch)
+    assert(q.len() == n)
+    var total: usize = 0
+    for i in 0..32:
+        if q.is_empty():
+            break
+        total += (i + 1) * q.pop().expect("max")
+    return total
+
+# The lowercased keys include a non-ASCII scalar and an empty string.
+fn words(owned: bool, n: usize, seed: usize) -> usize:
+    let tokens: [&str; 8] = ["Hello", "HELLO", "tEp", "TEP", "é", "É", "", "é"]
+    var counts: HashMap[String, usize] = HashMap.new()
+    for i in 0..n:
+        let word = tokens[(i + seed) % 8]
+        if owned:
+            *counts.get_or_insert(word.to_ascii_lowercase(), 0) += 1
+        else:
+            *counts.get_or_insert_ascii_lowercase(word, 0) += 1
+    var checksum = counts.len()
+    for (key, count) in counts.iter():
+        checksum += (key.len() + 1) * *count
+    return checksum
+
+@export("collections_bulk")
+pub extern "C" fn collections_bulk(which: usize, n: usize, seed: usize) -> usize:
+    if which < 3:
+        return heap(which, n, seed)
+    return words(which == 3, n, seed)

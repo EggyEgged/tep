@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+### 0.9.0-dev.6 · concurrency, parallelism and networking
+
+- Stored eligible directly awaited children in the pinned parent. Reduced
+  task and cancellation storage, made the join registration atomic and
+  let the reactor make progress during repeated root self-wakes.
+- Specialized ordered atomics, worker scheduling, ring notification and
+  integer sorting. Inlined eligible stateless parallel iterator callbacks.
+  Fixed a parallel partition error that could create a
+  slice starting beyond the input when rounding up the chunk length.
+- Indexed readiness events by generation. Added `TcpStream.write_vectored`
+  and used contiguous scans and fewer temporary allocations for HTTP.
+  Buffered file readers and writers now process runs of bytes.
+- Added `json.append_quoted`. The task API writes its known response
+  schema directly while retaining the generic limit checks on large lists.
+- Added race and lifetime tests, differential protocol and file fixtures,
+  a ten-way [study](docs/performance/DEV6.md) and separate scheduler,
+  worker and loopback comparisons. See the [adverse results](benchmarks/v09/reports/linux-x64-dev6/REGRESSIONS.md).
+
+### 0.9.0-dev.5 · algorithms and standard library
+
+- Specialized native integer sorting and deduplication. Added bulk heap
+  insertion, borrowed string queries, ASCII-folded insertion and bulk
+  initialization of proven vacant slots.
+- Kept bounded, nonescaping interpolation in the stack frame. Added
+  `String.push_display`, direct decimal writes and exact fast paths for
+  numeric conversion. Kept native default float spelling and rounding.
+- Added block UTF-8 validation, short inline byte copies, Linux substring
+  search, an ASCII split path and digit-range proofs for integer parsing.
+- Added `csv.visit`, `csv.Decoder`, `json.reformat`, direct typed integer
+  arrays and borrowed word iteration. Updated csvstats, jsonfmt and wordfreq.
+- Published a [nine-way study](docs/performance/DEV5.md), [offline dashboard](benchmarks/v09/reports/linux-x64-dev5/index.html)
+  and [regression ledger](benchmarks/v09/reports/linux-x64-dev5/REGRESSIONS.md).
+  The separate heap probe now tracks buffers returned by asprintf and getline.
+
+### 0.9.0-dev.4 · runtime and memory
+
+- Eliminated per-yield allocation for proven immediate awaits. Suspended
+  futures reuse pinned locals. Tasks embed their wakers, ordinary results
+  share storage with their owner, and cancellation releases deep chains iteratively.
+- Coallocated pool results and inlined pointer-sized captures. Retained
+  separate storage for large captures and over-aligned payloads.
+- Accelerated short decimal conversion and integer interpolation, CSV,
+  JSON, HTTP headers, string replacement, heap operations and AVL insertion.
+  CSV and JSON builders can return buffers with different spare capacity.
+- Added a [runtime and memory study](docs/performance/DEV4.md), instrumented
+  heap census, sustained cache workloads, application comparisons and
+  [offline dashboard](benchmarks/v09/reports/linux-x64-dev4/index.html).
+
 ### 0.9.0-dev.3 · native execution
 
 - Added guarded loop versions for proven index, capacity and integer

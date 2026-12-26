@@ -1,0 +1,66 @@
+import std.task
+import std.thread
+
+# A page of independent jobs. Large jobs yield after every block of work.
+# Each failed attempt costs a block and returns to the tail before retry.
+async fn ready(x: usize) -> usize:
+    return (x * 251 + 31) % 65521
+
+async fn delayed(x: usize) -> usize:
+    await task.yield_now()
+    return (x * 251 + 31) % 65521
+
+async fn run_job(id: usize, mode: usize) -> usize:
+    if mode == 2:
+        await task.yield_now()
+        return id
+    var value = id
+    let retries = id % 3
+    for attempt in 0..(retries + 1):
+        let blocks = 1 + (id + attempt) % 4
+        for _ in 0..blocks:
+            var iterations: usize = 64
+            if id % 13 == 0:
+                iterations = 512
+            for _ in 0..iterations:
+                value = (value * 251 + 31) % 65521
+            await task.yield_now()
+    return value
+
+async fn page(mode: usize, n: usize, base: usize) -> usize:
+    var sum: usize = 0
+    if mode == 0 or mode == 1:
+        var x = base
+        for _ in 0..n:
+            if mode == 0:
+                x = await ready(x)
+            else:
+                x = await delayed(x)
+            sum += x
+        return sum
+    var jobs: Vec[task.Task[usize]] = Vec.with_capacity(n)
+    for i in 0..n:
+        jobs.push(task.spawn(run_job(base + i, mode)))
+    var weight: usize = 1
+    for job in jobs:
+        sum += weight * await job.join()
+        weight += 1
+    return sum
+
+fn run(rt: &task.Runtime, mode: usize, n: usize, seed: usize, batches: usize) -> usize:
+    if mode == 4:
+        thread.sleep_ms(25)
+        return seed
+    var sum: usize = 0
+    for b in 0..batches:
+        sum += rt.block_on(page(mode, n, seed + b))
+    return sum
+
+@export("scheduler")
+pub extern "C" fn scheduler(spec: usize, n: usize, seed: usize) -> usize:
+    let workers = (spec / 10) % 100
+    if workers == 0:
+        let rt = task.Runtime.current_thread()
+        return run(&rt, spec % 10, n, seed, spec / 1000)
+    let rt = task.Runtime.multi_thread(workers)
+    return run(&rt, spec % 10, n, seed, spec / 1000)

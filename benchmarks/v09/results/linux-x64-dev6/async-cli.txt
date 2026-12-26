@@ -1,0 +1,12 @@
+| Variant | Median | Min | IQR | P95 | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Baseline  | 225.75 ms | 225.38 ms | 3.02 ms | 230.43 ms | 22.13 MiB |
+| Candidate | 153.50 ms | 152.84 ms | 1.65 ms | 155.08 ms | 22.13 MiB |
+
+Speedup (median): **1.47x** (95% bootstrap CI: 1.46x – 1.50x) | Stdout: **MATCH**
+| Variant | Median | Min | IQR | P95 | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Baseline  | 155.44 ms | 155.31 ms | 418.0 us | 156.11 ms | 22.27 MiB |
+| Candidate | 144.38 ms | 143.99 ms | 164.3 us | 145.20 ms | 22.27 MiB |
+
+Speedup (median): **1.08x** (95% bootstrap CI: 1.07x – 1.08x) | Stdout: **MATCH**

@@ -1,0 +1,25 @@
+import std.json
+
+struct Item:
+    text: String
+
+impl json.Serialize for Item:
+    fn serialize(&self) -> Result[json.Value, json.Error]:
+        if self.text.is_empty():
+            return Err(json.invalid("element failed"))
+        return json.parse(self.text.as_str())
+
+fn main():
+    let deep = "[".repeat(64)
+    let end = "]".repeat(64)
+    let singleton = [Item(text=f"{deep}0{end}")]
+    print(json.encode(&singleton).unwrap_err().message)
+    let items = [Item(text=f"{deep}0{end}"), Item(text=String.new())]
+    print(json.encode(&items).unwrap_err().message)
+    let long = "x".repeat(4194298)
+    let edge = [Item(text=f"\"{long}\""), Item(text=String.from("0"))]
+    print(json.encode(&edge).expect("edge").len())
+    let large = [Item(text=f"\"{long}x\""), Item(text=String.from("0"))]
+    print(json.encode(&large).unwrap_err().message)
+    let delayed = [Item(text=f"\"{long}x\""), Item(text=String.from("0")), Item(text=String.new())]
+    print(json.encode(&delayed).unwrap_err().message)

@@ -46,6 +46,7 @@ impl Checker<'_> {
                 vec![u64_ty.clone(), u64_ty.clone(), i64_ty, i32_ty],
                 u64_ty,
             ),
+            ("stream", "line_span") => ("line_span", vec![bytes], Ty::USIZE),
             ("stream", "io_err") => ("io_err", vec![i32_ty], Ty::Unit),
             ("stream", "write_stderr") => ("write_stderr", vec![bytes], Ty::Unit),
             ("stream", "flush_stderr") => ("flush_stderr", vec![], Ty::Unit),

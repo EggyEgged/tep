@@ -4,6 +4,10 @@ impl Emitter<'_> {
         self.memory_intrinsic("memcpy.p0.p0", "ptr", dst, src, bytes)
     }
 
+    pub(super) fn zero_bytes(&mut self, dst: &str, bytes: &str) {
+        self.memory_intrinsic("memset.p0", "i8", dst, "0", bytes)
+    }
+
     pub(super) fn move_bytes(&mut self, dst: &str, src: &str, bytes: &str) {
         self.memory_intrinsic("memmove.p0.p0", "ptr", dst, src, bytes)
     }

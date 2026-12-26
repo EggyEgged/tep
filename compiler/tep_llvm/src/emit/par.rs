@@ -637,12 +637,22 @@ impl Emitter<'_> {
             let m1 = self.reg(format!("sub {word} {total_len}, 1"));
             let q = self.reg(format!("udiv {word} {m1}, {nc}"));
             let csz_pos = self.reg(format!("add {word} {q}, 1"));
+            // Rounding up the grain can put the last requested chunk
+            // beyond the input (17 elements, 16 slots, grain 2). Keep
+            // existing valid boundaries, including an empty terminal slice.
+            let last = self.reg(format!("udiv {word} {total_len}, {csz_pos}"));
+            let trim = self.reg(format!("icmp ult {word} {last}, {nc}"));
+            let max_count = self.reg(format!("add {word} {last}, 1"));
+            let count = self.reg(format!("select i1 {trim}, {word} {max_count}, {word} {nc}"));
             self.line(format!("  br label %par_cs_done{id}"));
             self.line(format!("par_cs_done{id}:"));
             let csz = self.reg(format!(
                 "phi {word} [ 1, %par_cs_zero{id} ], [ {csz_pos}, %par_cs_pos{id} ]"
             ));
-            (csz, nc)
+            let valid = self.reg(format!(
+                "phi {word} [ 0, %par_cs_zero{id} ], [ {count}, %par_cs_pos{id} ]"
+            ));
+            (csz, valid)
         };
 
         let res_slot = if has_acc {
@@ -1082,6 +1092,23 @@ impl Emitter<'_> {
                 let elem_ty = (**elem_ty).clone();
                 let view = self.load(body, items_local);
                 let (data_ptr, total_len) = self.view(&view);
+                // Only the prelude's integer order is interchangeable with
+                // the in-place runtime algorithm. Keep sort_by and custom
+                // comparators on the stable merge path.
+                if self.optimize
+                    && let Ty::Int(int) = &elem_ty
+                    && int.bits <= 64
+                    && args.len() == 1
+                {
+                    let symbol = format!("@tep_rt_par_sort{}", int.width(self.ptr_width()));
+                    let arg = self.runtime_arg("i32");
+                    self.declare(format!("void {symbol}(ptr, {word}, {arg})"));
+                    self.line(format!(
+                        "  call void {symbol}(ptr {data_ptr}, {word} {total_len}, {arg} {})",
+                        u8::from(int.signed)
+                    ));
+                    return Ok("zeroinitializer".into());
+                }
                 let elem_stride = self.stride(&elem_ty);
                 let elem_align = self.par_align_of(&elem_ty);
                 let (tramp, env_ptr) = if args.len() == 2 {

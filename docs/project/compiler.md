@@ -4,6 +4,23 @@
 
 The proposed first compiler is a native ahead-of-time toolchain. Use a memory-safe implementation language for the initial frontend, with Rust as the working choice. Keep backend-specific details behind a lowering interface. Start with LLVM for optimized native output and a small interpreter for checked intermediate code. Both choices are proposals subject to a build-time and maintenance experiment. Self-hosting is a later decision.
 
+## Current implementation
+
+The Rust workspace implements the frontend, typed control flow, checked
+interpreter, LLVM emitter and driver. The design below retains the broader
+plan. The [implementation notes](../../IMPLEMENTATION.md) distinguish
+shipped paths. In dev.5, library method identity and concrete types flow
+from resolution through specialization. The emitter uses them for native
+integer sorting. A separate MIR use analysis confines short formatting
+buffers to a frame only when the owner, capacity and destruction cannot
+escape. See [proofs and fallbacks](../performance/ALGORITHMS.md).
+
+Dev.6 uses the analyzed suspension points to reduce frame storage and
+inline eligible child futures, preserves per-operation atomic ordering in
+LLVM, and specializes parallel primitives with known integer semantics.
+See [storage and runtime contracts](../../IMPLEMENTATION.md#090-dev6--suspension-sharing-and-io)
+and the [measurement record](../performance/DEV6.md).
+
 ## End-to-end pipeline
 
 ```text

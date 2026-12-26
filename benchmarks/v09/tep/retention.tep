@@ -1,0 +1,30 @@
+# A cache of owned response bodies. Every update publishes a new body,
+# then replaces a previous entry and eventually reads back the survivors.
+import core.ptr
+extern "C" fn observe(data: *const u8, len: usize)
+
+@export("retention")
+pub extern "C" fn retention(skew: usize, n: usize, seed: usize) -> usize:
+    var source: Vec[u8] = Vec.with_capacity(65536)
+    for i in 0..65536:
+        source.push((i + seed).truncate_u8())
+    var cache: Vec[Vec[u8]] = Vec.with_capacity(1024)
+    for i in 0..1024:
+        cache.push([])
+    var x = seed
+    for i in 0..n:
+        x = (x * 1664525 + 1013904223) & 4294967295
+        var slot = x >> 22
+        if skew == 1 and (x & 7) != 0:
+            slot = slot & 63
+        let size = 1 + ((x >> 6) & 65535)
+        var body: Vec[u8] = Vec.with_capacity(size)
+        body.extend_from_slice(&source[0..size])
+        unsafe:
+            observe(body.as_ptr(), size)
+        cache[slot] = body
+    var total: usize = 0
+    for body in &cache:
+        if body.len() > 0:
+            total += body.len() * usize.from(body[body.len() - 1])
+    return total

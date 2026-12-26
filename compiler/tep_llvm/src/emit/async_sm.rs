@@ -6,7 +6,7 @@
 //! - `vtable[1]`: `i8 @poll_fn(ptr %state, ptr %cx, ptr %out)` — returns `0` for `Pending`,
 //!   or `1` for `Ready` after writing the result to `%out` (when output != `()` and `%out != null`).
 //!
-//! Each async frame is heap-allocated with `tep_rt_async_alloc` (zero-initialized) and
+//! An escaping frame is allocated with `tep_rt_async_alloc` (zero-initialized) and
 //! pinned at a stable address until `@drop_fn` frees it, so intra-frame borrows remain
 //! valid across suspension points.
 use super::*;
@@ -26,6 +26,191 @@ fn sanitize_async_symbol(name: &str) -> String {
         }
     }
     out
+}
+
+/// A yield immediately consumed by await needs just the resume state. Match
+/// the checked MIR of the intrinsic or its trivial forwarding wrapper, never
+/// a source name. No intervening instruction may observe or move the handle.
+fn immediate_yield(program: &Program, body: &Body, ap: &AwaitPoint) -> Option<usize> {
+    if ap.output != Ty::Unit {
+        return None;
+    }
+    let before = &body.blocks[ap.block].stmts[..ap.stmt_idx];
+    let i = before
+        .iter()
+        .rposition(|inst| !matches!(inst.kind, Op::Flag(..)))?;
+    let Op::Set(dst, value) = &before[i].kind else {
+        return None;
+    };
+    if dst.base != ap.fut_local || !dst.path.is_empty() {
+        return None;
+    }
+    match value {
+        Rvalue::Builtin(Builtin::Async(AsyncOp::YieldNow), args) if args.is_empty() => Some(i),
+        Rvalue::Call(name, args) if args.is_empty() => {
+            let wrapper = program.functions.get(name)?;
+            let [block] = wrapper.blocks.as_slice() else {
+                return None;
+            };
+            let [init, drop, set, flag] = block.stmts.as_slice() else {
+                return None;
+            };
+            (wrapper.args == 0 && wrapper.locals.len() == 1
+                && matches!(init.kind, Op::Flag(0, false))
+                && matches!(&drop.kind, Op::Destroy(p, Some(0)) if *p == Place::new(0))
+                && matches!(&set.kind, Op::Set(p, Rvalue::Builtin(Builtin::Async(AsyncOp::YieldNow), a))
+                    if *p == Place::new(0) && a.is_empty())
+                && matches!(flag.kind, Op::Flag(0, true))
+                && matches!(block.term, Term::Return(0))).then_some(i)
+        }
+        _ => None,
+    }
+}
+
+/// The two-word Future ABI only applies to observable handles. A compiler
+/// temporary with one definition and one await can instead be a pinned
+/// subframe. Never rewrite a stored handle, even if its type is concrete.
+#[derive(Default)]
+struct FramePlan {
+    yields: BTreeSet<(BlockId, usize)>,
+    inline: BTreeMap<Local, String>,
+    elided: BTreeSet<Local>,
+    omitted_flags: BTreeSet<usize>,
+    scratch: BTreeSet<Local>,
+}
+
+fn scalar(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit
+    )
+}
+
+impl FramePlan {
+    fn uses(body: &Body) -> Vec<usize> {
+        let mut uses = vec![0; body.locals.len()];
+        for block in &body.blocks {
+            if let Term::Return(l) | Term::If(l, ..) = block.term {
+                uses[l] += 1;
+            }
+            for inst in &block.stmts {
+                match &inst.kind {
+                    Op::Set(dst, value) => {
+                        for l in dst.used().into_iter().chain(value.inputs()) {
+                            uses[l] += 1;
+                        }
+                    }
+                    Op::End(_) | Op::Flag(..) | Op::Destroy(..) => {}
+                    Op::Bounds(dst, _) | Op::Reserve(dst) | Op::Release(dst) => {
+                        uses[dst.base] += 1;
+                    }
+                }
+            }
+        }
+        uses
+    }
+
+    fn build(program: &Program, body: &Body, machine: &async_lower::AsyncMachine) -> Self {
+        let mut plan = Self::default();
+        let uses = Self::uses(body);
+        for ap in &machine.await_points {
+            let l = ap.fut_local;
+            let temporary = l >= body.args && body.locals[l].name.is_none() && uses[l] == 2;
+            if let Some(i) = immediate_yield(program, body, ap) {
+                plan.yields.extend([(ap.block, i), (ap.block, ap.stmt_idx)]);
+                if temporary {
+                    plan.elided.insert(l);
+                }
+                continue;
+            }
+            if !temporary {
+                continue;
+            }
+            let before = &body.blocks[ap.block].stmts[..ap.stmt_idx];
+            let Some(inst) = before
+                .iter()
+                .rev()
+                .find(|i| !matches!(i.kind, Op::Flag(..)))
+            else {
+                continue;
+            };
+            if let Op::Set(dst, Rvalue::Call(name, _)) = &inst.kind
+                && *dst == Place::new(l)
+                && program
+                    .world
+                    .functions
+                    .get(name)
+                    .is_some_and(|sig| sig.async_)
+                && let Some(child) = program.functions.get(name)
+                && Self::simple_child(program, child)
+            {
+                plan.inline.insert(l, sanitize_async_symbol(name));
+                plan.elided.insert(l);
+            }
+        }
+        for (place, flag) in &machine.drop_flags {
+            if plan.elided.contains(&place.base) {
+                plan.omitted_flags.insert(*flag);
+            }
+        }
+        // Unnamed scalar temporaries used only by value and never live
+        // across suspension need no pinned address. Keep stack use bounded.
+        for (l, decl) in body.locals.iter().enumerate().skip(body.args) {
+            if plan.scratch.len() < 32
+                && decl.name.is_none()
+                && scalar(&decl.ty)
+                && !machine.cross_await_locals.contains(&l)
+            {
+                plan.scratch.insert(l);
+            }
+        }
+        for block in &body.blocks {
+            for inst in &block.stmts {
+                if let Op::Set(
+                    _,
+                    Rvalue::Borrow(_, p)
+                    | Rvalue::Object(_, p, _)
+                    | Rvalue::View(p)
+                    | Rvalue::Slice(_, p, _),
+                ) = &inst.kind
+                {
+                    plan.scratch.remove(&p.base);
+                }
+            }
+        }
+        for ap in &machine.await_points {
+            // A projected destination is recomputed on every resume.
+            if !ap.dst.path.is_empty() {
+                for l in ap.dst.used() {
+                    plan.scratch.remove(&l);
+                }
+            }
+        }
+        plan
+    }
+
+    /// No owned captures, no user drop glue, and no nested subframes. A
+    /// yielding child still suspends and resumes through its real poll fn.
+    fn simple_child(program: &Program, child: &Body) -> bool {
+        if child.locals.len() > 16 || child.args > 2 {
+            return false;
+        }
+        if child.locals.iter().all(|l| scalar(&l.ty)) {
+            return true;
+        }
+        let analysis = async_lower::analyze(&program.world, child);
+        let uses = Self::uses(child);
+        let mut yields = BTreeSet::new();
+        for ap in &analysis.await_points {
+            if uses[ap.fut_local] != 2 || immediate_yield(program, child, ap).is_none() {
+                return false;
+            }
+            yields.insert(ap.fut_local);
+        }
+        child.locals.iter().enumerate().all(|(l, decl)| {
+            scalar(&decl.ty) || (l >= child.args && decl.name.is_none() && yields.contains(&l))
+        })
+    }
 }
 
 impl Emitter<'_> {
@@ -106,7 +291,7 @@ impl Emitter<'_> {
     }
 
     /// Lower an `async fn` into:
-    /// - frame type `%__af_<key>` = `{ i32 state, i32 active_await, { locals... }, [D x i1]?, [A x { ptr, ptr }]? }`
+    /// - frame type `%__af_<key>` = `{ i32 state, { locals... }, [D x i1]? }`
     /// - read-only vtable `@tep.vtable.async.<key>` = `[2 x ptr] [ptr @tep.__drop_<key>, ptr @tep.__poll_<key>]`
     /// - constructor `@tep.<name>(args...) -> { ptr, ptr }`
     /// - destructor `@tep.__drop_<key>(ptr %frame)`
@@ -127,25 +312,28 @@ impl Emitter<'_> {
         let drop_sym = format!("@tep.__drop_{key}");
         let poll_sym = format!("@tep.__poll_{key}");
 
+        let plan = FramePlan::build(self.program, body, &machine);
         let locals_ty = format!(
             "{{ {} }}",
             body.locals
                 .iter()
-                .map(|l| self.ty(&l.ty))
+                .enumerate()
+                .map(|(i, l)| {
+                    if let Some(key) = plan.inline.get(&i) {
+                        format!("%__af_{key}")
+                    } else if plan.elided.contains(&i) || plan.scratch.contains(&i) {
+                        "{}".to_string()
+                    } else {
+                        self.ty(&l.ty)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        let mut fields = vec!["i32".to_string(), "i32".to_string(), locals_ty];
-        let flags_field = if body.drop_flags > 0 {
+        let mut fields = vec!["i32".to_string(), locals_ty];
+        let flags_field = if body.drop_flags > plan.omitted_flags.len() {
             let idx = fields.len();
             fields.push(format!("[{} x i1]", body.drop_flags));
-            Some(idx)
-        } else {
-            None
-        };
-        let children_field = if !machine.await_points.is_empty() {
-            let idx = fields.len();
-            fields.push(format!("[{} x {{ ptr, ptr }}]", machine.await_points.len()));
             Some(idx)
         } else {
             None
@@ -157,20 +345,13 @@ impl Emitter<'_> {
         ));
 
         self.emit_async_ctor(body, &frame_ty, &vtable_sym, flags_field, &machine);
-        self.emit_async_drop(
-            body,
-            &frame_ty,
-            &drop_sym,
-            flags_field,
-            children_field,
-            &machine,
-        );
+        self.emit_async_drop(body, &frame_ty, &drop_sym, flags_field, &plan, &machine);
         self.emit_async_poll(
             body,
             &frame_ty,
             &poll_sym,
             flags_field,
-            children_field,
+            &plan,
             &machine,
             span,
         )
@@ -218,7 +399,7 @@ impl Emitter<'_> {
         for (i, ty) in arg_tys.iter().enumerate().take(body.args) {
             let arg_ty = self.ty(ty);
             let dst = self.reg(format!(
-                "getelementptr inbounds {frame_ty}, ptr {frame}, i32 0, i32 2, i32 {i}"
+                "getelementptr inbounds {frame_ty}, ptr {frame}, i32 0, i32 1, i32 {i}"
             ));
             self.line(format!("  store {arg_ty} %a{i}, ptr {dst}"));
         }
@@ -246,7 +427,7 @@ impl Emitter<'_> {
         frame_ty: &str,
         drop_sym: &str,
         flags_field: Option<usize>,
-        children_field: Option<usize>,
+        plan: &FramePlan,
         machine: &async_lower::AsyncMachine,
     ) {
         self.next = 0;
@@ -266,30 +447,33 @@ impl Emitter<'_> {
             "  br i1 {completed}, label %drop_free, label %drop_active"
         ));
         self.line("drop_active:");
-        if let Some(cf) = children_field {
-            let active_ptr = self.reg(format!(
-                "getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 1"
-            ));
-            let active = self.reg(format!("load i32, ptr {active_ptr}"));
-            self.line(format!("  switch i32 {active}, label %drop_locals ["));
-            for ap in &machine.await_points {
+        // While suspended, no instruction can overwrite the moved future's
+        // pinned local. The resume state identifies the one live child and
+        // its ordinary local drop flag is already clear.
+        self.line(format!("  switch i32 {state}, label %drop_locals ["));
+        for ap in &machine.await_points {
+            if !plan.yields.contains(&(ap.block, ap.stmt_idx))
+                && !plan.elided.contains(&ap.fut_local)
+            {
                 self.line(format!(
                     "    i32 {}, label %drop_child_{}",
                     ap.id + 1,
                     ap.id
                 ));
             }
-            self.line("  ]");
-            for ap in &machine.await_points {
-                self.line(format!("drop_child_{}:", ap.id));
-                let slot = self.reg(format!(
-                    "getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 {cf}, i32 {}",
-                    ap.id
-                ));
-                self.emit_future_drop_at(&slot);
-                self.line("  br label %drop_locals");
+        }
+        self.line("  ]");
+        for ap in &machine.await_points {
+            if plan.yields.contains(&(ap.block, ap.stmt_idx)) || plan.elided.contains(&ap.fut_local)
+            {
+                continue;
             }
-        } else {
+            self.line(format!("drop_child_{}:", ap.id));
+            let slot = self.reg(format!(
+                "getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 1, i32 {}",
+                ap.fut_local
+            ));
+            self.emit_future_drop_at(&slot);
             self.line("  br label %drop_locals");
         }
         self.line("drop_locals:");
@@ -297,7 +481,7 @@ impl Emitter<'_> {
             let bases: BTreeSet<Local> = machine.drop_flags.keys().map(|p| p.base).collect();
             for base in bases {
                 self.line(format!(
-                    "  %l{base} = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 2, i32 {base}"
+                    "  %l{base} = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 1, i32 {base}"
                 ));
             }
             for &flag in machine.drop_flags.values() {
@@ -306,6 +490,9 @@ impl Emitter<'_> {
                 ));
             }
             for (place, &flag) in machine.drop_flags.iter().rev() {
+                if plan.omitted_flags.contains(&flag) {
+                    continue;
+                }
                 self.destroy(body, place, Some(flag));
             }
         }
@@ -326,7 +513,7 @@ impl Emitter<'_> {
         frame_ty: &str,
         poll_sym: &str,
         flags_field: Option<usize>,
-        children_field: Option<usize>,
+        plan: &FramePlan,
         machine: &async_lower::AsyncMachine,
         span: Span,
     ) -> Result<()> {
@@ -342,9 +529,6 @@ impl Emitter<'_> {
         let state_ptr = self.reg(format!(
             "getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 0"
         ));
-        let active_ptr = self.reg(format!(
-            "getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 1"
-        ));
         if let Some(ff) = flags_field {
             for flag in 0..body.drop_flags {
                 self.line(format!(
@@ -353,8 +537,12 @@ impl Emitter<'_> {
             }
         }
         for i in 0..body.locals.len() {
+            if plan.scratch.contains(&i) {
+                self.line(format!("  %l{i} = alloca {}", self.ty(body.ty(i))));
+                continue;
+            }
             self.line(format!(
-                "  %l{i} = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 2, i32 {i}"
+                "  %l{i} = getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 1, i32 {i}"
             ));
         }
         self.debug_locals(body);
@@ -388,42 +576,55 @@ impl Emitter<'_> {
             self.line(format!("bb{block_id}:"));
             for (stmt_idx, inst) in block.stmts.iter().enumerate() {
                 self.debug_location(inst);
+                if plan.yields.contains(&(block_id, stmt_idx))
+                    && !await_map.contains_key(&(block_id, stmt_idx))
+                {
+                    continue; // The sole consumer below performs the yield.
+                }
                 if let Some(ap) = await_map.get(&(block_id, stmt_idx)) {
-                    let cf = children_field.expect("await point requires child slot array");
-                    let fut_val = self.reg(format!("load {{ ptr, ptr }}, ptr %l{}", ap.fut_local));
                     // Clearing the moved future's drop flags here is idempotent with
                     // `cleanup::elaborate` and guarantees no double-drop if cancelled.
                     for (place, &flag) in &machine.drop_flags {
-                        if place.base == ap.fut_local {
+                        if place.base == ap.fut_local && !plan.omitted_flags.contains(&flag) {
                             self.line(format!("  store i1 false, ptr %flag{flag}"));
                         }
                     }
-                    let init_slot = self.reg(format!(
-                        "getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 {cf}, i32 {}",
-                        ap.id
-                    ));
-                    self.line(format!("  store {{ ptr, ptr }} {fut_val}, ptr {init_slot}"));
                     self.line(format!("  store i32 {}, ptr {state_ptr}", ap.id + 1));
-                    self.line(format!("  store i32 {}, ptr {active_ptr}", ap.id + 1));
+                    if plan.yields.contains(&(ap.block, ap.stmt_idx)) {
+                        self.declare(format!("{byte_result} @tep_rt_async_yield(ptr)"));
+                        let status =
+                            self.reg(format!("call {byte_result} @tep_rt_async_yield(ptr %cx)"));
+                        let ready = self.reg(format!("icmp ne i8 {status}, 0"));
+                        self.line(format!(
+                            "  br i1 {ready}, label %poll_await_{}, label %await_pending_{}",
+                            ap.id, ap.id
+                        ));
+                        self.line(format!("await_pending_{}:", ap.id));
+                        self.line("  ret i8 0");
+                        self.line(format!("poll_await_{}:", ap.id));
+                        continue;
+                    }
                     self.line(format!("  br label %poll_await_{}", ap.id));
-
-                    // Recompute child slot and out pointer inside `poll_await_{k}` because
-                    // re-polls after `Pending` jump here directly from `entry`.
                     self.line(format!("poll_await_{}:", ap.id));
-                    let cslot = self.reg(format!(
-                        "getelementptr inbounds {frame_ty}, ptr %frame, i32 0, i32 {cf}, i32 {}",
-                        ap.id
-                    ));
-                    let pair = self.reg(format!("load {{ ptr, ptr }}, ptr {cslot}"));
-                    let c_state = self.reg(format!("extractvalue {{ ptr, ptr }} {pair}, 0"));
-                    let c_vtable = self.reg(format!("extractvalue {{ ptr, ptr }} {pair}, 1"));
-                    let poll_slot =
-                        self.reg(format!("getelementptr ptr, ptr {c_vtable}, {word} 1"));
-                    let c_poll = self.reg(format!("load ptr, ptr {poll_slot}"));
                     let out_ptr = if ap.output == Ty::Unit || ap.output == Ty::Never {
                         "null".to_string()
                     } else {
                         self.address(body, &ap.dst)
+                    };
+                    let (c_state, c_poll, vtable) = if let Some(key) =
+                        plan.inline.get(&ap.fut_local)
+                    {
+                        (
+                            format!("%l{}", ap.fut_local),
+                            format!("@tep.__poll_{key}"),
+                            None,
+                        )
+                    } else {
+                        let pair = self.reg(format!("load {{ ptr, ptr }}, ptr %l{}", ap.fut_local));
+                        let state = self.reg(format!("extractvalue {{ ptr, ptr }} {pair}, 0"));
+                        let vt = self.reg(format!("extractvalue {{ ptr, ptr }} {pair}, 1"));
+                        let slot = self.reg(format!("getelementptr ptr, ptr {vt}, {word} 1"));
+                        (state, self.reg(format!("load ptr, ptr {slot}")), Some(vt))
                     };
                     let status = self.reg(format!(
                         "call {byte_result} {c_poll}(ptr {c_state}, ptr %cx, ptr {out_ptr})"
@@ -438,10 +639,9 @@ impl Emitter<'_> {
                     self.line("  ret i8 0");
 
                     self.line(format!("await_ready_{}:", ap.id));
-                    self.line(format!("  store i32 0, ptr {active_ptr}"));
-                    self.line(format!(
-                        "  store {{ ptr, ptr }} zeroinitializer, ptr {cslot}"
-                    ));
+                    let Some(c_vtable) = vtable else {
+                        continue; // A trivial subframe has no independent drop.
+                    };
                     let drop_non_null = self.reg(format!("icmp ne ptr {c_state}, null"));
                     let did = self.id();
                     self.line(format!(
@@ -457,6 +657,21 @@ impl Emitter<'_> {
                     continue;
                 }
                 match &inst.kind {
+                    Op::Set(dst, Rvalue::Call(_, args)) if plan.inline.contains_key(&dst.base) => {
+                        let key = &plan.inline[&dst.base];
+                        let slot = dst.base;
+                        // A loop can reuse the same pinned slot. Reset state
+                        // and flags before copying each new set of arguments.
+                        self.line(format!("  store %__af_{key} zeroinitializer, ptr %l{slot}"));
+                        for (i, &arg) in args.iter().enumerate() {
+                            let ty = self.ty(body.ty(arg));
+                            let value = self.load(body, arg);
+                            let dst = self.reg(format!(
+                                "getelementptr inbounds %__af_{key}, ptr %l{slot}, i32 0, i32 1, i32 {i}"
+                            ));
+                            self.line(format!("  store {ty} {value}, ptr {dst}"));
+                        }
+                    }
                     Op::Set(dst, value) => {
                         let ty = self.program.world.place_ty(body, dst);
                         let rhs = self.rvalue(body, &ty, value, inst.span)?;
@@ -469,6 +684,8 @@ impl Emitter<'_> {
                         let bad = self.reg(format!("icmp uge {size} {index}, {len}"));
                         self.guard(&bad, inst.span, "index out of bounds");
                     }
+                    Op::Flag(flag, _) if plan.omitted_flags.contains(flag) => {}
+                    Op::Destroy(p, _) if plan.elided.contains(&p.base) => {}
                     Op::Flag(flag, value) => {
                         self.line(format!("  store i1 {value}, ptr %flag{flag}"));
                     }
@@ -508,7 +725,6 @@ impl Emitter<'_> {
                         }
                     }
                     self.line(format!("  store i32 -1, ptr {state_ptr}"));
-                    self.line(format!("  store i32 0, ptr {active_ptr}"));
                     self.line("  ret i8 1");
                 }
                 Term::Unreachable => self.line("  unreachable"),

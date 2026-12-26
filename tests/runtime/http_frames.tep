@@ -1,0 +1,60 @@
+# Loopback peer for tests/runtime/http_frames.py.
+import std.env
+import std.http
+import std.net
+import std.task
+
+fn answer(request: http.Request) -> http.Response:
+    if request.path.as_str() == "/empty":
+        return http.Response.text(204, "must not be written")
+    return http.Response.bytes(200, "application/octet-stream", request.body)
+
+fn serve_sync():
+    let listener = net.TcpListener.bind("127.0.0.1", 0).expect("bind")
+    print(listener.local_port().expect("port"))
+    while true:
+        var peer = listener.accept().expect("accept")
+        let reply = match http.read_request(&mut peer):
+            case Ok(request):
+                answer(request)
+            case Err(err):
+                http.Response.text(400, err.message().as_str())
+        http.write_response(&mut peer, &reply).expect("write response")
+
+async fn serve_async():
+    let server = (await http.AsyncServer.bind("127.0.0.1", 0)).expect("bind")
+    print(server.local_port().expect("port"))
+    let stop = task.CancellationToken.new()
+    (await server.serve(stop, |req| answer(req))).expect("serve")
+
+async fn ask_async(url: String, ca: String) -> http.Response:
+    let data = "λZ".repeat(8193)
+    var client = http.AsyncClient.new().with_timeout(5000)
+    if not ca.is_empty():
+        client = http.AsyncClient.new().with_timeout(5000).with_ca_file(ca.as_str())
+    return (await client.post(url.as_str(), data.bytes(), "application/octet-stream")).expect("post")
+
+fn main():
+    let args = env.args().expect("args")
+    let rt = task.Runtime.current_thread()
+    if args[1].as_str() == "sync":
+        serve_sync()
+    elif args[1].as_str() == "async":
+        rt.block_on(serve_async())
+    else:
+        let url = args[2].as_str()
+        let data = "λZ".repeat(8193)
+        var ca = String.new()
+        if args.len() > 3:
+            ca = String.from(args[3].as_str())
+        let response = match args[1].as_str():
+            case "post":
+                var client = http.Client.new().with_timeout(5000)
+                if not ca.is_empty():
+                    client = http.Client.new().with_timeout(5000).with_ca_cert(ca.as_str())
+                client.post(url, "application/octet-stream", data.bytes()).expect("post")
+            case _:
+                rt.block_on(ask_async(String.from(url), ca))
+        assert(response.body_text().expect("text").as_str() == data.as_str())
+        print(response.status)
+    rt.shutdown()

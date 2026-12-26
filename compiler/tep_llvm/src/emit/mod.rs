@@ -9,6 +9,7 @@ mod cleanup;
 mod data;
 mod debug;
 mod ffi;
+mod format;
 mod par;
 mod ranges;
 mod runtime;
@@ -510,12 +511,58 @@ impl Emitter<'_> {
             self.section(&body.name)
         ));
         self.line("entry:");
+        // The resolver installs this private prelude identity before user
+        // declarations and rejects duplicates. Other targets keep the body.
+        if self.optimize
+            && self.program.world.config.target.os == "linux"
+            && body.name == "__core.find"
+            && sig.args == [Ty::text(), Ty::text()]
+            && sig.output == Ty::option(Ty::USIZE)
+        {
+            self.debug_span(sig.span);
+            let word = self.word();
+            let (text, n) = self.view("%a0");
+            let (pattern, k) = self.view("%a1");
+            self.declare(format!("{word} @tep_rt_find(ptr, {word}, ptr, {word})"));
+            let pos = self.reg(format!(
+                "call {word} @tep_rt_find(ptr {text}, {word} {n}, ptr {pattern}, {word} {k})"
+            ));
+            let found = self.reg(format!("icmp ne {word} {pos}, -1"));
+            let tag = self.reg(format!("zext i1 {found} to i8"));
+            let index = self.reg(format!("select i1 {found}, {word} {pos}, {word} 0"));
+            let value = self.reg(format!("insertvalue {output} zeroinitializer, i8 {tag}, 0"));
+            let result = self.reg(format!(
+                "insertvalue {output} {value}, {word} {index}, 2, 0"
+            ));
+            self.line(format!("  ret {output} {result}"));
+            self.line("}");
+            self.debug_instructions();
+            return Ok(());
+        }
+        if self.optimize
+            && !self.program.world.config.freestanding
+            && self.program.world.config.target.arch != "wasm32"
+            && let Some((op, int)) = self.program.world.integer_vectors.get(&body.name)
+        {
+            self.debug_span(sig.span);
+            let arg = self.runtime_arg("i32");
+            let symbol = format!("@tep_rt_{op}{}", int.width(self.ptr_width()));
+            self.declare(format!("void {symbol}(ptr, {arg})"));
+            self.line(format!(
+                "  call void {symbol}(ptr %a0, {arg} {})",
+                u8::from(int.signed)
+            ));
+            self.line("  ret {} zeroinitializer");
+            self.line("}");
+            self.debug_instructions();
+            return Ok(());
+        }
         if self.optimize
             && let Some((item, span)) = ranges::reserved_copy(body)
         {
             self.debug_span(span);
             let (src, count) = self.view("%a1");
-            self.append("%a0", &src, &count, &self.stride(item), span);
+            self.extend_reserved("%a0", &src, &count, item, span);
             self.line("  ret {} zeroinitializer");
             self.line("}");
             self.debug_instructions();
@@ -534,6 +581,11 @@ impl Emitter<'_> {
         self.debug_locals(body);
         let stack = self.code.len();
         self.line("  br label %bb0");
+        let formats = if self.optimize && !self.program.world.config.freestanding {
+            format::Formats::find(body, self.ptr_width())
+        } else {
+            format::Formats::default()
+        };
         let reachable = body.reachable();
         let mut fallback_latches = BTreeSet::new();
         for (id, block) in body.blocks.iter().enumerate() {
@@ -542,7 +594,9 @@ impl Emitter<'_> {
             }
             self.line(format!("bb{id}:"));
             for inst in &block.stmts {
-                self.instruction(body, inst)?;
+                if !formats.emit(self, body, inst) {
+                    self.instruction(body, inst)?;
+                }
             }
             if self.optimize && self.version_loop(body, id, &mut fallback_latches)? {
                 continue;

@@ -1,0 +1,29 @@
+fn stateless(data: &[i32]) -> i32:
+    return (
+        data.par_iter()
+        .filter(|x| **x % 2 == 0)
+        .map(|x| *x * *x)
+        .reduce(0, |a, b| a + b)
+    )
+
+fn dynamic(data: &[i32], op: fn(&i32) -> i32) -> i32:
+    return data.par_iter().map(op).sum()
+
+fn add_one(x: &i32) -> i32:
+    return *x + 1
+
+fn callbacks():
+    let data = [1, 2, 3, 4, 5, 6]
+    assert(stateless(&data) == 56)
+    assert(stateless(&data[0..0]) == 0)
+    assert(dynamic(&data, add_one) == 27)
+    assert(dynamic(&data, |x| *x * 2) == 42)
+    let factor = 3
+    assert(data.par_iter().map(|x| *x * factor).sum() == 63)
+    assert(data.par_iter().map(move |x| *x * factor).sum() == 63)
+    let empty = [(), (), ()]
+    assert(empty.par_iter().map(|unit| 7).sum() == 21)
+
+fn main():
+    callbacks()
+    print("ok")

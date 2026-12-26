@@ -1,0 +1,32 @@
+import std.json
+
+struct Marked:
+    index: usize
+
+impl json.Serialize for Marked:
+    fn serialize(&self) -> Result[json.Value, json.Error]:
+        print(f"emit {self.index}")
+        if self.index == 2:
+            return Err(json.invalid("stop"))
+        return json.parse("  4  ")
+
+impl json.Deserialize for Marked:
+    fn deserialize(doc: &json.Value) -> Result[Marked, json.Error]:
+        let n = doc.as_u64().expect("integer")
+        print(f"accept {n}")
+        if n == 2:
+            return Err(json.invalid("stop"))
+        return Ok(Marked(index=usize.try_from(n).expect("fits")))
+
+fn main():
+    let good: Vec[Marked] = [Marked(index=0), Marked(index=1)]
+    assert(json.encode(&good).expect("items").as_str() == "[  4  ,  4  ]")
+    let items: Vec[Marked] = [Marked(index=1), Marked(index=2), Marked(index=3)]
+    assert(json.encode(&items).unwrap_err().message.as_str() == "stop")
+    # A late syntax failure must prevent *all* decoder callbacks.
+    let malformed: Result[Vec[Marked], json.Error] = json.decode("[1,2,3,]")
+    assert(malformed.unwrap_err().message.as_str() == "expected JSON value")
+    let schema: Result[Vec[Marked], json.Error] = json.decode("[1,2,3]")
+    assert(schema.unwrap_err().message.as_str() == "[1]: stop")
+    let success: Vec[Marked] = json.decode("[4,5]").expect("valid")
+    assert(success[1].index == 5)

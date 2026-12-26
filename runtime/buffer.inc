@@ -93,8 +93,15 @@ void tep_rt_fmt_text(TepBuffer *v, const void *text, size_t len) {
 }
 
 void tep_rt_fmt_int(TepBuffer *v, uint64_t low, uint64_t high, unsigned negative) {
+    // A negative i128 can have a 20-digit magnitude even with a zero high word.
+    // Near capacity, compute the exact length before growing as usual.
+    if (v->cap - v->len >= (high ? 40u : 20u + !!negative)) {
+        size_t n = tep_rt_decimal((char *)v->data + v->len, low, high, negative);
+        v->len += n;
+        return;
+    }
     char buf[40];
-    size_t n = decimal(buf, low, high, negative);
+    size_t n = tep_rt_decimal(buf, low, high, negative);
     tep_rt_fmt_text(v, buf, n);
 }
 
@@ -105,7 +112,7 @@ void tep_rt_fmt_char(TepBuffer *v, uint32_t scalar) {
 #ifndef TEP_BROWSER
 void tep_rt_fmt_float(TepBuffer *v, double x, unsigned single) {
     char buf[64];
-    int n = snprintf(buf, sizeof buf, single ? "%.9g" : "%.17g", x);
+    int n = general_float(buf, x, single);
     if (n < 0 || (size_t)n >= sizeof buf) tep_rt_panic("format", "format failed", 13);
     tep_rt_fmt_text(v, buf, (size_t)n);
 }
@@ -150,4 +157,8 @@ void tep_rt_fmt_fixed(TepBuffer *v, double x, unsigned precision) {
     if (n < 0 || (size_t)n >= sizeof buf) tep_rt_panic("format", "format failed", 13);
     tep_rt_fmt_text(v, buf, (size_t)n);
 }
+#endif
+
+#ifndef TEP_BROWSER
+#include "sort.inc"
 #endif

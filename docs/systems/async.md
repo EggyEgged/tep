@@ -2,6 +2,10 @@
 
 [Handbook](../../README.md) · [Concurrency](concurrency.md) · [Networking](networking.md)
 
+The [dev.6 executor notes](../performance/ASYNC6.md) explain when a
+child can use parent storage, how wake registration interacts with
+completion, and how often a self-waking root checks the reactor.
+
 An async function returns a future. Calling it captures its arguments. Polling drives the body until completion or suspension. Awaiting consumes the future. The hosted driver runs an async main on a current-thread executor.
 
 ```tep

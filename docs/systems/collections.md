@@ -54,6 +54,22 @@ moving entries, so a failed `try_reserve` leaves the old table intact. Across
 insert, and removal average O(1) under uniform hashing and amortized growth.
 Scanning costs O(capacity + n), and order can change on resize or removal.
 
+For `HashMap[String, V]`, `get_str(key: &str)` and `get_str_mut(key: &str)`
+borrow the input directly and return the same optional references as
+`get` and `get_mut`. Use `get_or_insert_ascii_lowercase(key: &str, default: V)`
+to look up the ASCII-lowercase form and return `&mut V`. It allocates an
+owned key only on a miss. Non-ASCII bytes are unchanged. An existing
+mixed-case entry stays distinct from the lowercase entry.
+
+```tep
+import alloc.collections.HashMap
+
+fn main():
+    var counts: HashMap[String, usize] = HashMap.new()
+    *counts.get_or_insert_ascii_lowercase("Tep", 0) += 1
+    assert(*counts.get_str("tep").expect("stored") == 1)
+```
+
 `HashSet[T]` uses unit values. `insert(item: T)`, `remove(item: &T)` and
 `contains(item: &T)` return bool. It has len, is_empty, clear and
 `iter() -> Vec[&T]`. Subset and superset checks borrow both operands.
@@ -96,20 +112,31 @@ complement `iter() -> Vec[&T]` and `clear()`.
 
 `BinaryHeap[T: Ord]` is a max heap. Each parent is at least as large as its
 children. `from_vec(items: Vec[T])` heapifies in O(n) in the existing storage.
+`extend(items: Vec[T])` consumes an owned batch. An empty heap adopts its
+buffer. For an existing heap of size n, a batch of m ≤ n / 8 elements
+uses individual pushes after reserving space, costing amortized O(m log n).
+Larger batches heapify the combined buffer in O(n + m).
 `push(item: T)` and `pop() -> Option[T]` take amortized O(log n).
 `peek() -> Option[&T]`, len and is_empty are constant time. Clear drops all
-items. `into_sorted_vec(self) -> Vec[T]` allocates an ascending result in
-O(n log n) time.
+items. `into_sorted_vec(self) -> Vec[T]` returns an ascending result in
+O(n log n) time and reuses the allocation when capacity equals length.
 
 The [vector examples](../../examples/vector_ops.tep) and
 [algorithm example](../../examples/vec_algos.tep) exercise `swap_at(a, b)`,
 `reverse`, `truncate`, stable `retain`, `position`, `split_off(at)`,
 `drain(start, end)`, `extend(items)`, `extend_from_slice(items)`,
 `append(&mut other)`, `binary_search`, `binary_search_by`, `partition_point`,
-`dedup`, and `dedup_by`. `sort()` / `sort_by(less)` use iterative bottom-up
+`dedup`, and `dedup_by`. The generic `sort()` / `sort_by(less)` use iterative bottom-up
 stable merge sort with in-place SymMerge; `sort_unstable()` /
 `sort_unstable_by(less)` use introsort (insertion sort ≤ 16 with iterative
 heapsort fallback). Both avoid quadratic worst cases on reverse input.
+Optimized hosted native code selects a specialized path for `sort()`,
+`sort_unstable()` and `dedup()` on integers up to 64 bits. Sorting first
+recognizes monotone and rotated runs. It can use counting or in-place
+radix sorting on dense inputs, and guarded partitioning elsewhere. Integer
+sorting requires no heap scratch. See [algorithm bounds and stack
+costs](../performance/DEV5_COLLECTIONS.md). Custom comparators use the
+generic algorithms.
 `Vec.into_iter()` produces the nominal `VecIntoIter[T]` type.
 Empty `Vec` growth in `runtime/alloc.inc` currently starts at capacity 1
 (`0 -> 1 -> 2 -> 4 -> ...`).

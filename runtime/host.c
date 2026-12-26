@@ -15,6 +15,10 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <math.h>
+#if defined(__GLIBC__)
+#include <langinfo.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -52,13 +56,48 @@ void tep_rt_char(unsigned err, uint32_t c) {
 
 void tep_rt_int(unsigned err, uint64_t low, uint64_t high, unsigned negative) {
     char buf[40];
-    size_t n = decimal(buf, low, high, negative);
+    size_t n = tep_rt_decimal(buf, low, high, negative);
     write_line(err, buf, n);
+}
+
+// Preserve the existing %g spelling. Whole values below the scientific
+// notation threshold need no rounding. For multiples of 1/512 the nonzero
+// fraction has at most nine digits, and never needs a negative exponent.
+static int general_float(char *buf, double x, unsigned single) {
+    double a = fabs(x), whole;
+    if (a < (single ? 1e9 : 1e17)) {
+        double fraction = modf(a, &whole);
+        unsigned negative = !!signbit(x);
+        if (!fraction) return (int)tep_rt_decimal(buf, (uint64_t)whole, 0, negative);
+#if defined(__GLIBC__)
+        double units;
+        if (!modf(fraction * 512, &units) && units >= 1 && units < 512) {
+            unsigned u = (unsigned)units;
+            unsigned n = (unsigned)tep_rt_decimal(buf, (uint64_t)whole, 0, negative);
+            unsigned digits = 9 - __builtin_ctz(u);
+            // Do not assume that the caller has the default numeric locale.
+            if (n - negative + digits <= (single ? 9u : 17u)
+                && !strcmp(nl_langinfo(RADIXCHAR), ".")) {
+                buf[n++] = '.';
+                // The reduced denominator is 2^digits. Multiplying by five
+                // once per digit gives an exact decimal with no trailing zero.
+                u >>= 9 - digits;
+                for (unsigned i = 0; i < digits; ++i) {
+                    u *= 10;
+                    buf[n++] = (char)('0' + (u >> digits));
+                    u &= (1u << digits) - 1;
+                }
+                return (int)n;
+            }
+        }
+#endif
+    }
+    return snprintf(buf, 64, single ? "%.9g" : "%.17g", x);
 }
 
 void tep_rt_float(unsigned err, double x, unsigned single) {
     char buf[64];
-    int n = snprintf(buf, sizeof buf, single ? "%.9g" : "%.17g", x);
+    int n = general_float(buf, x, single);
     if (n < 0 || (size_t)n >= sizeof buf) tep_rt_panic("print", "format failed", 13);
     write_line(err, buf, (size_t)n);
 }

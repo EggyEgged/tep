@@ -1,5 +1,17 @@
 # tep performance lab
 
+## Concurrency and networking · 0.9.0-dev.6
+
+[Reproduction](dev6/README.md) · [Study](../../docs/performance/DEV6.md) · [Dashboard](reports/linux-x64-dev6/index.html) · [All rows](reports/linux-x64-dev6/REPORT.md) · [Worker and service trials](reports/linux-x64-dev6/SUPPLEMENT.md) · [Regressions](reports/linux-x64-dev6/REGRESSIONS.md) · [CSV](results/linux-x64-dev6/measurements.csv) · [Trials](results/linux-x64-dev6/raw.json.gz)
+
+## Algorithms and standard library · 0.9.0-dev.5
+
+[Reproduction](dev5/README.md) · [Results and limits](../../docs/performance/DEV5.md) · [Interactive dashboard](reports/linux-x64-dev5/index.html) · [All rows](reports/linux-x64-dev5/REPORT.md) · [Adverse results](reports/linux-x64-dev5/REGRESSIONS.md) · [CSV](results/linux-x64-dev5/measurements.csv) · [Trials](results/linux-x64-dev5/raw.json.gz)
+
+## Runtime and memory · 0.9.0-dev.4
+
+[Reproduction](dev4/README.md) · [Results and limits](../../docs/performance/DEV4.md) · [Interactive dashboard](reports/linux-x64-dev4/index.html) · [Regression ledger](reports/linux-x64-dev4/REPORT.md) · [CSV](results/linux-x64-dev4/measurements.csv) · [Trials](results/linux-x64-dev4/raw.json.gz)
+
 ## Native execution · 0.9.0-dev.3
 
 [Reproduction](dev3/README.md) · [Results and limits](../../docs/performance/DEV3.md) · [Interactive dashboard](reports/linux-x64-dev3/index.html) · [Regression ledger](reports/linux-x64-dev3/REPORT.md) · [CSV](results/linux-x64-dev3/measurements.csv) · [Trials](results/linux-x64-dev3/raw.json.gz)

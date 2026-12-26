@@ -139,8 +139,7 @@ impl Emitter<'_> {
                         match kind {
                             "Arc" => {
                                 let handle = self.reg(format!("load ptr, ptr {ptr}"));
-                                self.declare("ptr @tep_rt_arc_data(ptr)");
-                                ptr = self.reg(format!("call ptr @tep_rt_arc_data(ptr {handle})"));
+                                ptr = self.arc_data(&handle, &next);
                             }
                             "Rc" => {
                                 let handle = self.reg(format!("load ptr, ptr {ptr}"));

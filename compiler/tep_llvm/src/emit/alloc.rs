@@ -46,6 +46,36 @@ impl Emitter<'_> {
         ));
         self.alloc_check(&ok, span)
     }
+    // For the proven slice-to-Vec copy, a spare-capacity test lets LLVM
+    // inline short extensions. The slow arm keeps the original checked
+    // allocation, source lifetime and panic site.
+    pub(super) fn extend_reserved(
+        &mut self,
+        buffer: &str,
+        src: &str,
+        count: &str,
+        item: &Ty,
+        span: Span,
+    ) {
+        let word = self.word();
+        let stride = self.stride(item);
+        let buf = self.ty(&Ty::string());
+        let header = self.reg(format!("load {buf}, ptr {buffer}"));
+        let len = self.reg(format!("extractvalue {buf} {header}, 1"));
+        let cap = self.reg(format!("extractvalue {buf} {header}, 2"));
+        let spare = self.reg(format!("sub {word} {cap}, {len}"));
+        let fits = self.reg(format!("icmp ule {word} {count}, {spare}"));
+        self.line(format!("  br i1 {fits}, label %copy, label %extend"));
+        self.line("extend:");
+        self.append(buffer, src, count, &stride, span);
+        self.line("  br label %done");
+        self.line("copy:");
+        // count <= cap - len, and allocated extents fit in PTRDIFF_MAX.
+        let bytes = self.reg(format!("mul {word} {count}, {stride}"));
+        self.write_tail(buffer, src, item, &bytes, count, &len);
+        self.line("  br label %done");
+        self.line("done:");
+    }
     // A buffer owns independent storage for cap elements. Reserve is the same
     // checked grow used by tep_rt_append and leaves len unchanged. Either
     // branch proves len + count fits. Reload data after a possible relocation.
@@ -116,7 +146,26 @@ impl Emitter<'_> {
         ));
         // Preserve the byte copy of the independent input slot, including
         // padding. A zero stride consumes ownership without touching data.
-        self.copy_bytes(&dst, src, bytes);
+        if self.optimize && *ty == Ty::U8 && count != "1" {
+            // Two aligned-to-one word copies cover 4..8 bytes inclusively.
+            // Only the writes may overlap, never the source and destination.
+            let id = self.id();
+            let tail = self.reg(format!("sub {word} {bytes}, 4"));
+            let small = self.reg(format!("icmp ule {word} {tail}, 4"));
+            self.line(format!("  br i1 {small}, label %tiny{id}, label %bulk{id}"));
+            self.line(format!("tiny{id}:"));
+            self.copy_bytes(&dst, src, "4");
+            let last = self.reg(format!("getelementptr i8, ptr {dst}, {word} {tail}"));
+            let from = self.reg(format!("getelementptr i8, ptr {src}, {word} {tail}"));
+            self.copy_bytes(&last, &from, "4");
+            self.line(format!("  br label %publish{id}"));
+            self.line(format!("bulk{id}:"));
+            self.copy_bytes(&dst, src, bytes);
+            self.line(format!("  br label %publish{id}"));
+            self.line(format!("publish{id}:"));
+        } else {
+            self.copy_bytes(&dst, src, bytes);
+        }
         let next = self.reg(format!("add {word} {len}, {count}"));
         self.line(format!("  store {word} {next}, ptr {len_ptr}"));
     }

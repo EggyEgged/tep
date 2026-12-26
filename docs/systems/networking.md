@@ -1,4 +1,4 @@
-# Networking, HTTP/1.1, and TLS in 0.4.0-dev.1
+# Networking, HTTP/1.1, and TLS
 
 Experimental `std.net`, `std.http`, and `std.tls` provide blocking Linux
 sockets, strict HTTP/1.1 framing, and verified TLS 1.2+ in native programs.
@@ -7,6 +7,11 @@ See [server](../../examples/apps/server/src/main.tep),
 [tools/tep/tests/networking.rs](../../tools/tep/tests/networking.rs).
 
 ## std.net
+
+`TcpStream.write_vectored(first, second)` attempts a write of the two
+slices in order and returns the combined byte count. A successful short
+write can stop within either slice. Consume the first slice before advancing
+in the second. See [HTTP and readiness handling](../performance/NETWORKING.md).
 
 - `TcpListener`: `bind(address, port)`, `local_port`, `local_addr`, `accept`,
   `set_timeout`, `close`.
@@ -58,7 +63,13 @@ HTTPS verification with zero ASan/LSan leaks is exercised by
 ## Async networking
 
 Use [AsyncTcpListener, AsyncTcpStream and AsyncUdpSocket](../../examples/concurrency/async_tcp_udp.tep)
-with the [task runtime](async.md). `std.tls` supplies `AsyncTlsStream` and
+with the [task runtime](async.md).
+`AsyncTcpStream.write_all_pair(first, second)` returns one future that
+writes the two slices in order. The call copies both slices immediately.
+The future owns its socket descriptor and tracks progress across short
+writes. Cancellation can leave a prefix of the data on the wire.
+
+`std.tls` supplies `AsyncTlsStream` and
 `AsyncTlsAcceptor`. HTTPS clients verify the certificate chain and the
 requested DNS name or IP address. `AsyncClient.with_ca_file` uses a custom
 CA bundle and bypasses pooling to isolate trust configurations.

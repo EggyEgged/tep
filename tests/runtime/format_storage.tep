@@ -1,0 +1,69 @@
+struct Label:
+    n: i32
+
+impl Display for Label:
+    fn display(&self) -> String:
+        return f"label-{self.n}"
+
+fn mark(n: i32) -> i32:
+    print(n)
+    return n
+
+fn bounded(a: i64, b: u128, c: i128, ch: char) -> usize:
+    let line = f"{a}|{b}|{c}|{ch}|{false}"
+    print(line.as_str())
+    return line.len()
+
+fn escaping(n: usize) -> String:
+    return f"{n}:ok"
+
+fn observed(n: usize) -> usize:
+    let s = f"{n}:ok"
+    return s.capacity()
+
+fn variable(s: &str) -> usize:
+    let result = f"λ{s}🐍"
+    return result.len()
+
+fn conversion_edges():
+    let fmin: f32 = -2147483648.0
+    let below: f32 = -2147483904.0
+    let fmax: f32 = 2147483520.0
+    let above: f32 = 2147483648.0
+    assert(fmin.trunc_i32().expect("min") == i32.MIN)
+    assert(below.trunc_i32().is_none())
+    assert(fmax.trunc_i32().expect("max") == 2147483520)
+    assert(above.trunc_i32().is_none())
+    assert((-2147483649.0).trunc_i32().is_none())
+    assert((-2147483648.9999995).trunc_i32().expect("min") == i32.MIN)
+    assert(2147483647.9999998.trunc_i32().expect("max") == i32.MAX)
+    assert(2147483648.0.trunc_i32().is_none())
+    assert((0.0 / 0.0).trunc_i32().is_none())
+    assert((-1.0 / 0.0).trunc_i32().is_none())
+    assert((-0.0).trunc_i32().expect("zero") == 0)
+
+fn main():
+    conversion_edges()
+    let minimum: i64 = -9223372036854775808
+    let big: u128 = 340282366920938463463374607431768211455
+    let small: i128 = -170141183460469231731687303715884105728
+    print(bounded(minimum, big, small, '🐍'))
+    print(f"{mark(1)}:{mark(2)}")
+    var out = String.with_capacity(128)
+    out.push_display(minimum)
+    out.push_display(" ")
+    out.push_display(true)
+    out.push_display('λ')
+    out.push_display(Label(n=7))
+    print(out)
+    print(out.capacity())
+    var live: Vec[String] = []
+    for i in 0..4:
+        let s = f"{i}:ok"
+        live.push(s)
+        let row = f"[{i}]"
+        print(row.as_str())
+    print(live[2])
+    print(escaping(999))
+    print(observed(999))
+    print(variable("日本語🐍"))

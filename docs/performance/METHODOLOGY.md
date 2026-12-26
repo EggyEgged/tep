@@ -2,6 +2,21 @@
 
 [Run the suite](../../benchmarks/v09/README.md) · [Baseline](BASELINE.md) · [Results](RESULTS.md)
 
+The [dev.5 protocol](../../benchmarks/v09/dev5/README.md) repeats the
+86 kernels with nine implementations, 30 timing rounds, 20 separate RSS
+rounds and three heap observations. It retains strict joint wins. Two
+additional questions allow a constant peak-heap tie and then require the
+upper RSS interval endpoint to stay within 64 KiB of the control's lower
+endpoint. Interval overlap alone cannot establish that bound. Warm tails
+summarize per-call batch means. New-seed replay, changed layouts, changed
+allocators, application trials and development pilots remain separate.
+See the [full results](DEV5.md) and [memory scope](MEMORY.md).
+
+The [dev.4 protocol](../../benchmarks/v09/dev4/README.md) uses the same 86
+kernel contracts with a frozen dev.3 control, a separate equal-call RSS
+pass and an [instrumented heap census](MEMORY.md). Its counts use the
+dev.4 sample sizes and decision rules.
+
 ## Comparisons
 
 | Class | Contract | Example |

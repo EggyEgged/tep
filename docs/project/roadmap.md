@@ -9,10 +9,13 @@ The experimental compiler runs the M2 native path and exercises parts of M3 thro
 Version 0.8.0-dev.1 exercises the ecosystem preview on Linux x86-64.
 See the [checkpoint report](../../PROGRESS.md#08-checkpoint) for the
 evidence and remaining portability work. Version 0.9 is the optimization
-milestone. After [compiler latency](../performance/DEV2.md) and
-[native execution](../performance/DEV3.md), the next experiments target
-[allocation and layout](../performance/OPTIMIZATION_PLAN.md#090-dev4--allocation-and-layout).
-Preserve the four compiler baselines and retain the correctness,
+milestone. The [compiler](../performance/DEV2.md), [native code](../performance/DEV3.md),
+[runtime](../performance/DEV4.md), [algorithm](../performance/DEV5.md) and
+[concurrency](../performance/DEV6.md) studies now cover seven tep revisions.
+The [remaining plan](../performance/OPTIMIZATION_PLAN.md) prioritizes
+deployment and footprint in dev.7 and independent competitive validation
+in dev.8.
+Preserve each compiler baseline and retain the correctness,
 sanitizer, editor and cross-target suites as regression gates.
 The M numbers below identify engineering gates independently of version
 numbers.

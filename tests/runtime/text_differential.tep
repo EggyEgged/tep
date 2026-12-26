@@ -1,0 +1,39 @@
+import std.env
+import std.csv
+import std.json
+import std.http
+
+fn main():
+    let args = env.args().expect("args")
+    for i in 1..args.len():
+        let text = args[i].as_str()
+        match csv.parse(text):
+            case Err(e):
+                print(e)
+            case Ok(rows):
+                print(csv.write(&rows))
+        match json.parse(text):
+            case Err(e):
+                print(e)
+            case Ok(doc):
+                print(doc.format(false))
+                for key in doc.keys():
+                    print(key)
+                    print(doc.get_str(key).unwrap_or("~"))
+                let items: Result[Vec[String], json.Error] = json.from_value(&doc)
+                match items:
+                    case Err(e):
+                        print(e)
+                    case Ok(v):
+                        print(json.encode(&v).expect("encode"))
+        match http.parse_request(String.from(text)):
+            case None:
+                print("bad")
+            case Some(r):
+                print(r.method)
+                print(r.target)
+                for item in r.headers.entries():
+                    print(item.0.as_str())
+                    print(item.1.as_str())
+        for old in ["a", "ab", "λλ", "🐍", ""]:
+            print(text.replace(old, "λ\n"))

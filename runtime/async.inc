@@ -50,8 +50,8 @@ void *tep_rt_async_alloc(size_t size);
 //
 // Lock ordering (strictly non-nested across distinct subsystems):
 //   - `rt->life_mu` serializes idempotent shutdown only.
-//   - `task->mu`, `rt->tasks_mu`, `rt->queue_mu`, `rt->timer_mu`, `rt->io_mu`,
-//     `rt->pool_mu`, and primitive mutexes (`mutex->mu`, `ch->mu`, `tok->mu`)
+//   - `rt->tasks_mu`, `rt->queue_mu`, `rt->timer_mu`, `rt->io_mu`,
+//     `rt->pool_mu`, and primitive mutexes (`mutex->mu`, `ch->mu`, `list->mu`)
 //     are never held while invoking `poll_fn`, `drop_fn`, `waker_wake`, or
 //     `waker_drop`.
 
@@ -223,7 +223,6 @@ enum {
     TEP_ASYNC_TASK_QUEUED = 4u,
     TEP_ASYNC_TASK_DONE = 8u,
     TEP_ASYNC_TASK_CANCELLED = 16u,
-    TEP_ASYNC_TASK_DETACHED = 32u,
     TEP_ASYNC_TASK_CLEANED = 64u,
 };
 
@@ -236,21 +235,25 @@ enum {
     TEP_ASYNC_BLOCKING_WORKERS = 4,
     TEP_ASYNC_MAX_WORKERS = 64,
     TEP_ASYNC_EPOLL_BATCH = 64,
+    TEP_ASYNC_ROOT_BUDGET = 64,
+    TEP_ASYNC_FD_BUCKETS = 32,
 };
 
+// First member of both pinned owners. Poll borrows this reference. Each
+// escaping waker holds one ordinary owner reference until its final drop.
 struct TepAsyncWaker {
     _Atomic size_t refs;
     int kind;
-    void *target; // TepAsyncTask* or TepAsyncRootWaiter*
 };
 
 typedef struct TepAsyncCx {
     TepAsyncWaker *waker;
     TepAsyncRuntime *rt;
+    unsigned char yielded; // poll-local only, never exposed to remote wakers
 } TepAsyncCx;
 
 struct TepAsyncRootWaiter {
-    _Atomic size_t refs;
+    TepAsyncWaker waker;
     TepAsyncRuntime *rt;
     int multi_thread;
     _Atomic int notified;
@@ -260,26 +263,26 @@ struct TepAsyncRootWaiter {
 };
 
 struct TepAsyncTask {
-    _Atomic size_t refs;
+    TepAsyncWaker waker;
     _Atomic unsigned state;
     TepAsyncRuntime *rt;
 
     // Doubly-linked list node for rt->active_tasks (guarded by rt->tasks_mu).
     TepAsyncTask *active_prev;
     TepAsyncTask *active_next;
-    int in_active;
 
     // Ready queue link (guarded by rt->queue_mu).
     TepAsyncTask *q_next;
 
-    // Guarded by task->mu.
-    pthread_mutex_t mu;
+    // Only the poll owner writes fut and the result. DONE publishes the
+    // result to the consuming join handle. The two may race over one waker.
     TepAsyncFuture fut;
-    TepAsyncWaker *join_waker;
-    int has_output;
-    int output_consumed;
+    _Atomic(TepAsyncWaker *) join_waker;
+    unsigned char in_active; // guarded by rt->tasks_mu
+    unsigned char inline_output;
+    unsigned char has_output;
+    unsigned char output_consumed;
     size_t out_size;
-    size_t out_align;
     TepDropFn out_drop_fn;
     unsigned char *out_buf;
 };
@@ -296,13 +299,14 @@ struct TepAsyncTimer {
 
 struct TepAsyncFdEntry {
     int fd;
-    uint64_t token;
     uint32_t armed_events;
     uint32_t ready_events;
     int in_epoll;
+    uint64_t token;
     TepAsyncWaker *read_waker;
     TepAsyncWaker *write_waker;
     TepAsyncFdEntry *next;
+    TepAsyncFdEntry *token_next;
 };
 
 struct TepAsyncBlockingJob {
@@ -330,6 +334,7 @@ struct TepAsyncRuntime {
     int wake_fd;
 #endif
     _Atomic int wake_pending;
+    _Atomic int has_reactor_sources; // sticky once a timer or descriptor is registered
 
     // Active task registry (guarded by tasks_mu).
     pthread_mutex_t tasks_mu;
@@ -341,7 +346,7 @@ struct TepAsyncRuntime {
     pthread_cond_t queue_cv;
     TepAsyncTask *q_head;
     TepAsyncTask *q_tail;
-    size_t q_len;
+    _Atomic size_t q_len; // writers serialized by queue_mu, snapshot for the poll budget
 
     // Timer binary min-heap (guarded by timer_mu).
     pthread_mutex_t timer_mu;
@@ -375,23 +380,14 @@ struct TepAsyncRuntime {
 };
 
 // Thread-local current active runtime pointer.
-static pthread_key_t tep_async_tls_key;
-static pthread_once_t tep_async_tls_once = PTHREAD_ONCE_INIT;
-
-static void tep_async_tls_init(void) {
-    if (pthread_key_create(&tep_async_tls_key, NULL) != 0) {
-        tep_async_panic("pthread_key_create failed");
-    }
-}
+static _Thread_local TepAsyncRuntime *tep_async_tls_rt;
 
 static TepAsyncRuntime *tep_async_current_rt(void) {
-    (void)pthread_once(&tep_async_tls_once, tep_async_tls_init);
-    return (TepAsyncRuntime *)pthread_getspecific(tep_async_tls_key);
+    return tep_async_tls_rt;
 }
 
 static void tep_async_set_current_rt(TepAsyncRuntime *rt) {
-    (void)pthread_once(&tep_async_tls_once, tep_async_tls_init);
-    (void)pthread_setspecific(tep_async_tls_key, rt);
+    tep_async_tls_rt = rt;
 }
 
 // ---------------------------------------------------------------------------
@@ -428,14 +424,9 @@ static void tep_async_rt_release_core(TepAsyncRuntime *rt) {
     free(rt);
 }
 
-static TepAsyncRootWaiter *tep_async_root_retain(TepAsyncRootWaiter *root) {
-    if (root) (void)atomic_fetch_add_explicit(&root->refs, 1, memory_order_relaxed);
-    return root;
-}
-
 static void tep_async_root_release(TepAsyncRootWaiter *root) {
     if (!root) return;
-    if (atomic_fetch_sub_explicit(&root->refs, 1, memory_order_acq_rel) != 1) return;
+    if (atomic_fetch_sub_explicit(&root->waker.refs, 1, memory_order_acq_rel) != 1) return;
     if (root->multi_thread) {
         pthread_cond_destroy(&root->cv);
         pthread_mutex_destroy(&root->mu);
@@ -448,41 +439,26 @@ void tep_rt_async_waker_drop(void *waker);
 void tep_rt_async_waker_wake(void *waker);
 
 static TepAsyncTask *tep_async_task_retain(TepAsyncTask *task) {
-    if (task) (void)atomic_fetch_add_explicit(&task->refs, 1, memory_order_relaxed);
+    if (task) (void)atomic_fetch_add_explicit(&task->waker.refs, 1, memory_order_relaxed);
     return task;
 }
 
-static void tep_async_task_release(TepAsyncTask *task) {
+static void tep_async_task_release_refs(TepAsyncTask *task, size_t refs) {
     if (!task) return;
-    if (atomic_fetch_sub_explicit(&task->refs, 1, memory_order_acq_rel) != 1) return;
+    if (atomic_fetch_sub_explicit(&task->waker.refs, refs, memory_order_acq_rel) != refs) return;
     // Defensive cleanup if a future somehow survived until final task release.
     if (task->fut.state) tep_async_future_drop(&task->fut);
-    if (task->join_waker) tep_rt_async_waker_drop(task->join_waker);
+    tep_rt_async_waker_drop(atomic_load_explicit(&task->join_waker, memory_order_relaxed));
     if (task->has_output && !task->output_consumed && task->out_drop_fn && task->out_buf) {
         task->out_drop_fn(task->out_buf);
     }
-    free(task->out_buf);
-    pthread_mutex_destroy(&task->mu);
+    if (!task->inline_output) free(task->out_buf);
     tep_async_rt_release_core(task->rt);
     free(task);
 }
 
-static TepAsyncWaker *tep_async_waker_new_task(TepAsyncTask *task) {
-    TepAsyncWaker *w = (TepAsyncWaker *)malloc(sizeof(*w));
-    if (!w) tep_async_panic("waker allocation failed");
-    atomic_init(&w->refs, 1);
-    w->kind = TEP_ASYNC_WAKER_TASK;
-    w->target = tep_async_task_retain(task);
-    return w;
-}
-
-static TepAsyncWaker *tep_async_waker_new_root(TepAsyncRootWaiter *root) {
-    TepAsyncWaker *w = (TepAsyncWaker *)malloc(sizeof(*w));
-    if (!w) tep_async_panic("waker allocation failed");
-    atomic_init(&w->refs, 1);
-    w->kind = TEP_ASYNC_WAKER_ROOT;
-    w->target = tep_async_root_retain(root);
-    return w;
+static void tep_async_task_release(TepAsyncTask *task) {
+    tep_async_task_release_refs(task, 1);
 }
 
 static TepAsyncWaker *tep_async_waker_retain(TepAsyncWaker *w) {
@@ -500,13 +476,11 @@ void *tep_rt_async_cx_waker(void *cx) {
 void tep_rt_async_waker_drop(void *waker) {
     if (!waker) return;
     TepAsyncWaker *w = (TepAsyncWaker *)waker;
-    if (atomic_fetch_sub_explicit(&w->refs, 1, memory_order_acq_rel) != 1) return;
     if (w->kind == TEP_ASYNC_WAKER_TASK) {
-        tep_async_task_release((TepAsyncTask *)w->target);
+        tep_async_task_release((TepAsyncTask *)w);
     } else {
-        tep_async_root_release((TepAsyncRootWaiter *)w->target);
+        tep_async_root_release((TepAsyncRootWaiter *)w);
     }
-    free(w);
 }
 
 // ---------------------------------------------------------------------------
@@ -520,12 +494,15 @@ static void tep_async_signal_rt(TepAsyncRuntime *rt) {
     }
 }
 
+// Takes one strong reference, including on shutdown. Initial publication
+// prepays it. Requeue transfers the worker's reference, since after publication
+// the worker cannot inspect a task that might already be executing elsewhere.
 static void tep_async_enqueue_task(TepAsyncRuntime *rt, TepAsyncTask *task) {
     if (atomic_load_explicit(&rt->shutting_down, memory_order_acquire)) {
         (void)atomic_fetch_and_explicit(&task->state, ~TEP_ASYNC_TASK_QUEUED, memory_order_acq_rel);
+        tep_async_task_release(task);
         return;
     }
-    tep_async_task_retain(task);
     pthread_mutex_lock(&rt->queue_mu);
     if (atomic_load_explicit(&rt->shutting_down, memory_order_acquire)) {
         pthread_mutex_unlock(&rt->queue_mu);
@@ -540,13 +517,16 @@ static void tep_async_enqueue_task(TepAsyncRuntime *rt, TepAsyncTask *task) {
         rt->q_head = task;
     }
     rt->q_tail = task;
-    rt->q_len++;
+    size_t len = atomic_load_explicit(&rt->q_len, memory_order_relaxed);
+    atomic_store_explicit(&rt->q_len, len + 1, memory_order_release);
     if (rt->multi_thread) {
         pthread_cond_signal(&rt->queue_cv);
         pthread_mutex_unlock(&rt->queue_mu);
     } else {
         pthread_mutex_unlock(&rt->queue_mu);
-        tep_async_signal_rt(rt);
+        // The single driver is executing this submission and will check
+        // its queue before parking. A remote producer still signals.
+        if (tep_async_current_rt() != rt) tep_async_signal_rt(rt);
     }
 }
 
@@ -556,7 +536,8 @@ static TepAsyncTask *tep_async_pop_task_locked(TepAsyncRuntime *rt) {
     rt->q_head = t->q_next;
     if (!rt->q_head) rt->q_tail = NULL;
     t->q_next = NULL;
-    rt->q_len--;
+    size_t len = atomic_load_explicit(&rt->q_len, memory_order_relaxed);
+    atomic_store_explicit(&rt->q_len, len - 1, memory_order_release);
     return t;
 }
 
@@ -578,7 +559,7 @@ static void tep_async_task_schedule_wake(TepAsyncTask *task) {
                                                   st | TEP_ASYNC_TASK_QUEUED,
                                                   memory_order_acq_rel,
                                                   memory_order_acquire)) {
-            tep_async_enqueue_task(task->rt, task);
+            tep_async_enqueue_task(task->rt, tep_async_task_retain(task));
             return;
         }
     }
@@ -588,10 +569,10 @@ void tep_rt_async_waker_wake(void *waker) {
     if (!waker) return;
     TepAsyncWaker *w = (TepAsyncWaker *)waker;
     if (w->kind == TEP_ASYNC_WAKER_TASK) {
-        tep_async_task_schedule_wake((TepAsyncTask *)w->target);
+        tep_async_task_schedule_wake((TepAsyncTask *)w);
         return;
     }
-    TepAsyncRootWaiter *root = (TepAsyncRootWaiter *)w->target;
+    TepAsyncRootWaiter *root = (TepAsyncRootWaiter *)w;
     if (atomic_load_explicit(&root->done, memory_order_acquire)) return;
     if (root->multi_thread) {
         pthread_mutex_lock(&root->mu);
@@ -602,7 +583,7 @@ void tep_rt_async_waker_wake(void *waker) {
         pthread_mutex_unlock(&root->mu);
     } else {
         atomic_store_explicit(&root->notified, 1, memory_order_seq_cst);
-        tep_async_signal_rt(root->rt);
+        if (tep_async_current_rt() != root->rt) tep_async_signal_rt(root->rt);
     }
 }
 
@@ -610,9 +591,11 @@ void tep_rt_async_waker_wake(void *waker) {
 // Active task list & execution
 // ---------------------------------------------------------------------------
 
+// A Runtime is neither Send nor Sync. On a current-thread executor only
+// the owner can register, poll or remove tasks. External wakes and cancels
+// still take queue_mu, and never touch the active list.
 static void tep_async_active_add(TepAsyncRuntime *rt, TepAsyncTask *task) {
-    tep_async_task_retain(task);
-    pthread_mutex_lock(&rt->tasks_mu);
+    if (rt->multi_thread) pthread_mutex_lock(&rt->tasks_mu);
     task->active_prev = rt->active_tail;
     task->active_next = NULL;
     if (rt->active_tail) {
@@ -622,12 +605,12 @@ static void tep_async_active_add(TepAsyncRuntime *rt, TepAsyncTask *task) {
     }
     rt->active_tail = task;
     task->in_active = 1;
-    pthread_mutex_unlock(&rt->tasks_mu);
+    if (rt->multi_thread) pthread_mutex_unlock(&rt->tasks_mu);
 }
 
-static void tep_async_active_remove(TepAsyncRuntime *rt, TepAsyncTask *task) {
-    int removed = 0;
-    pthread_mutex_lock(&rt->tasks_mu);
+static size_t tep_async_active_remove(TepAsyncRuntime *rt, TepAsyncTask *task) {
+    size_t removed = 0;
+    if (rt->multi_thread) pthread_mutex_lock(&rt->tasks_mu);
     if (task->in_active) {
         if (task->active_prev) {
             task->active_prev->active_next = task->active_next;
@@ -644,27 +627,15 @@ static void tep_async_active_remove(TepAsyncRuntime *rt, TepAsyncTask *task) {
         task->in_active = 0;
         removed = 1;
     }
-    pthread_mutex_unlock(&rt->tasks_mu);
-    if (removed) tep_async_task_release(task);
+    if (rt->multi_thread) pthread_mutex_unlock(&rt->tasks_mu);
+    return removed;
 }
 
 static void tep_async_task_finish(TepAsyncTask *task, unsigned final_bit, int has_output) {
-    TepAsyncFuture fut = {NULL, NULL};
-    TepAsyncWaker *join_waker = NULL;
-
-    pthread_mutex_lock(&task->mu);
-    fut = task->fut;
-    task->fut.state = NULL;
-    task->fut.vtable = NULL;
-    pthread_mutex_unlock(&task->mu);
-
-    // Destructors may wake tasks. Keep POLLING set and hold no runtime lock
-    // until the frame and all its captures have actually been released.
-    if (fut.state) tep_async_future_drop(&fut);
-    pthread_mutex_lock(&task->mu);
+    // Only the poll owner (or shutdown after the workers have joined)
+    // can finish a task. No runtime lock spans a destructor or wake.
+    if (task->fut.state) tep_async_future_drop(&task->fut);
     if (has_output) task->has_output = 1;
-    join_waker = task->join_waker;
-    task->join_waker = NULL;
     unsigned st = atomic_load_explicit(&task->state, memory_order_relaxed);
     for (;;) {
         unsigned next = (st & ~(TEP_ASYNC_TASK_POLLING | TEP_ASYNC_TASK_NOTIFIED)) | final_bit | TEP_ASYNC_TASK_CLEANED;
@@ -674,13 +645,18 @@ static void tep_async_task_finish(TepAsyncTask *task, unsigned final_bit, int ha
             break;
         }
     }
-    pthread_mutex_unlock(&task->mu);
-
+    // Even a null-to-null exchange releases DONE to a later registration.
+    TepAsyncWaker *join_waker =
+        atomic_exchange_explicit(&task->join_waker, NULL, memory_order_acq_rel);
     if (join_waker) {
         tep_rt_async_waker_wake(join_waker);
         tep_rt_async_waker_drop(join_waker);
     }
-    tep_async_active_remove(task->rt, task);
+    // Finish consumes the worker's strong reference together with the
+    // active list entry. Shutdown already detached the latter and passes
+    // that one reference as the caller instead.
+    size_t active = tep_async_active_remove(task->rt, task);
+    tep_async_task_release_refs(task, 1 + active);
 }
 
 static void tep_async_run_task(TepAsyncRuntime *rt, TepAsyncTask *task) {
@@ -689,7 +665,7 @@ static void tep_async_run_task(TepAsyncRuntime *rt, TepAsyncTask *task) {
         if (st & TEP_ASYNC_TASK_DONE) {
             (void)atomic_fetch_and_explicit(&task->state, ~TEP_ASYNC_TASK_QUEUED,
                                             memory_order_acq_rel);
-            return;
+            goto release;
         }
         unsigned next = (st & ~TEP_ASYNC_TASK_QUEUED) | TEP_ASYNC_TASK_POLLING;
         if (atomic_compare_exchange_weak_explicit(&task->state, &st, next,
@@ -705,11 +681,9 @@ static void tep_async_run_task(TepAsyncRuntime *rt, TepAsyncTask *task) {
         return;
     }
 
-    TepAsyncWaker *waker = tep_async_waker_new_task(task);
-    TepAsyncCx cx = {waker, rt};
+    TepAsyncCx cx = {&task->waker, rt, 0};
     void *out = (task->out_size > 0) ? task->out_buf : NULL;
     uint8_t ready = tep_async_future_poll(&task->fut, &cx, out);
-    tep_rt_async_waker_drop(waker);
 
     if (ready) {
         tep_async_task_finish(task, TEP_ASYNC_TASK_DONE, 1);
@@ -722,7 +696,7 @@ static void tep_async_run_task(TepAsyncRuntime *rt, TepAsyncTask *task) {
             tep_async_task_finish(task, TEP_ASYNC_TASK_CANCELLED, 0);
             return;
         }
-        if (st & TEP_ASYNC_TASK_NOTIFIED) {
+        if (cx.yielded || (st & TEP_ASYNC_TASK_NOTIFIED)) {
             unsigned next = (st & ~(TEP_ASYNC_TASK_POLLING | TEP_ASYNC_TASK_NOTIFIED)) |
                             TEP_ASYNC_TASK_QUEUED;
             if (atomic_compare_exchange_weak_explicit(&task->state, &st, next,
@@ -737,9 +711,11 @@ static void tep_async_run_task(TepAsyncRuntime *rt, TepAsyncTask *task) {
         if (atomic_compare_exchange_weak_explicit(&task->state, &st, next,
                                                   memory_order_acq_rel,
                                                   memory_order_acquire)) {
-            return;
+            goto release;
         }
     }
+release:
+    tep_async_task_release(task);
 }
 
 // ---------------------------------------------------------------------------
@@ -822,6 +798,7 @@ static TepAsyncTimer *tep_async_timer_schedule(TepAsyncRuntime *rt, uint64_t dea
         }
         rt->timers = next;
         rt->timer_cap = new_cap;
+        atomic_store_explicit(&rt->has_reactor_sources, 1, memory_order_release);
     }
     t->seq = ++rt->timer_seq;
     size_t idx = rt->timer_len++;
@@ -1005,27 +982,71 @@ static TepAsyncFdEntry *tep_async_fd_find_locked(TepAsyncRuntime *rt, int fd) {
     return NULL;
 }
 
+// The second half indexes kernel events by generation, without truncating
+// tokens or handing a kernel event a pointer to a freed registration.
+static size_t tep_async_token_hash(TepAsyncRuntime *rt, uint64_t token) {
+    return rt->fd_bucket_count + ((size_t)token & (rt->fd_bucket_count - 1));
+}
+
 static TepAsyncFdEntry *tep_async_fd_find_by_token_locked(TepAsyncRuntime *rt, uint64_t token) {
-    for (size_t i = 0; i < rt->fd_bucket_count; i++) {
-        for (TepAsyncFdEntry *e = rt->fd_buckets[i]; e; e = e->next) {
-            if (e->token == token) return e;
-        }
+    if (!rt->fd_buckets) return NULL;
+    size_t i = tep_async_token_hash(rt, token);
+    for (TepAsyncFdEntry *e = rt->fd_buckets[i]; e; e = e->token_next) {
+        if (e->token == token) return e;
     }
     return NULL;
 }
 
+static void tep_async_fd_index_locked(TepAsyncRuntime *rt, TepAsyncFdEntry *e) {
+    size_t i = tep_async_fd_hash(rt, e->fd);
+    size_t j = tep_async_token_hash(rt, e->token);
+    e->next = rt->fd_buckets[i];
+    e->token_next = rt->fd_buckets[j];
+    rt->fd_buckets[i] = e;
+    rt->fd_buckets[j] = e;
+}
+
+static void tep_async_fd_grow_locked(TepAsyncRuntime *rt) {
+    size_t old_count = rt->fd_bucket_count;
+    if (old_count > SIZE_MAX / (4 * sizeof(TepAsyncFdEntry *))) return;
+    TepAsyncFdEntry **fresh = (TepAsyncFdEntry **)calloc(old_count * 4, sizeof(*fresh));
+    if (!fresh) return; // Growth is optional. The old chains remain usable.
+    TepAsyncFdEntry **old = rt->fd_buckets;
+    rt->fd_buckets = fresh;
+    rt->fd_bucket_count *= 2;
+    for (size_t i = 0; i < old_count; i++) {
+        TepAsyncFdEntry *e = old[i];
+        while (e) {
+            TepAsyncFdEntry *next = e->next;
+            tep_async_fd_index_locked(rt, e);
+            e = next;
+        }
+    }
+    free(old);
+}
+
 static TepAsyncFdEntry *tep_async_fd_get_or_create_locked(TepAsyncRuntime *rt, int fd) {
+    if (!rt->fd_buckets) {
+        rt->fd_buckets = (TepAsyncFdEntry **)calloc(2 * rt->fd_bucket_count, sizeof(*rt->fd_buckets));
+        if (!rt->fd_buckets) tep_async_panic("fd table allocation failed");
+        atomic_store_explicit(&rt->has_reactor_sources, 1, memory_order_release);
+    }
     TepAsyncFdEntry *e = tep_async_fd_find_locked(rt, fd);
     if (e) return e;
     e = (TepAsyncFdEntry *)calloc(1, sizeof(*e));
     if (!e) return NULL;
     e->fd = fd;
     e->token = ++rt->fd_token_seq;
-    size_t idx = tep_async_fd_hash(rt, fd);
-    e->next = rt->fd_buckets[idx];
-    rt->fd_buckets[idx] = e;
+    if (rt->fd_count / 4 >= rt->fd_bucket_count) tep_async_fd_grow_locked(rt);
+    tep_async_fd_index_locked(rt, e);
     rt->fd_count++;
     return e;
+}
+
+static void tep_async_fd_unindex_token_locked(TepAsyncRuntime *rt, TepAsyncFdEntry *e) {
+    TepAsyncFdEntry **link = &rt->fd_buckets[tep_async_token_hash(rt, e->token)];
+    while (*link != e) link = &(*link)->token_next;
+    *link = e->token_next;
 }
 
 static int tep_async_fd_update_epoll_locked(TepAsyncRuntime *rt, TepAsyncFdEntry *e,
@@ -1108,22 +1129,20 @@ int tep_rt_async_reactor_wait_fd(void *cx, int fd, uint32_t events, uint64_t *re
 
     TepAsyncWaker *old_r = NULL;
     TepAsyncWaker *old_w = NULL;
-    TepAsyncWaker *new_w = (cx && ((TepAsyncCx *)cx)->waker)
-                               ? tep_async_waker_retain(((TepAsyncCx *)cx)->waker)
-                               : NULL;
+    // The context is borrowed for this entire poll. Retain only the
+    // wakers actually published to the registered read and write slots.
+    TepAsyncWaker *new_w = cx ? ((TepAsyncCx *)cx)->waker : NULL;
 
     pthread_mutex_lock(&rt->io_mu);
     TepAsyncFdEntry *e = tep_async_fd_get_or_create_locked(rt, fd);
     if (!e) {
         pthread_mutex_unlock(&rt->io_mu);
-        tep_rt_async_waker_drop(new_w);
         errno = ENOMEM;
         return -1;
     }
     if (tep_async_fd_update_epoll_locked(rt, e, events) != 0) {
         int saved_errno = errno;
         pthread_mutex_unlock(&rt->io_mu);
-        tep_rt_async_waker_drop(new_w);
         errno = saved_errno;
         return -1;
     }
@@ -1141,7 +1160,6 @@ int tep_rt_async_reactor_wait_fd(void *cx, int fd, uint32_t events, uint64_t *re
         pthread_mutex_unlock(&rt->io_mu);
         tep_rt_async_waker_drop(old_r);
         tep_rt_async_waker_drop(old_w);
-        tep_rt_async_waker_drop(new_w);
         if (ready_events_out) *ready_events_out = (uint64_t)hit;
         return 1;
     }
@@ -1156,7 +1174,6 @@ int tep_rt_async_reactor_wait_fd(void *cx, int fd, uint32_t events, uint64_t *re
     pthread_mutex_unlock(&rt->io_mu);
     tep_rt_async_waker_drop(old_r);
     tep_rt_async_waker_drop(old_w);
-    tep_rt_async_waker_drop(new_w);
     return 0;
 }
 
@@ -1175,13 +1192,23 @@ int tep_rt_async_reactor_deregister_fd(int fd) {
     TepAsyncFdEntry *removed = NULL;
 
     pthread_mutex_lock(&rt->io_mu);
+    if (!rt->fd_buckets) {
+        pthread_mutex_unlock(&rt->io_mu);
+        return -1;
+    }
     size_t idx = tep_async_fd_hash(rt, fd);
     TepAsyncFdEntry **link = &rt->fd_buckets[idx];
     while (*link) {
         if ((*link)->fd == fd) {
             removed = *link;
             *link = removed->next;
+            tep_async_fd_unindex_token_locked(rt, removed);
             rt->fd_count--;
+            if (!rt->fd_count && rt->fd_bucket_count > TEP_ASYNC_FD_BUCKETS) {
+                free(rt->fd_buckets);
+                rt->fd_buckets = NULL;
+                rt->fd_bucket_count = TEP_ASYNC_FD_BUCKETS;
+            }
             if (removed->in_epoll && rt->epoll_fd >= 0) {
                 tep_reactor_delete(rt->epoll_fd, fd);
             }
@@ -1396,7 +1423,6 @@ static void *tep_async_mt_worker(void *arg) {
         pthread_mutex_unlock(&rt->queue_mu);
         if (task) {
             tep_async_run_task(rt, task);
-            tep_async_task_release(task);
         }
     }
     tep_async_set_current_rt(NULL);
@@ -1429,6 +1455,8 @@ static TepAsyncRuntime *tep_async_rt_create(int multi_thread, size_t workers) {
     atomic_init(&rt->core_refs, 1);
     atomic_init(&rt->shutting_down, 0);
     atomic_init(&rt->wake_pending, 0);
+    atomic_init(&rt->has_reactor_sources, 0);
+    atomic_init(&rt->q_len, 0);
     rt->multi_thread = multi_thread ? 1 : 0;
 #ifndef _WIN32
     rt->epoll_fd = -1;
@@ -1450,9 +1478,7 @@ static TepAsyncRuntime *tep_async_rt_create(int multi_thread, size_t workers) {
     rt->wake_fd = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     if (!rt->wake_fd) tep_async_panic("completion port creation failed");
 #else
-    rt->fd_bucket_count = 64;
-    rt->fd_buckets = (TepAsyncFdEntry **)calloc(rt->fd_bucket_count, sizeof(*rt->fd_buckets));
-    if (!rt->fd_buckets) tep_async_panic("fd table allocation failed");
+    rt->fd_bucket_count = TEP_ASYNC_FD_BUCKETS;
 
 #ifdef __APPLE__
     rt->epoll_fd = tep_kqueue_open();
@@ -1584,7 +1610,6 @@ void tep_rt_async_rt_shutdown(void *rt_ptr) {
         pthread_mutex_unlock(&rt->tasks_mu);
         if (!t) break;
         tep_async_task_finish(t, TEP_ASYNC_TASK_CANCELLED, 0);
-        tep_async_task_release(t); // release active_tasks list ref
     }
 
     // Drain timer heap.
@@ -1613,9 +1638,14 @@ void tep_rt_async_rt_shutdown(void *rt_ptr) {
             TepAsyncWaker *wr = NULL;
             TepAsyncWaker *ww = NULL;
             pthread_mutex_lock(&rt->io_mu);
+            if (!rt->fd_buckets) {
+                pthread_mutex_unlock(&rt->io_mu);
+                return;
+            }
             e = rt->fd_buckets[i];
             if (e) {
                 rt->fd_buckets[i] = e->next;
+                tep_async_fd_unindex_token_locked(rt, e);
                 rt->fd_count--;
                 if (e->in_epoll && rt->epoll_fd >= 0) {
                     tep_reactor_delete(rt->epoll_fd, e->fd);
@@ -1654,7 +1684,7 @@ void tep_rt_async_rt_block_on(void *rt_ptr, void *state, const void *const *vtab
 
     TepAsyncRootWaiter *root = (TepAsyncRootWaiter *)calloc(1, sizeof(*root));
     if (!root) tep_async_panic("root waiter allocation failed");
-    atomic_init(&root->refs, 1);
+    atomic_init(&root->waker.refs, 1);
     root->rt = tep_async_rt_retain_core(rt);
     root->multi_thread = rt->multi_thread;
     atomic_init(&root->notified, 1);
@@ -1666,8 +1696,8 @@ void tep_rt_async_rt_block_on(void *rt_ptr, void *state, const void *const *vtab
         }
     }
 
-    TepAsyncWaker *root_waker = tep_async_waker_new_root(root);
-    TepAsyncCx cx = {root_waker, rt};
+    root->waker.kind = TEP_ASYNC_WAKER_ROOT;
+    TepAsyncCx cx = {&root->waker, rt, 0};
     TepAsyncFuture root_fut = {state, vtable};
     TepAsyncRuntime *prev_rt = tep_async_current_rt();
     tep_async_set_current_rt(rt);
@@ -1675,43 +1705,59 @@ void tep_rt_async_rt_block_on(void *rt_ptr, void *state, const void *const *vtab
     if (rt->multi_thread) {
         for (;;) {
             pthread_mutex_lock(&root->mu);
-            while (!atomic_load_explicit(&root->notified, memory_order_acquire)) {
+            while (!cx.yielded && !atomic_load_explicit(&root->notified, memory_order_acquire)) {
                 pthread_cond_wait(&root->cv, &root->mu);
             }
+            cx.yielded = 0;
             atomic_store_explicit(&root->notified, 0, memory_order_release);
             pthread_mutex_unlock(&root->mu);
 
             if (tep_async_future_poll(&root_fut, &cx, out)) break;
         }
     } else {
+        unsigned root_turns = 0;
         for (;;) {
-            atomic_store_explicit(&rt->wake_pending, 0, memory_order_seq_cst);
-
-            if (atomic_exchange_explicit(&root->notified, 0, memory_order_acq_rel)) {
+            if ((cx.yielded && !atomic_load_explicit(&root->notified, memory_order_acquire)) ||
+                atomic_exchange_explicit(&root->notified, 0, memory_order_acq_rel)) {
+                cx.yielded = 0;
                 if (tep_async_future_poll(&root_fut, &cx, out)) break;
             }
 
             // Drain one bounded batch of queued tasks so yield_now() loops
             // cannot starve timers, epoll events, or the root future.
-            pthread_mutex_lock(&rt->queue_mu);
-            size_t budget = rt->q_len;
-            pthread_mutex_unlock(&rt->queue_mu);
+            size_t budget = atomic_load_explicit(&rt->q_len, memory_order_acquire);
             for (size_t i = 0; i < budget; i++) {
                 pthread_mutex_lock(&rt->queue_mu);
                 TepAsyncTask *task = tep_async_pop_task_locked(rt);
                 pthread_mutex_unlock(&rt->queue_mu);
                 if (!task) break;
                 tep_async_run_task(rt, task);
-                tep_async_task_release(task);
-                if (atomic_load_explicit(&root->notified, memory_order_acquire)) break;
+                if (cx.yielded || atomic_load_explicit(&root->notified, memory_order_acquire)) break;
             }
 
-            if (atomic_load_explicit(&root->notified, memory_order_acquire)) continue;
+            if (cx.yielded || atomic_load_explicit(&root->notified, memory_order_acquire)) {
+                // A self-waking root could bypass the reactor indefinitely.
+                // Keep the usual root/child turn order and never park here.
+                if (++root_turns == TEP_ASYNC_ROOT_BUDGET) {
+                    root_turns = 0;
+                    if (!atomic_load_explicit(&rt->has_reactor_sources, memory_order_acquire)) continue;
+                    (void)tep_async_fire_timers(rt);
+                    pthread_mutex_lock(&rt->io_mu);
+                    int has_io = rt->fd_count != 0;
+                    pthread_mutex_unlock(&rt->io_mu);
+                    if (has_io) tep_async_poll_reactor(rt, 0);
+                }
+                continue;
+            }
+            root_turns = 0;
+            // Arm the reactor only if we might sleep. Recheck every event
+            // source after clearing the signal to avoid missing concurrent wakes.
+            atomic_store_explicit(&rt->wake_pending, 0, memory_order_seq_cst);
             if (tep_async_fire_timers(rt)) continue;
             if (atomic_load_explicit(&root->notified, memory_order_acquire)) continue;
 
             pthread_mutex_lock(&rt->queue_mu);
-            size_t remaining = rt->q_len;
+            size_t remaining = atomic_load_explicit(&rt->q_len, memory_order_relaxed);
             pthread_mutex_unlock(&rt->queue_mu);
             int timeout_ms = (remaining > 0) ? 0 : tep_async_next_timeout_ms(rt);
             tep_async_poll_reactor(rt, timeout_ms);
@@ -1721,7 +1767,6 @@ void tep_rt_async_rt_block_on(void *rt_ptr, void *state, const void *const *vtab
     atomic_store_explicit(&root->done, 1, memory_order_release);
     tep_async_future_drop(&root_fut);
     tep_async_set_current_rt(prev_rt);
-    tep_rt_async_waker_drop(root_waker);
     tep_async_root_release(root);
 }
 
@@ -1752,18 +1797,26 @@ static TepAsyncTask *tep_async_spawn_impl(TepAsyncRuntime *rt, int local_only, v
         tep_async_panic("cannot spawn on a shut-down runtime");
     }
 
-    TepAsyncTask *task = (TepAsyncTask *)calloc(1, sizeof(*task));
+    // Result storage has the task's lifetime. Use trailing space whenever
+    // the task's alignment already suffices. Keep over-aligned storage separate.
+    size_t extra = out_size && tep_async_norm_align(out_align) <= _Alignof(TepAsyncTask)
+                       ? out_size : 0;
+    if (extra > SIZE_MAX - sizeof(TepAsyncTask)) tep_async_panic("allocation size overflow");
+    TepAsyncTask *task = (TepAsyncTask *)calloc(1, sizeof(*task) + extra);
     if (!task) tep_async_panic("task allocation failed");
-    atomic_init(&task->refs, 1); // caller's Task[T] handle ref
+    atomic_init(&task->waker.refs, 3); // handle, active list and first queue entry
+    task->waker.kind = TEP_ASYNC_WAKER_TASK;
     atomic_init(&task->state, TEP_ASYNC_TASK_QUEUED);
     task->rt = tep_async_rt_retain_core(rt);
-    if (pthread_mutex_init(&task->mu, NULL) != 0) tep_async_panic("task mutex init failed");
+    atomic_init(&task->join_waker, NULL);
     task->fut.state = state;
     task->fut.vtable = vtable;
     task->out_size = out_size;
-    task->out_align = out_align;
     task->out_drop_fn = out_drop_fn;
-    if (out_size > 0) {
+    if (extra) {
+        task->inline_output = 1;
+        task->out_buf = (unsigned char *)(task + 1);
+    } else if (out_size > 0) {
         task->out_buf = (unsigned char *)tep_async_alloc_aligned(out_size, out_align);
     }
 
@@ -1799,7 +1852,7 @@ void tep_rt_async_task_cancel(void *task_ptr) {
                                                   cur | TEP_ASYNC_TASK_QUEUED,
                                                   memory_order_acq_rel,
                                                   memory_order_acquire)) {
-            tep_async_enqueue_task(task->rt, task);
+            tep_async_enqueue_task(task->rt, tep_async_task_retain(task));
             return;
         }
     }
@@ -1815,78 +1868,39 @@ int tep_rt_async_task_is_finished(void *task_ptr) {
 void tep_rt_async_task_detach_drop(void *task_ptr) {
     if (!task_ptr) return;
     TepAsyncTask *task = (TepAsyncTask *)task_ptr;
-    (void)atomic_fetch_or_explicit(&task->state, TEP_ASYNC_TASK_DETACHED, memory_order_acq_rel);
     tep_async_task_release(task);
 }
 
-typedef struct TepAsyncJoinTaskState {
-    TepAsyncTask *task;
-    size_t out_size;
-} TepAsyncJoinTaskState;
-
+// Join consumes the unique handle and its future is polled exclusively.
+// No other thread can install a waker during drop. The exchange transfers
+// the last registration to either drop or finish, never both.
 static void tep_async_join_task_drop(void *raw) {
-    TepAsyncJoinTaskState *s = (TepAsyncJoinTaskState *)raw;
-    if (s->task) {
-        pthread_mutex_lock(&s->task->mu);
-        TepAsyncWaker *old = s->task->join_waker;
-        s->task->join_waker = NULL;
-        pthread_mutex_unlock(&s->task->mu);
-        tep_rt_async_waker_drop(old);
-        tep_async_task_release(s->task);
-        s->task = NULL;
+    TepAsyncTask *task = (TepAsyncTask *)raw;
+    if (atomic_load_explicit(&task->join_waker, memory_order_acquire)) {
+        tep_rt_async_waker_drop(atomic_exchange_explicit(&task->join_waker, NULL,
+                                                        memory_order_acq_rel));
     }
-    free(s);
+    tep_async_task_release(task);
 }
 
 static uint8_t tep_async_join_task_poll(void *raw, void *cx, void *out) {
-    TepAsyncJoinTaskState *s = (TepAsyncJoinTaskState *)raw;
-    TepAsyncTask *task = s->task;
-    if (!task) tep_async_panic("polled completed task join");
-
+    TepAsyncTask *task = (TepAsyncTask *)raw;
     unsigned st = atomic_load_explicit(&task->state, memory_order_acquire);
+    if (!(st & (TEP_ASYNC_TASK_DONE | TEP_ASYNC_TASK_CANCELLED))) {
+        // Register before rechecking. If finish wins the exchange it
+        // publishes DONE to this thread. Otherwise it takes our waker.
+        TepAsyncWaker *wk = (TepAsyncWaker *)tep_rt_async_cx_waker(cx);
+        tep_rt_async_waker_drop(atomic_exchange_explicit(&task->join_waker, wk,
+                                                        memory_order_acq_rel));
+        st = atomic_load_explicit(&task->state, memory_order_acquire);
+    }
     if (st & TEP_ASYNC_TASK_DONE) {
-        pthread_mutex_lock(&task->mu);
-        if (task->output_consumed) {
-            pthread_mutex_unlock(&task->mu);
-            tep_async_panic("task output already consumed");
-        }
+        if (task->output_consumed) tep_async_panic("task output already consumed");
         task->output_consumed = 1;
-        if (s->out_size > 0 && out && task->out_buf) {
-            memcpy(out, task->out_buf, s->out_size);
-        }
-        pthread_mutex_unlock(&task->mu);
+        if (task->out_size > 0 && out) memcpy(out, task->out_buf, task->out_size);
         return 1;
     }
-    if (st & TEP_ASYNC_TASK_CANCELLED) {
-        tep_async_panic("task was cancelled");
-    }
-
-    TepAsyncWaker *new_waker = (TepAsyncWaker *)tep_rt_async_cx_waker(cx);
-    pthread_mutex_lock(&task->mu);
-    st = atomic_load_explicit(&task->state, memory_order_acquire);
-    if (st & TEP_ASYNC_TASK_DONE) {
-        if (task->output_consumed) {
-            pthread_mutex_unlock(&task->mu);
-            tep_rt_async_waker_drop(new_waker);
-            tep_async_panic("task output already consumed");
-        }
-        task->output_consumed = 1;
-        if (s->out_size > 0 && out && task->out_buf) {
-            memcpy(out, task->out_buf, s->out_size);
-        }
-        pthread_mutex_unlock(&task->mu);
-        tep_rt_async_waker_drop(new_waker);
-        return 1;
-    }
-    if (st & TEP_ASYNC_TASK_CANCELLED) {
-        pthread_mutex_unlock(&task->mu);
-        tep_rt_async_waker_drop(new_waker);
-        tep_async_panic("task was cancelled");
-    }
-    TepAsyncWaker *old = task->join_waker;
-    task->join_waker = new_waker;
-    pthread_mutex_unlock(&task->mu);
-    tep_rt_async_waker_drop(old);
+    if (st & TEP_ASYNC_TASK_CANCELLED) tep_async_panic("task was cancelled");
     return 0;
 }
 
@@ -1897,12 +1911,9 @@ static const void *const tep_async_join_task_vtable[2] = {
 
 void tep_rt_async_task_join_new(void *task_ptr, size_t out_size, TepAsyncFuture *out_fut) {
     if (!task_ptr || !out_fut) tep_async_panic("invalid task join");
-    TepAsyncJoinTaskState *s = (TepAsyncJoinTaskState *)calloc(1, sizeof(*s));
-    if (!s) tep_async_panic("task join allocation failed");
-    // Takes ownership of caller's Task[T] handle ref.
-    s->task = (TepAsyncTask *)task_ptr;
-    s->out_size = out_size;
-    out_fut->state = s;
+    TepAsyncTask *task = (TepAsyncTask *)task_ptr;
+    if (out_size != task->out_size) tep_async_panic("invalid task output size");
+    out_fut->state = task;
     out_fut->vtable = tep_async_join_task_vtable;
 }
 
@@ -1918,15 +1929,21 @@ static void tep_async_yield_drop(void *raw) {
     free(raw);
 }
 
+// A synchronous poll borrows its context. Coalesce self-wakes into the
+// Pending transition. A task still goes to the FIFO tail. Escaping wakers
+// only see the separately retained owner and use the atomic wake protocol.
+uint8_t tep_rt_async_yield(void *cx) {
+    if (!cx) return 1;
+    ((TepAsyncCx *)cx)->yielded = 1;
+    return 0;
+}
+
 static uint8_t tep_async_yield_poll(void *raw, void *cx, void *out) {
     (void)out;
     TepAsyncYieldState *s = (TepAsyncYieldState *)raw;
     if (s->yielded || !cx) return 1;
     s->yielded = 1;
-    void *wk = tep_rt_async_cx_waker(cx);
-    tep_rt_async_waker_wake(wk);
-    tep_rt_async_waker_drop(wk);
-    return 0;
+    return tep_rt_async_yield(cx);
 }
 
 static const void *const tep_async_yield_vtable[2] = {
@@ -2374,7 +2391,6 @@ void tep_rt_async_select2_new(void *a_state, const void *const *a_vtable, void *
 
 typedef struct TepAsyncCancelToken TepAsyncCancelToken;
 typedef struct TepAsyncCancelWaiter TepAsyncCancelWaiter;
-typedef struct TepAsyncCancelChildNode TepAsyncCancelChildNode;
 
 struct TepAsyncCancelWaiter {
     TepAsyncWaker *waker;
@@ -2383,32 +2399,47 @@ struct TepAsyncCancelWaiter {
     TepAsyncCancelWaiter *next;
 };
 
-struct TepAsyncCancelChildNode {
-    _Atomic size_t refs;
-    TepAsyncCancelToken *child; // non-owning; protected by try_retain under parent->mu
-    int in_list;
-    TepAsyncCancelChildNode *prev;
-    TepAsyncCancelChildNode *next;
-};
+// A leaf has neither lists nor a mutex. The first child or waiter
+// publishes its registry, or cancellation installs the terminal sentinel.
+// Neither pointer can change again while a strong reference exists.
+typedef struct TepAsyncCancelList {
+    pthread_mutex_t mu;
+    _Atomic int cancelled;
+    TepAsyncCancelToken *child_head;
+    TepAsyncCancelToken *child_tail;
+    TepAsyncCancelWaiter *wait_head;
+    TepAsyncCancelWaiter *wait_tail;
+} TepAsyncCancelList;
 
-static void tep_async_cancel_node_release(TepAsyncCancelChildNode *node) {
-    if (!node) return;
-    if (atomic_fetch_sub_explicit(&node->refs, 1, memory_order_acq_rel) == 1) {
-        free(node);
-    }
-}
+static TepAsyncCancelList tep_async_cancelled_leaf;
 
 struct TepAsyncCancelToken {
     _Atomic size_t refs;
-    _Atomic int cancelled;
-    pthread_mutex_t mu;
+    _Atomic(TepAsyncCancelList *) list;
     TepAsyncCancelToken *parent; // retained strong ref
-    TepAsyncCancelChildNode *parent_node;
-    TepAsyncCancelChildNode *child_head;
-    TepAsyncCancelChildNode *child_tail;
-    TepAsyncCancelWaiter *wait_head;
-    TepAsyncCancelWaiter *wait_tail;
+    // Weak links under the parent's registry mutex. Final release takes
+    // that mutex before freeing, unless cancellation already detached us.
+    TepAsyncCancelToken *prev;
+    TepAsyncCancelToken *next;
 };
+
+static TepAsyncCancelList *tep_async_cancel_registry(TepAsyncCancelToken *tok) {
+    TepAsyncCancelList *list = atomic_load_explicit(&tok->list, memory_order_acquire);
+    if (list) return list;
+    TepAsyncCancelList *fresh = (TepAsyncCancelList *)calloc(1, sizeof(*fresh));
+    if (!fresh) tep_async_panic("cancellation registry allocation failed");
+    atomic_init(&fresh->cancelled, 0);
+    if (pthread_mutex_init(&fresh->mu, NULL) != 0) {
+        tep_async_panic("cancellation token mutex init failed");
+    }
+    if (atomic_compare_exchange_strong_explicit(&tok->list, &list, fresh,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+        return fresh;
+    }
+    pthread_mutex_destroy(&fresh->mu);
+    free(fresh);
+    return list;
+}
 
 static TepAsyncCancelToken *tep_async_cancel_retain(TepAsyncCancelToken *tok) {
     if (tok) (void)atomic_fetch_add_explicit(&tok->refs, 1, memory_order_relaxed);
@@ -2428,48 +2459,33 @@ static int tep_async_cancel_try_retain(TepAsyncCancelToken *tok) {
 }
 
 static void tep_async_cancel_release(TepAsyncCancelToken *tok) {
-    if (!tok) return;
-    if (atomic_fetch_sub_explicit(&tok->refs, 1, memory_order_acq_rel) != 1) return;
-    if (tok->parent) {
-        TepAsyncCancelToken *p = tok->parent;
-        TepAsyncCancelChildNode *node = tok->parent_node;
-        tok->parent = NULL;
-        tok->parent_node = NULL;
-        pthread_mutex_lock(&p->mu);
-        if (node && node->in_list) {
-            if (node->prev) {
-                node->prev->next = node->next;
-            } else {
-                p->child_head = node->next;
-            }
-            if (node->next) {
-                node->next->prev = node->prev;
-            } else {
-                p->child_tail = node->prev;
-            }
-            node->in_list = 0;
-            node->prev = NULL;
-            node->next = NULL;
-            pthread_mutex_unlock(&p->mu);
-            tep_async_cancel_node_release(node); // list ref
-        } else {
+    // A deep chain can lose its final references in one call.
+    while (tok && atomic_fetch_sub_explicit(&tok->refs, 1, memory_order_acq_rel) == 1) {
+        TepAsyncCancelToken *parent = tok->parent;
+        if (parent) {
+            TepAsyncCancelList *p = atomic_load_explicit(&parent->list, memory_order_acquire);
+            pthread_mutex_lock(&p->mu);
+            if (tok->prev) tok->prev->next = tok->next;
+            else if (p->child_head == tok) p->child_head = tok->next;
+            if (tok->next) tok->next->prev = tok->prev;
+            else if (p->child_tail == tok) p->child_tail = tok->prev;
             pthread_mutex_unlock(&p->mu);
         }
-        tep_async_cancel_node_release(node); // child->parent_node ref
-        tep_async_cancel_release(p);
+        TepAsyncCancelList *list = atomic_load_explicit(&tok->list, memory_order_relaxed);
+        if (list && list != &tep_async_cancelled_leaf) {
+            pthread_mutex_destroy(&list->mu);
+            free(list);
+        }
+        free(tok);
+        tok = parent;
     }
-    pthread_mutex_destroy(&tok->mu);
-    free(tok);
 }
 
 void *tep_rt_async_cancel_token_new(void) {
     TepAsyncCancelToken *tok = (TepAsyncCancelToken *)calloc(1, sizeof(*tok));
     if (!tok) tep_async_panic("cancellation token allocation failed");
     atomic_init(&tok->refs, 1);
-    atomic_init(&tok->cancelled, 0);
-    if (pthread_mutex_init(&tok->mu, NULL) != 0) {
-        tep_async_panic("cancellation token mutex init failed");
-    }
+    atomic_init(&tok->list, NULL);
     return tok;
 }
 
@@ -2478,56 +2494,53 @@ void *tep_rt_async_cancel_token_child(void *parent_ptr) {
     if (!parent_ptr) return child;
     TepAsyncCancelToken *parent = (TepAsyncCancelToken *)parent_ptr;
 
-    TepAsyncCancelChildNode *node = (TepAsyncCancelChildNode *)calloc(1, sizeof(*node));
-    if (!node) tep_async_panic("cancellation child node allocation failed");
-    atomic_init(&node->refs, 2); // 1 for parent->children list, 1 for child->parent_node
-    node->child = child;
-
-    pthread_mutex_lock(&parent->mu);
-    if (atomic_load_explicit(&parent->cancelled, memory_order_acquire)) {
-        pthread_mutex_unlock(&parent->mu);
-        free(node);
-        atomic_store_explicit(&child->cancelled, 1, memory_order_release);
+    TepAsyncCancelList *list = tep_async_cancel_registry(parent);
+    if (list == &tep_async_cancelled_leaf) {
+        atomic_store_explicit(&child->list, &tep_async_cancelled_leaf, memory_order_release);
         return child;
     }
-    node->prev = parent->child_tail;
-    node->next = NULL;
-    node->in_list = 1;
-    if (parent->child_tail) {
-        parent->child_tail->next = node;
-    } else {
-        parent->child_head = node;
+    pthread_mutex_lock(&list->mu);
+    if (atomic_load_explicit(&list->cancelled, memory_order_acquire)) {
+        pthread_mutex_unlock(&list->mu);
+        atomic_store_explicit(&child->list, &tep_async_cancelled_leaf, memory_order_release);
+        return child;
     }
-    parent->child_tail = node;
+    child->prev = list->child_tail;
+    if (list->child_tail) {
+        list->child_tail->next = child;
+    } else {
+        list->child_head = child;
+    }
+    list->child_tail = child;
     child->parent = tep_async_cancel_retain(parent);
-    child->parent_node = node;
-    pthread_mutex_unlock(&parent->mu);
+    pthread_mutex_unlock(&list->mu);
     return child;
 }
 
 void tep_rt_async_cancel_token_cancel(void *tok_ptr) {
     if (!tok_ptr) return;
-    TepAsyncCancelToken *root = tep_async_cancel_retain((TepAsyncCancelToken *)tok_ptr);
-    TepAsyncCancelToken **stack = NULL;
-    size_t sp = 0;
-    size_t cap = 0;
-
-    stack = (TepAsyncCancelToken **)malloc(16 * sizeof(*stack));
-    if (!stack) tep_async_panic("cancellation stack allocation failed");
-    cap = 16;
-    stack[sp++] = root;
-
-    while (sp > 0) {
-        TepAsyncCancelToken *tok = stack[--sp];
+    // Only the unique canceller of a parent can detach its children.
+    // A retained, detached child's sibling link doubles as the work stack.
+    // The original root may itself still be linked, so keep it separate.
+    TepAsyncCancelToken *tok = tep_async_cancel_retain((TepAsyncCancelToken *)tok_ptr);
+    TepAsyncCancelToken *stack = NULL;
+    for (;;) {
         TepAsyncWaker *local_w[32];
         TepAsyncWaker **wakers = local_w;
         size_t wlen = 0, wcap = 32;
 
-        pthread_mutex_lock(&tok->mu);
-        if (atomic_exchange_explicit(&tok->cancelled, 1, memory_order_acq_rel) == 0) {
-            TepAsyncCancelWaiter *w = tok->wait_head;
-            tok->wait_head = NULL;
-            tok->wait_tail = NULL;
+        TepAsyncCancelList *list = NULL;
+        if (atomic_compare_exchange_strong_explicit(&tok->list, &list,
+                                                    &tep_async_cancelled_leaf,
+                                                    memory_order_acq_rel, memory_order_acquire)
+            || list == &tep_async_cancelled_leaf) {
+            goto release;
+        }
+        pthread_mutex_lock(&list->mu);
+        if (atomic_exchange_explicit(&list->cancelled, 1, memory_order_acq_rel) == 0) {
+            TepAsyncCancelWaiter *w = list->wait_head;
+            list->wait_head = NULL;
+            list->wait_tail = NULL;
             while (w) {
                 TepAsyncCancelWaiter *next = w->next;
                 w->prev = NULL;
@@ -2550,45 +2563,49 @@ void tep_rt_async_cancel_token_cancel(void *tok_ptr) {
                 }
                 w = next;
             }
-            TepAsyncCancelChildNode *cn = tok->child_head;
-            tok->child_head = NULL;
-            tok->child_tail = NULL;
+            TepAsyncCancelToken *cn = list->child_head;
+            list->child_head = NULL;
+            list->child_tail = NULL;
+            size_t detached = 0;
             while (cn) {
-                TepAsyncCancelChildNode *next = cn->next;
-                cn->in_list = 0;
+                TepAsyncCancelToken *next = cn->next;
                 cn->prev = NULL;
                 cn->next = NULL;
-                if (tep_async_cancel_try_retain(cn->child)) {
-                    if (sp == cap) {
-                        size_t ncap = cap * 2;
-                        TepAsyncCancelToken **ns =
-                            (TepAsyncCancelToken **)realloc(stack, ncap * sizeof(*ns));
-                        if (!ns) tep_async_panic("cancellation stack OOM");
-                        stack = ns;
-                        cap = ncap;
-                    }
-                    stack[sp++] = cn->child;
+                if (tep_async_cancel_try_retain(cn)) {
+                    // Only final release reads parent. Our temporary child
+                    // reference excludes it until the detached link is clear.
+                    cn->parent = NULL;
+                    detached++;
+                    cn->next = stack;
+                    stack = cn;
                 }
-                tep_async_cancel_node_release(cn); // list ref
                 cn = next;
             }
+            // tok itself is retained until release, so this cannot free it.
+            if (detached) atomic_fetch_sub_explicit(&tok->refs, detached, memory_order_acq_rel);
         }
-        pthread_mutex_unlock(&tok->mu);
+        pthread_mutex_unlock(&list->mu);
 
         for (size_t i = 0; i < wlen; i++) {
             tep_rt_async_waker_wake(wakers[i]);
             tep_rt_async_waker_drop(wakers[i]);
         }
         if (wakers != local_w) free(wakers);
+release:
         tep_async_cancel_release(tok);
+        if (!stack) break;
+        tok = stack;
+        stack = tok->next;
+        tok->next = NULL;
     }
-    free(stack);
 }
 
 int tep_rt_async_cancel_token_is_cancelled(void *tok_ptr) {
     if (!tok_ptr) return 0;
-    return atomic_load_explicit(&((TepAsyncCancelToken *)tok_ptr)->cancelled,
-                                memory_order_acquire) != 0;
+    TepAsyncCancelToken *tok = (TepAsyncCancelToken *)tok_ptr;
+    TepAsyncCancelList *list = atomic_load_explicit(&tok->list, memory_order_acquire);
+    return list == &tep_async_cancelled_leaf ||
+           (list && atomic_load_explicit(&list->cancelled, memory_order_acquire));
 }
 
 void tep_rt_async_cancel_token_drop(void *tok_ptr) {
@@ -2603,27 +2620,30 @@ typedef struct TepAsyncCancelledState {
 static void tep_async_cancelled_drop(void *raw) {
     TepAsyncCancelledState *s = (TepAsyncCancelledState *)raw;
     if (s->tok) {
-        TepAsyncWaker *old = NULL;
-        pthread_mutex_lock(&s->tok->mu);
-        if (s->waiter.in_list) {
-            if (s->waiter.prev) {
-                s->waiter.prev->next = s->waiter.next;
-            } else {
-                s->tok->wait_head = s->waiter.next;
+        TepAsyncCancelList *list = atomic_load_explicit(&s->tok->list, memory_order_acquire);
+        if (list && list != &tep_async_cancelled_leaf) {
+            TepAsyncWaker *old = NULL;
+            pthread_mutex_lock(&list->mu);
+            if (s->waiter.in_list) {
+                if (s->waiter.prev) {
+                    s->waiter.prev->next = s->waiter.next;
+                } else {
+                    list->wait_head = s->waiter.next;
+                }
+                if (s->waiter.next) {
+                    s->waiter.next->prev = s->waiter.prev;
+                } else {
+                    list->wait_tail = s->waiter.prev;
+                }
+                s->waiter.in_list = 0;
+                s->waiter.prev = NULL;
+                s->waiter.next = NULL;
             }
-            if (s->waiter.next) {
-                s->waiter.next->prev = s->waiter.prev;
-            } else {
-                s->tok->wait_tail = s->waiter.prev;
-            }
-            s->waiter.in_list = 0;
-            s->waiter.prev = NULL;
-            s->waiter.next = NULL;
+            old = s->waiter.waker;
+            s->waiter.waker = NULL;
+            pthread_mutex_unlock(&list->mu);
+            tep_rt_async_waker_drop(old);
         }
-        old = s->waiter.waker;
-        s->waiter.waker = NULL;
-        pthread_mutex_unlock(&s->tok->mu);
-        tep_rt_async_waker_drop(old);
         tep_async_cancel_release(s->tok);
         s->tok = NULL;
     }
@@ -2633,31 +2653,30 @@ static void tep_async_cancelled_drop(void *raw) {
 static uint8_t tep_async_cancelled_poll(void *raw, void *cx, void *out) {
     (void)out;
     TepAsyncCancelledState *s = (TepAsyncCancelledState *)raw;
-    if (!s->tok || atomic_load_explicit(&s->tok->cancelled, memory_order_acquire)) {
-        return 1;
-    }
+    TepAsyncCancelList *list = tep_async_cancel_registry(s->tok);
+    if (list == &tep_async_cancelled_leaf) return 1;
     TepAsyncWaker *wk = (TepAsyncWaker *)tep_rt_async_cx_waker(cx);
     TepAsyncWaker *old = NULL;
-    pthread_mutex_lock(&s->tok->mu);
-    if (atomic_load_explicit(&s->tok->cancelled, memory_order_acquire)) {
-        pthread_mutex_unlock(&s->tok->mu);
+    pthread_mutex_lock(&list->mu);
+    if (atomic_load_explicit(&list->cancelled, memory_order_acquire)) {
+        pthread_mutex_unlock(&list->mu);
         tep_rt_async_waker_drop(wk);
         return 1;
     }
     old = s->waiter.waker;
     s->waiter.waker = wk;
     if (!s->waiter.in_list) {
-        s->waiter.prev = s->tok->wait_tail;
+        s->waiter.prev = list->wait_tail;
         s->waiter.next = NULL;
         s->waiter.in_list = 1;
-        if (s->tok->wait_tail) {
-            s->tok->wait_tail->next = &s->waiter;
+        if (list->wait_tail) {
+            list->wait_tail->next = &s->waiter;
         } else {
-            s->tok->wait_head = &s->waiter;
+            list->wait_head = &s->waiter;
         }
-        s->tok->wait_tail = &s->waiter;
+        list->wait_tail = &s->waiter;
     }
-    pthread_mutex_unlock(&s->tok->mu);
+    pthread_mutex_unlock(&list->mu);
     tep_rt_async_waker_drop(old);
     return 0;
 }

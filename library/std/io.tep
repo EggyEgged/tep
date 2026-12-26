@@ -104,9 +104,7 @@ impl BufReader:
         var take = limit
         if avail < take:
             take = avail
-        out.reserve(take)
-        for i in 0..take:
-            out.push(self.chunk[self.cursor + i])
+        out.extend_from_slice(&self.chunk[self.cursor..self.cursor + take])
         self.cursor += take
         return Ok(out)
 
@@ -123,45 +121,50 @@ impl BufReader:
 
     ## Read a UTF-8 line stripped of trailing LF or CRLF. Returns None at EOF.
     pub fn read_line(&mut self) -> Result[Option[String], IoError]:
-        self.line.clear()
-        while true:
-            match self.read_byte()?:
-                case None:
-                    if self.line.is_empty():
-                        return Ok(None)
-                    break
-                case Some(b):
-                    if b == 10:
-                        if not self.line.is_empty() and self.line[self.line.len() - 1] == 13:
-                            let _ = self.line.pop()
-                        break
-                    self.line.push(b)
-        return Ok(Some(host.decode(&self.line)?))
+        return self.read_line_limited(usize.MAX)
 
     ## Read a UTF-8 line capped at max_bytes, failing with EMSGSIZE if exceeded.
     pub fn read_line_limited(&mut self, max_bytes: usize) -> Result[Option[String], IoError]:
         self.line.clear()
         while true:
-            match self.read_byte()?:
-                case None:
-                    if self.line.is_empty():
-                        return Ok(None)
-                    break
-                case Some(b):
-                    if b == 10:
-                        if not self.line.is_empty() and self.line[self.line.len() - 1] == 13:
-                            let _ = self.line.pop()
-                        break
-                    if self.line.len() >= max_bytes:
-                        if b == 13:
-                            match self.read_byte()?:
-                                case Some(next):
-                                    if next == 10:
-                                        break
-                                case None:
-                                    pass
-                        return Err(io_error(0))
-                    self.line.push(b)
+            if self.cursor == self.chunk.len() and self.refill()? == 0:
+                if self.line.is_empty():
+                    return Ok(None)
+                # A final CR without LF is data.
+                break
+            let start = self.cursor
+            let room = max_bytes - self.line.len()
+            var end = self.chunk.len()
+            # Include the delimiter or first excess byte, even at limit zero.
+            if end - start > room:
+                end = start + room + 1
+            let count = host.line_span(&self.chunk[start..end])?
+            let stop = start + count
+            if stop < end:
+                self.cursor = stop + 1
+                if self.line.is_empty():
+                    var last = stop
+                    if stop > start and self.chunk[stop - 1] == 13:
+                        last -= 1
+                    return Ok(Some(host.decode(&self.chunk[start..last])?))
+                self.line.extend_from_slice(&self.chunk[start..stop])
+                if self.line[self.line.len() - 1] == 13:
+                    let _ = self.line.pop()
+                break
+            self.cursor = stop
+            if count > room:
+                # The old reader consumed exactly one excess byte and, for
+                # CR only, one byte of lookahead even when it was not LF.
+                if self.chunk[stop - 1] == 13:
+                    self.line.extend_from_slice(&self.chunk[start..stop - 1])
+                    match self.read_byte()?:
+                        case Some(next):
+                            if next == 10:
+                                break
+                        case None:
+                            pass
+                return Err(io_error(0))
+            self.line.extend_from_slice(&self.chunk[start..stop])
         return Ok(Some(host.decode(&self.line)?))
 
     ## Read all remaining bytes up to max_bytes, failing with EMSGSIZE if exceeded.
@@ -254,35 +257,23 @@ impl BufWriter:
                         return file.write(data)
                     case None:
                         return Err(io_error(3))
-        self.chunk.reserve(data.len())
-        for i in 0..data.len():
-            self.chunk.push(data[i])
+        self.chunk.extend_from_slice(data)
         return Ok(data.len())
 
     ## Write the entire slice into the buffer or directly to the underlying file.
     pub fn write_all(&mut self, data: &[u8]) -> Result[(), IoError]:
-        var at: usize = 0
-        while at < data.len():
-            let left = data.len() - at
-            let avail = self.cap - self.chunk.len()
-            if left > avail:
-                self.flush()?
-                if left >= self.cap:
-                    let tail = data.get_range(at..data.len()).expect("remaining bytes")
-                    match &mut self.file:
-                        case Some(file):
-                            file.write_all(tail)?
-                        case None:
-                            return Err(io_error(3))
-                    return Ok(())
-            let take_avail = self.cap - self.chunk.len()
-            var take = left
-            if take_avail < take:
-                take = take_avail
-            self.chunk.reserve(take)
-            for i in 0..take:
-                self.chunk.push(data[at + i])
-            at += take
+        if data.is_empty():
+            return Ok(())
+        if data.len() > self.cap - self.chunk.len():
+            self.flush()?
+            if data.len() >= self.cap:
+                match &mut self.file:
+                    case Some(file):
+                        return file.write_all(data)
+                    case None:
+                        return Err(io_error(3))
+        # Either the input fit or a successful flush restored all space.
+        self.chunk.extend_from_slice(data)
         return Ok(())
 
     ## Write a UTF-8 string slice into the buffered writer.
@@ -506,3 +497,39 @@ pub fn read_line_limited(max_bytes: usize) -> Result[String, IoError]:
 ## Read raw bytes from standard input up to max_bytes.
 pub fn read_to_end_stdin_limited(max_bytes: usize) -> Result[Vec[u8], IoError]:
     return host.read_all_limited(max_bytes)
+
+## A single pass over borrowed words. Matches str.split_whitespace and also
+## counts lines using the same LF, CRLF and final-line rules as str.lines.
+pub struct Words['a]:
+    source: &'a str
+    cursor: usize
+    lines: usize
+
+impl['a] Words['a]:
+    pub fn new(source: &'a str) -> Words['a]:
+        return Words(source=source, cursor=0, lines=0)
+
+    ## Number of lines encountered so far, complete after exhaustion.
+    pub fn line_count(&self) -> usize:
+        return self.lines
+
+impl['a] Iterator for Words['a]:
+    type Item = &'a str
+    fn next(&mut self) -> Option[&'a str]:
+        let source = self.source
+        let bytes = source.bytes()
+        var start = self.cursor
+        while self.cursor < bytes.len():
+            let b = bytes[self.cursor]
+            self.cursor += 1
+            if b == 10:
+                self.lines += 1
+            elif self.cursor == bytes.len():
+                self.lines += 1
+            if b == 32 or (b >= 9 and b <= 13):
+                if start < self.cursor - 1:
+                    return source.get_range(start..self.cursor - 1)
+                start = self.cursor
+        if start < self.cursor:
+            return source.get_range(start..self.cursor)
+        return None

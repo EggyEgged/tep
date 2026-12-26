@@ -7,8 +7,10 @@ hypotheses for named local tests, **not measured improvements**. Every
 checkpoint should retain the 0.8 reference and add the last accepted
 candidate. Rank by repeated cost and reach, then by confidence, engineering
 effort and the chance of changing behavior. The prelude and first set of loop
-experiments have been completed. See the [compiler results](DEV2.md)
-and [native results](DEV3.md) for measured outcomes.
+experiments have been completed. See the [compiler results](DEV2.md),
+[native results](DEV3.md), [runtime and memory study](DEV4.md),
+[algorithm results](DEV5.md) and [concurrency results](DEV6.md) for measured outcomes. The opening table
+records the original predictions. Current priorities follow below.
 
 | Checkpoint | First experiment and measured reason | Expected local gain | Confidence | Effort | Correctness risk | Depends on |
 |---|---|---|---|---|---|---|
@@ -110,49 +112,93 @@ to gate regressions against dev.3. Keep all previous references.
    peak RSS and live bytes on long-lived mixed heaps. Use the measured
    149 kB of non-top free space at N = 2048 as a starting observation.
 
+### Dev.4 findings and carryover
+
+[Measured results](DEV4.md) and the [heap study](MEMORY.md) cover the
+immediate-yield, pool, cancellation, collection, conversion and parser
+experiments above. Use dev.4 alongside the preserved dev.3 baseline.
+The dev.4 study set the priorities below. Several experiments had
+stronger starting points.
+
+- **dev.5** Compare streaming statistics with the new span-based CSV table.
+  Eliminate the remaining scalar JSON document per element where trait
+  semantics permit. Preserve custom serializer error order. Repeat hash
+  probing on independent hardware before changing the table.
+- **dev.6** Start with the coallocated task and intrusive cancellation links.
+  Measure fairness with live timers and many wake sources. An isolated
+  self-waking loop cannot validate reactor latency.
+- **dev.7** Measure startup, dynamic dependencies and code size again
+  after link changes. Keep toolchain edit costs separate from startup.
+- **dev.8** Repeat the [regression ledger](../../benchmarks/v09/reports/linux-x64-dev4/REGRESSIONS.md)
+  on other physical CPUs and allocators. Include the hot-set and uniform
+  cache traces and report resident memory separately from allocator requests.
+
 ## 0.9.0-dev.5 · Collections, formatting and parsing
 
-1. Implement a streaming statistics path behind the existing CSV grammar
-   in `library/std/csv.tep` and `examples/apps/csvstats`. Preserve escaped
-   delimiters, CRLF, quoted newlines, invalid UTF-8, field limits,
-   numeric rounding and failures. Measure retained memory and compare
-   against the materialized API. Separately fuse typed JSON integer
-   decoding in `library/std/json.tep` to reduce 536 requests per 128 values.
-2. Test pre-sized direct formatting and borrowed lookup on repeated
-   words. The 256-format win still costs 778 allocation requests.
-   In `library/core/{strings,text}.tep`, compare a two-pass exact-size
-   builder, small constant-needle specialization and bulk delimiter
-   scanning. The two discarded streaming implementations are controls.
-   Include empty patterns, multibyte text, result capacity and failures.
-3. In `library/alloc/collections.tep`, inspect the cost of empty-slot
-   initialization before trying smaller metadata or grouped probing.
-   Keep duplicate identity, collision repair and failed rehash behavior.
-   Compare alternative pivot and partition strategies in `alloc/vec.tep`
-   across sorted, reverse, repeated and random inputs. Preserve stable
-   order where promised, comparator side effects and exact drop counts.
-4. Separate locale setup, conversion and round-trip checks in
-   `runtime/io.inc`. Test a reusable locale with safe teardown only
-   after profiling. Preserve negative zero, ties, underflow and overflow.
-   The 16.33 µs short-float test is still 5.46× Rust time.
+[Implemented work and tradeoffs](ALGORITHMS.md) · [Reproduction](../../benchmarks/v09/dev5/README.md) · [Adverse results](../../benchmarks/v09/reports/linux-x64-dev5/REGRESSIONS.md)
+
+The portable 256-format workload now makes zero heap requests. The
+128-integer JSON round trip uses 15, down from 291 in dev.4. In the
+new paired study, short-float parsing at 256 items took 2.607 µs against
+2.875 for dev.4 and 2.919 for Rust. The older 5.46× estimate applied
+before the dev.4 parser changes. Keep difficult rounding, generic sort
+comparators and custom serializer fallbacks in the validation set.
+
+### Priorities recorded at dev.5
+
+1. **dev.6** starts with the largest scheduling losses. Instrument
+   ownership transfers, queue delay, OS wakes and worker service times.
+   In parallel, design a bounded file-to-visitor interface that reconciles
+   late UTF-8 failures with earlier parsing errors. Compare a single input
+   chunk, deliberately split records and a full-sized file. Charge retained
+   capacity, interrupted reads and partial output. Profile calc prompts
+   before testing any new buffering. The rejected line-staging trial
+   motivates a caller-owned input API with explicit partial-consumption
+   behavior. Preserve interactive flushing.
+2. **dev.7** measures the cost of the additional library code before
+   choosing size and cold-start tradeoffs. The portable linked library
+   driver grew by about 4 KiB. Compare per-width linkage, outlined cold
+   paths, table density and frame budgets. Prototype split control bytes
+   for hash tables only with collision, failed rehash, deletion, seeded
+   hashing and destructor equivalence. Include difficult full-range
+   integer sorts in the text-size and cache study.
+3. **dev.8** retests the full matrix, including the seven dev.5 time
+   losses, all strict and bounded joint outcomes, large applications
+   and the three previously unobserved file-heap families. Use separate
+   architecture and toolchain cohorts. Confirm small wins in independent
+   blocks with held-out distributions. Record high-quantile uncertainty
+   from a dedicated long service run. No per-benchmark alignment choices.
 
 ## 0.9.0-dev.6 · Concurrency, networking and async
 
-1. Use dev.4 counters to split queue, allocation, wake and reactor time.
-   In `runtime/async.inc`, measure wake coalescing, a bounded local ready
-   list and timer fairness separately. In `runtime/channel.inc` compare
-   wrap branches against modulus and batch notifications. Check
-   disconnect, FIFO, cancellation races, timeouts and lost wakeups.
-2. In `library/std/par.tep` compare fresh and retained pools at one,
-   two and four workers. Separate input generation and scheduler cost.
-   Current 156.69 µs at four workers is close to 163.75 µs at two.
-   Retain a sequential fallback for small inputs after measuring crossover.
-3. In `library/std/{io,http}.tep`, scan contiguous buffered spans, reuse
-   field storage and test coalesced header/body writes. Preserve exact
-   consumed offsets, partial writes, framing, EOF, limits, TLS verification
-   and task API transaction behavior. Repeat loopback, then test with
-   a separate client host and enough events for meaningful tails.
+The [study](DEV6.md) records two full matrices. The first exposed a
+two-worker reduction regression. Keeping stateless callback symbols
+through the parallel pipeline eliminated a call per element without
+changing the number of active lanes. The [ledger](../../benchmarks/v09/reports/linux-x64-dev6/REGRESSIONS.md)
+retains regressions and placement sensitivity. Read the
+[async](ASYNC6.md), [shared memory](CONCURRENCY.md) and
+[network](NETWORKING.md) notes before modifying these paths.
+
+1. A suspended HTTP connection still holds 16,864 B across two frames.
+   First separate the buffer and shutdown arms by lifetime. Compare 1,
+   64, 1,024 and 4,096 sessions under a process limit. Reject a smaller
+   frame if it increases allocator traffic or leaves a dangling slice.
+2. The worker-pool retry comparisons against dev.5 remain unresolved.
+   Test local queues with stealing against the shared queue at identical
+   active-lane counts. Include remote submissions, timer lateness, a
+   blocking job, cancellation and shutdown. Cap queued memory and compare
+   sleep time and the worst service gap before accepting any spin policy.
+3. Measure the bounded channel at capacity 1, 63 and 64 with owner
+   transfer and real payload drops. Separate lock contention and wake
+   calls from cache-line transfer before considering a separate SPSC path.
+   A cloned endpoint must keep its MPMC contract.
 
 ## 0.9.0-dev.7 · Binary size and deployment
+
+Retain the final dev.6 compiler and archive as the comparator. Track
+stripped and unstripped images, cold start, peak and idle RSS, and
+compile time together. Start with a linker map and a minimal program
+before changing optimization defaults.
 
 1. Audit link maps, retained sections and imports in
    `compiler/tep_llvm/src/toolchain.rs`. Test conditional math linkage
@@ -168,6 +214,17 @@ to gate regressions against dev.3. Keep all previous references.
    Test strict alignment and MMU-off execution on bare AArch64.
 
 ## 0.9.0-dev.8 · Competitive validation
+
+1. Reproduce at least the 516 historical rows on a second physical
+   machine, including an ARM64 host where available. Preserve all losses
+   and open rows. Recheck the direct callback under different LLVM versions.
+2. Repeat the worker applications with disjoint language and file data.
+   Match active participants as well as configured pool sizes. Use an
+   independent authorized generator host for network tests. Retain
+   per-offer deadlines, idle connection cost and CPU by role.
+3. Compare matched production configurations with maintained C libraries
+   and Rust runtimes. Require the same database semantics and protocol
+   error behavior before extending a narrow benchmark claim to a service.
 
 Freeze the workloads before running fresh machines. Compare release,
 O2, LTO, static and representative PGO configurations under matched CPU

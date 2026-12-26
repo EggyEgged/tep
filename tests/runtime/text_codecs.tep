@@ -1,0 +1,44 @@
+import std.csv
+import std.http
+import std.json
+
+fn main():
+    let raw = "a,\"🐍\"\"λ\n\r\",\r\n\"\",\"a\"\"\"\"b\",z"
+    let rows = csv.parse(raw).expect("CSV")
+    assert(rows.len() == 2 and rows[0].len() == 3)
+    assert(rows[0][1].as_str() == "🐍\"λ\n\r" and rows[0][2].is_empty())
+    assert(rows[1][1].as_str() == "a\"\"b")
+    let written = csv.write(&rows)
+    assert(written.as_str() == "\"a\",\"🐍\"\"λ\n\r\",\"\"\r\n\"\",\"a\"\"\"\"b\",\"z\"\r\n")
+    assert(csv.parse("").expect("empty").is_empty())
+    assert(csv.parse(",").expect("two")[0].len() == 2)
+    assert(csv.parse("a\r").unwrap_err().as_str() == "expected LF after final CR")
+    assert(csv.parse("a\rb").unwrap_err().as_str() == "expected LF after CR at line 2")
+    assert(csv.parse("a\n\"b\nc\"x").unwrap_err().as_str() == "unexpected text after quote at line 3")
+    assert(csv.parse("a,b\nx\r").unwrap_err().as_str() == "inconsistent column count at line 2")
+
+    let request = "GET /λ?x=y HTTP/1.1\r\nName:  x:y\t\r\nNAME: b\r\n\r\n"
+    let req = http.parse_request(String.from(request)).expect("request")
+    assert(req.path.as_str() == "/λ" and req.query.as_str() == "x=y")
+    let all = req.headers.get_all("name")
+    assert(all.len() == 2 and all[0] == "x:y" and all[1] == "b")
+    for bad in ["GET / HTTP/1.1 ", "GET  / HTTP/1.1", "GET / HTTP/1.1\r\na", "GET / HTTP/1.1\r\nx:y\n", "GET / HTTP/1.1\r\nx:y\r\n"]:
+        assert(http.parse_request(f"{bad}\r\n\r\n").is_none())
+
+    let doc = json.parse("{\"x\":\"first\",\"\\u0078\":\"λ\",\"\":\"\",\"v\":[\"β\",\"\\n\"]}").expect("doc")
+    assert(doc.get_str("x").expect("last") == "λ")
+    assert(doc.get_str("").expect("empty") == "")
+    assert(doc.keys()[1] == "x")
+    let sub = doc.get_value("v").expect("subtree")
+    let values: Vec[String] = json.from_value(&sub).expect("owned values")
+    assert(values[0].as_str() == "β" and values[1].as_str() == "\n")
+    let nested: Vec[Vec[String]] = [values, [], ["x".repeat(300)]]
+    let encoded = json.encode(&nested).expect("array")
+    let decoded: Vec[Vec[String]] = json.decode(&encoded).expect("decode")
+    assert(decoded[0][1].as_str() == "\n" and decoded[1].is_empty() and decoded[2][0].len() == 300)
+    let bad: Result[Vec[usize], json.Error] = json.decode("[0,3,true]")
+    assert(bad.unwrap_err().message.as_str() == "[2]: expected usize")
+
+    assert("aaabaaa".replace("aa", "").as_str() == "aba")
+    assert("λλλ".replace("λλ", "🐍").as_str() == "🐍λ")
+    assert("αβλ".replace("", "/").as_str() == "/α/β/λ/")

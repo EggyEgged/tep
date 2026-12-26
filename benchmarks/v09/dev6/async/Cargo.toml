@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "scheduler_tokio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "scheduler.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+tokio = { version = "=1.54.1", features = ["rt-multi-thread"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "abort"

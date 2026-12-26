@@ -89,4 +89,10 @@ Loads allow Relaxed, Acquire or SeqCst. Stores allow Relaxed, Release or SeqCst.
 
 [Parallel iterators](../../examples/concurrency/par_iter.tep) operate on arrays, slices and vectors. Use `par_iter` for references, `par_into_iter` for owned elements, and `par_chunks_mut` for disjoint writes. A pipeline ends in a terminal operation such as `sum`, `collect`, `reduce` or `for_each`. Shared callbacks must allow concurrent calls. Use an associative reduction and a neutral identity. Floating-point sums can differ from serial evaluation.
 
+Optimized native builds can sort primitive integers up to 64 bits
+in place under the standard order. Equal keys are indistinguishable.
+Custom comparison and element types with observable identity retain
+stable merging. The [worker study](../performance/CONCURRENCY.md)
+describes chunk sizes, ordering and when adding workers helps.
+
 [Parallel sorting](../../examples/concurrency/par_sort.tep) and [fork-join](../../examples/concurrency/par_fork_join.tep) use the active worker pool. Use `par.ParPool.new(n)` and `install` to control parallelism. Avoid waiting for unrelated blocking work inside a parallel callback.

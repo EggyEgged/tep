@@ -1,0 +1,109 @@
+{
+  "edition": 1,
+  "version": "0.9.0-dev.4",
+  "host": "Linux x86_64",
+  "date_utc": "2026-12-25",
+  "compilers": {
+    "candidate": "59837bb6114bff34e101a29a9138f0652785918e9d30d5f7e2f0bf3697eb7bbf",
+    "baseline": "83adde7a0e6b0e7b5cdc0996b0661bf40043a7e56d90b842d4b4af42a1f0608d"
+  },
+  "exit_codes": {
+    "fmt": 0,
+    "pytests": 0,
+    "pyharness": 0,
+    "pytests2": 0,
+    "decimals": 0,
+    "text": 0,
+    "targets": 0,
+    "differential": 0,
+    "equivalence": 0,
+    "edits": 0,
+    "release_objects": 0,
+    "codec": 0,
+    "streams": 0,
+    "sanitize": 0,
+    "kernels": 0,
+    "modes": 0,
+    "probe": 0,
+    "concurrency": 0,
+    "apps_sanitize": 0,
+    "kernel": 0,
+    "boards": 0,
+    "aarch64-unknown-linux-gnu": 0,
+    "templates": 0,
+    "freestanding": 0,
+    "book": 0,
+    "ecosystem": 0,
+    "editor": 0,
+    "debug": 0,
+    "clippy": 0,
+    "i686-unknown-linux-gnu": 0,
+    "apps_release": 0,
+    "playground": 0,
+    "playground_node": 0,
+    "browser": 0,
+    "release": 0,
+    "riscv64-unknown-linux-gnu": 0,
+    "windows": 0,
+    "apps": 0,
+    "wine": 0,
+    "apple": 0,
+    "ffi": 0,
+    "armv7": 0,
+    "sanitize_dev4": 0
+  },
+  "workspace": {
+    "debug": {
+      "passed": 293,
+      "failed": 0,
+      "ignored": 0
+    },
+    "release": {
+      "passed": 293,
+      "failed": 0,
+      "ignored": 0
+    }
+  },
+  "additional_checks": {
+    "heap_census": "passed",
+    "offline_dashboard": "passed",
+    "numeric_matched": {
+      "decimal": 40009,
+      "integer": 10121
+    },
+    "result_rule_tests": 3,
+    "snapshot_sha256_check": "passed",
+    "async_oracle": 432,
+    "kernel_oracle": 10320,
+    "sanitized_kernel_oracle": 2580,
+    "generated_text": 23133,
+    "examples": 63,
+    "edit_valid": 83,
+    "edit_invalid": 24,
+    "concurrency_programs": 34,
+    "application_packages_per_profile": 15
+  },
+  "object_targets": [
+    "x86_64-pc-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "i686-unknown-linux-gnu",
+    "riscv64-unknown-linux-gnu",
+    "armv7-unknown-linux-gnueabihf",
+    "x86_64-pc-windows-gnu",
+    "aarch64-pc-windows-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "wasm32-unknown-unknown",
+    "wasm32-wasip1",
+    "x86_64-unknown-none-elf",
+    "thumbv7m-none-eabi",
+    "aarch64-unknown-none",
+    "riscv64imac-unknown-none-elf"
+  ],
+  "cross_builds": {
+    "windows-x64": "Cross-build with ignored linker options. Driver smoke checks under Wine only.",
+    "macos-arm64": "Cross-build with missing SDK warning. No execution."
+  }
+}

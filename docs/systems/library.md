@@ -100,7 +100,7 @@ This visits every input once and allocates only for the selected results. Reserv
 
 ## Text and parsing
 
-`String.from(view)` copies UTF-8 into owned storage. `String.new()` starts empty. `push(ch)` appends a scalar and `push_str(text)` appends a view. Both can grow. `as_str()` borrows without copying. `String.from_utf8(bytes)` consumes a byte vector and returns a result that preserves the bytes on failure. A successful conversion can reuse the allocation.
+`String.from(view)` copies UTF-8 into owned storage. `String.new()` starts empty. `push(ch)` appends a scalar and `push_str(text)` appends a view. `push_display(value)` appends the default display of a value. Native scalar values require no temporary String. A user-defined Display implementation still runs its `display` method. Any append can grow the buffer. `as_str()` borrows without copying. `String.from_utf8(bytes)` consumes a byte vector and returns a result that preserves the bytes on failure. A successful conversion can reuse the allocation.
 
 | View operation | Meaning |
 | --- | --- |

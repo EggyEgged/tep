@@ -1,0 +1,173 @@
+{
+  "compiler": {
+    "version": "tep 0.9.0-dev.5\nedition 1\nhost x86_64-pc-linux-gnu\nbackend clang version 23.1.7",
+    "sha256": "d0a3d8b3d571cc23fdac7f949d8978a2b483f055f8a25ba317ef72120f3f1665"
+  },
+  "product_sources_sha256": "93ef00da3699b696cb9037861c250b326137cc80de597dbec8fa6ac2d5dcd538",
+  "snapshot_manifest_sha256": "25151b97cef4d4a8b79d1b90cda1cab7a7542128d61ede6d31b21c7e3fc222b6",
+  "host": "Linux-7.3.10-artix1-1-x86_64-with-glibc2.44",
+  "debug": {
+    "passed": 297,
+    "failed": 0,
+    "ignored": 0
+  },
+  "release": {
+    "passed": 297,
+    "failed": 0,
+    "ignored": 0
+  },
+  "first_pass_exit_codes": {
+    "fmt": 0,
+    "pytests": 0,
+    "pyharness": 0,
+    "pytests2": 0,
+    "decimals": 0,
+    "text": 0,
+    "targets": 0,
+    "differential": 0,
+    "equivalence": 0,
+    "edits": 0,
+    "release_objects": 0,
+    "utf8": 0,
+    "text_differential": 0,
+    "appcheck": 0,
+    "numcheck": 0,
+    "heapcheck": 0,
+    "kernels": 0,
+    "modes": 0,
+    "concurrency": 0,
+    "sanitize": 0,
+    "apps_sanitize": 0,
+    "kernel": 0,
+    "boards": 0,
+    "aarch64-unknown-linux-gnu": 0,
+    "templates": 0,
+    "freestanding": 0,
+    "book": 0,
+    "ecosystem": 0,
+    "editor": 0,
+    "debug": 0,
+    "clippy": 0,
+    "i686-unknown-linux-gnu": 0,
+    "apps_release": 0,
+    "windows": 0,
+    "release": 0,
+    "riscv64-unknown-linux-gnu": 0,
+    "apps": 0,
+    "playground": 0,
+    "playground_node": 0,
+    "browser": 1,
+    "apple": 0,
+    "ffi": 0,
+    "armv7": 0,
+    "probe": 0
+  },
+  "followup": {
+    "browser": "Same test passed on the first retry and three more consecutive runs after timing. First click observed Ready in the initial parallel validation.",
+    "editor_host": [
+      "Verified tep activation, definition, formatting and live diagnostics.",
+      "Exit code:   0"
+    ],
+    "offline_dashboard": "Offline dashboard navigation, comparisons and mobile width passed",
+    "wine": [
+      "tep 0.9.0-dev.5",
+      "42",
+      "Installed 0.9.0-dev.5 (0.9.0-dev.5) in C:\\tep-dev",
+      "0.9.0-dev.5 (default) \u00b7 0.9.0-dev.5",
+      "Hello, world!"
+    ],
+    "format_differential": "871 integer rows and escaped-owner allocation failure matched",
+    "typed_limits": "release passed"
+  },
+  "targets": [
+    "x86_64-pc-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "i686-unknown-linux-gnu",
+    "riscv64-unknown-linux-gnu",
+    "armv7-unknown-linux-gnueabihf",
+    "x86_64-pc-windows-gnu",
+    "aarch64-pc-windows-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "wasm32-unknown-unknown",
+    "wasm32-wasip1",
+    "x86_64-unknown-none-elf",
+    "thumbv7m-none-eabi",
+    "aarch64-unknown-none",
+    "riscv64imac-unknown-none-elf"
+  ],
+  "cross_builds": {
+    "Windows x64": "GNU linker option warnings. Wine smoke passed. No native run.",
+    "macOS arm64": "Missing SDK warning. Cross-link succeeded. No native run."
+  },
+  "loops": {
+    "seed": 90317,
+    "cases": 495,
+    "outcomes": {
+      "success": 252,
+      "integer overflow": 78,
+      "allocation failed": 95,
+      "shift count out of range": 26,
+      "division by zero": 7,
+      "index out of bounds": 37
+    },
+    "versioned_loops": 11,
+    "bulk_copy": {
+      "cases": 288,
+      "outcomes": {
+        "success": 144,
+        "allocation failed": 144
+      },
+      "sites": 1
+    },
+    "candidate": "d0a3d8b3d571cc23fdac7f949d8978a2b483f055f8a25ba317ef72120f3f1665",
+    "baseline": "59837bb6114bff34e101a29a9138f0652785918e9d30d5f7e2f0bf3697eb7bbf"
+  },
+  "cli_and_numbers": {
+    "calc": 79,
+    "csvstats": 149,
+    "jsonfmt": 328,
+    "numbers": 19,
+    "numeric_inputs": 1110,
+    "wordfreq": 79
+  },
+  "formatting": {
+    "integer_formats": 44008,
+    "float_formats": 67202,
+    "fields": 40154
+  },
+  "differential_programs": 63,
+  "sanitizer": [
+    "checked forced allocation failure",
+    "checked rehash allocation failure 2",
+    "checked hosted files, streams, paths, arguments and clocks",
+    "checked pool storage, alignment and destruction",
+    "9528 integer-sort cases passed",
+    "427809 UTF-8 checks passed",
+    "427809 UTF-8 checks passed"
+  ],
+  "kernel_sanitizer": "2580 total checks passed with ASan, leak checks and C UBSan",
+  "concurrency": "34 programs passed (dev, release, LLVM verification, ASan/UBSan, TSan), 3 link checks passed",
+  "matrix_oracles": {
+    "portable-compute-dev4": 3168,
+    "portable-library-dev4": 2976,
+    "portable-systems-dev4": 2112,
+    "native-compute-dev4": 3168,
+    "native-library-dev4": 2976,
+    "native-systems-dev4": 2112,
+    "portable-compute-tep": 396,
+    "portable-library-tep": 372,
+    "portable-systems-tep": 264,
+    "native-compute-tep": 396,
+    "native-library-tep": 372,
+    "native-systems-tep": 264
+  },
+  "checksums": {
+    "raw.json.gz": "a0db7ab252b27c22ad78ecbdf0f5f2cbc15da90439cd2f156288b94719a245c6",
+    "replay.json.gz": "901570761e7986773c1e332cac3322e39fed939504149d6c1d120bc9babfb2de",
+    "edits.json.gz": "2f3eec6b99e2824299cd69d4a3c766de7d4deaad564f0501384da2c719db6334",
+    "validation-logs.json.gz": "e937d9aac6c6ae49b9154ba402617bbfb3f943031bd6a92febbeaf3274899375"
+  }
+}

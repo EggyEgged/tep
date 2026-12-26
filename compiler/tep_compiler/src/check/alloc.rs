@@ -155,6 +155,21 @@ impl Checker<'_> {
     ) -> DResult<Option<Local>> {
         let ty = &obj.ty;
         let string = ty.is_adt("String");
+        if name == "push_display" && string {
+            arity(args.len(), 1, span)?;
+            // As for push_str, reserve the receiver before checking the
+            // argument. Reuse interpolation's Display dispatch and checks.
+            let recv = self.borrow_storage(obj.clone(), true, None, span)?;
+            let arg = self.print_arg(&args[0].1)?;
+            return Ok(Some(self.value(
+                Ty::Unit,
+                Rvalue::Builtin(
+                    Builtin::FormatAppend(FormatSpec::default()),
+                    vec![recv, arg],
+                ),
+                span,
+            )));
+        }
         if name == "as_str" && string {
             arity(args.len(), 0, span)?;
             return Ok(Some(self.value(

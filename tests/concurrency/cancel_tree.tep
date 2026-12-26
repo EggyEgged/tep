@@ -1,0 +1,31 @@
+import std.task
+import std.thread
+
+fn cancel(root: task.CancellationToken):
+    root.cancel()
+    root.cancel()
+
+fn deep_chain():
+    var node = task.CancellationToken.new()
+    for _ in 0..20000:
+        let next = node.child()
+        node = next
+    assert(not node.is_cancelled())
+
+fn main():
+    deep_chain()
+    for _ in 0..16:
+        let parent = task.CancellationToken.new()
+        var discarded: Vec[task.CancellationToken] = []
+        var living: Vec[task.CancellationToken] = []
+        for _ in 0..512:
+            discarded.push(parent.child())
+            let branch = parent.child()
+            living.push(branch.child())
+        let worker = thread.spawn(move || cancel(parent)).expect("cancel")
+        # Drop siblings while the parent traverses its weak child list.
+        discarded.clear()
+        worker.join()
+        for leaf in living:
+            assert(leaf.is_cancelled())
+            assert(leaf.child().is_cancelled())

@@ -41,6 +41,9 @@ impl Checker<'_> {
             ("std.net" | "net", "nodelay") => ("nodelay", vec![u64_ty.clone(), u64_ty], Ty::Unit),
             ("std.net" | "net", "now_ms") => ("net_now_ms", vec![], u64_ty),
             ("std.net" | "net", "send") => ("send", vec![u64_ty, bytes], Ty::Unit),
+            ("std.net" | "net", "send_pair") => {
+                ("send_pair", vec![u64_ty, bytes.clone(), bytes], Ty::USIZE)
+            }
             ("std.net" | "net", "send_to") => (
                 "send_to",
                 vec![u64_ty.clone(), bytes, text, u64_ty],

@@ -470,6 +470,90 @@ impl[K: Eq + Hash, V] HashMap[K, V]:
             self.slots[i] = Slot.Empty
         self.size = 0
 
+# Match String.hash byte-for-byte. Fold only the query, never an existing
+# mixed-case key: inserting "Foo" and looking up lowercase "foo" are distinct.
+fn string_hash(key: &str, fold: bool) -> usize:
+    var h: u64 = 14695981039346656037
+    for b in key.bytes():
+        var c = *b
+        if fold and c >= 65 and c <= 90:
+            c += 32
+        h = (h ^ u64.from(c)).wrapping_mul(1099511628211)
+    return mix_hash(h.truncate_usize())
+
+fn matches_string(stored: &str, key: &str, fold: bool) -> bool:
+    if not fold:
+        return stored == key
+    if stored.len() != key.len():
+        return false
+    let a = stored.bytes()
+    let b = key.bytes()
+    for i in 0..a.len():
+        var c = b[i]
+        if c >= 65 and c <= 90:
+            c += 32
+        if a[i] != c:
+            return false
+    return true
+
+impl[V] HashMap[String, V]:
+    fn probe_string(&self, key: &str, h: usize, fold: bool) -> usize:
+        let cap = self.slots.len()
+        if cap == 0:
+            return 0
+        let mask = cap - 1
+        var idx = h & mask
+        while true:
+            match &self.slots[idx]:
+                case Slot.Empty:
+                    return idx
+                case Slot.Occupied(eh, k, _):
+                    if *eh == h and matches_string(k.as_str(), key, fold):
+                        return idx
+            idx = (idx + 1) & mask
+        return 0
+
+    pub fn get_str['a](&'a self, key: &str) -> Option[&'a V]:
+        if self.size > 0:
+            let idx = self.probe_string(key, string_hash(key, false), false)
+            match &self.slots[idx]:
+                case Slot.Occupied(_, _, v):
+                    return Some(v)
+                case Slot.Empty:
+                    pass
+        return None
+
+    pub fn get_str_mut['a](&'a mut self, key: &str) -> Option[&'a mut V]:
+        if self.size > 0:
+            let idx = self.probe_string(key, string_hash(key, false), false)
+            match &mut self.slots[idx]:
+                case Slot.Occupied(_, _, v):
+                    return Some(v)
+                case Slot.Empty:
+                    pass
+        return None
+
+    pub fn get_or_insert_ascii_lowercase['a](&'a mut self, key: &str, default: V) -> &'a mut V:
+        let h = string_hash(key, true)
+        let idx = self.probe_string(key, h, true)
+        let cap = self.slots.len()
+        if cap > 0:
+            match &mut self.slots[idx]:
+                case Slot.Occupied(_, _, v):
+                    return v
+                case Slot.Empty:
+                    pass
+        let owned = key.to_ascii_lowercase()
+        if self.size >= cap - cap / 4:
+            return self.insert_new_hashed(h, owned, default)
+        self.slots[idx] = Slot.Occupied(h, owned, default)
+        self.size += 1
+        match &mut self.slots[idx]:
+            case Slot.Occupied(_, _, v):
+                return v
+            case Slot.Empty:
+                panic("inserted slot missing")
+
 pub struct HashSet[T]:
     table: HashMap[T, ()]
 
@@ -684,20 +768,22 @@ impl[T] Deque[T]:
         for i in 0..self.size:
             let index = self.slot(i)
             slots.push(self.slots[index].take())
-        while slots.len() < n:
+        for _ in self.size..n:
             slots.push(None)
         self.slots = slots
         self.head = 0
         return Ok(())
 
     pub fn push_front(&mut self, item: T):
-        self.reserve(1)
+        if self.size == self.slots.len():
+            self.reserve(1)
         self.head = self.slot(self.slots.len() - 1)
         self.slots[self.head] = Some(item)
         self.size += 1
 
     pub fn push_back(&mut self, item: T):
-        self.reserve(1)
+        if self.size == self.slots.len():
+            self.reserve(1)
         let index = self.slot(self.size)
         self.slots[index] = Some(item)
         self.size += 1
@@ -805,11 +891,33 @@ impl[T: Ord] BinaryHeap[T]:
 
     pub fn from_vec(items: Vec[T]) -> BinaryHeap[T]:
         var heap: BinaryHeap[T] = BinaryHeap(data=items)
-        var i = heap.len() / 2
+        heap.rebuild()
+        return heap
+
+    fn rebuild(&mut self):
+        let n = self.len()
+        var i = n / 2
         while i > 0:
             i -= 1
-            heap.sift_down(i)
-        return heap
+            self.sift_down(i, n)
+
+    # Adopt the incoming allocation for an empty heap. For a small batch,
+    # repair just its new paths, otherwise heapify the combined run once.
+    pub fn extend(&mut self, items: Vec[T]):
+        if items.is_empty():
+            return
+        if self.is_empty():
+            self.data = items
+            self.rebuild()
+            return
+        let n = self.len()
+        if items.len() <= n / 8:
+            self.data.reserve(items.len())
+            for item in items:
+                self.push(item)
+        else:
+            self.data.extend(items)
+            self.rebuild()
 
     pub fn len(&self) -> usize:
         return self.data.len()
@@ -828,32 +936,47 @@ impl[T: Ord] BinaryHeap[T]:
         self.data.push(item)
         while i > 0:
             let parent = (i - 1) / 2
-            if not self.data[parent].less(&self.data[i]):
+            let (parents, children) = self.data.split_at_mut(i)
+            if not parents[parent].less(&children[0]):
                 break
-            self.data.swap_at(i, parent)
+            core.mem.swap(&mut children[0], &mut parents[parent])
             i = parent
 
-    fn sift_down(&mut self, start: usize):
+    fn sift_down(&mut self, start: usize, n: usize):
         var i = start
-        let n = self.len()
+        let (items, _) = self.data.split_at_mut(n)
         while i < n / 2:
-            var child = 2 * i + 1
-            if child + 1 < n and self.data[child].less(&self.data[child + 1]):
-                child += 1
-            if not self.data[i].less(&self.data[child]):
+            # The parent precedes both children. Keep the choice local to
+            # the suffix, with ties still going to the left child.
+            let first = 2 * i + 1
+            let (parents, children) = items.split_at_mut(first)
+            var child: usize = 0
+            if children.len() > 1 and children[0].less(&children[1]):
+                child = 1
+            if not parents[i].less(&children[child]):
                 break
-            self.data.swap_at(i, child)
-            i = child
+            core.mem.swap(&mut parents[i], &mut children[child])
+            i = first + child
 
     pub fn pop(&mut self) -> Option[T]:
         if self.is_empty():
             return None
         let item = self.data.swap_remove(0)
-        self.sift_down(0)
+        let n = self.len()
+        self.sift_down(0, n)
         return Some(item)
 
     pub fn into_sorted_vec(self) -> Vec[T]:
         var heap = self
+        var end = heap.len()
+        # Swap maxima straight into the sorted suffix only when reusing
+        # the buffer preserves the exact capacity of the returned vector.
+        if end == heap.data.capacity():
+            while end > 1:
+                end -= 1
+                heap.data.swap_at(0, end)
+                heap.sift_down(0, end)
+            return heap.data
         var out: Vec[T] = Vec.with_capacity(heap.len())
         while not heap.is_empty():
             out.push(heap.pop().expect("nonempty heap"))
@@ -916,13 +1039,16 @@ impl[K: Ord, V] TreeMap[K, V]:
             return 0
         return self.nodes[i].height
 
-    fn update(&mut self, i: usize):
-        let left = self.height(self.nodes[i].left)
-        let right = self.height(self.nodes[i].right)
+    fn record_height(&mut self, i: usize, left: usize, right: usize):
         if left > right:
             self.nodes[i].height = left + 1
         else:
             self.nodes[i].height = right + 1
+
+    fn update(&mut self, i: usize):
+        let left = self.height(self.nodes[i].left)
+        let right = self.height(self.nodes[i].right)
+        self.record_height(i, left, right)
 
     fn rotate_left(&mut self, i: usize) -> usize:
         let j = self.nodes[i].right
@@ -943,19 +1069,21 @@ impl[K: Ord, V] TreeMap[K, V]:
         return j
 
     fn balance(&mut self, i: usize) -> usize:
-        self.update(i)
         let l = self.nodes[i].left
         let r = self.nodes[i].right
-        if self.height(l) > self.height(r) + 1:
+        let left = self.height(l)
+        let right = self.height(r)
+        if left > right + 1:
             if self.height(self.nodes[l].left) < self.height(self.nodes[l].right):
                 let next = self.rotate_left(l)
                 self.nodes[i].left = next
             return self.rotate_right(i)
-        if self.height(r) > self.height(l) + 1:
+        if right > left + 1:
             if self.height(self.nodes[r].right) < self.height(self.nodes[r].left):
                 let next = self.rotate_right(r)
                 self.nodes[i].right = next
             return self.rotate_left(i)
+        self.record_height(i, left, right)
         return i
 
     fn locate(&self, key: &K) -> usize:
@@ -992,67 +1120,82 @@ impl[K: Ord, V] TreeMap[K, V]:
         self.free = usize.MAX
         self.size = 0
 
-    fn add_or_replace(&mut self, i: usize, entry: TreePair[K, V]) -> (usize, Option[V]):
+    # A rotation can change the subtree root without changing its height.
+    # Always relink the child first, but stop rebalancing once growth stops.
+    fn after_growth(&mut self, i: usize) -> (usize, bool):
+        let before = self.height(i)
+        let next = self.balance(i)
+        return (next, self.height(next) > before)
+
+    fn add_or_replace(&mut self, i: usize, entry: TreePair[K, V]) -> (usize, Option[V], bool):
         if i == usize.MAX:
             let node = Node(item=Some(entry), left=usize.MAX, right=usize.MAX, height=1)
             self.size += 1
             if self.free == usize.MAX:
                 self.nodes.push(node)
-                return (self.nodes.len() - 1, None)
+                return (self.nodes.len() - 1, None, true)
             let slot = self.free
             self.free = self.nodes[slot].left
             self.nodes[slot] = node
-            return (slot, None)
+            return (slot, None, true)
         if entry.key.less(&self.item(i).key):
             let left = self.nodes[i].left
-            let (child, old) = self.add_or_replace(left, entry)
-            if old.is_some():
-                return (i, old)
+            let (child, old, grew) = self.add_or_replace(left, entry)
             self.nodes[i].left = child
-            return (self.balance(i), None)
+            if not grew:
+                return (i, old, false)
+            let (next, taller) = self.after_growth(i)
+            return (next, None, taller)
         if self.item(i).key.less(&entry.key):
             let right = self.nodes[i].right
-            let (child, old) = self.add_or_replace(right, entry)
-            if old.is_some():
-                return (i, old)
+            let (child, old, grew) = self.add_or_replace(right, entry)
             self.nodes[i].right = child
-            return (self.balance(i), None)
+            if not grew:
+                return (i, old, false)
+            let (next, taller) = self.after_growth(i)
+            return (next, None, taller)
         let existing = self.nodes[i].item.as_mut().expect("live tree node")
-        return (i, Some(core.mem.replace(&mut existing.value, entry.value)))
+        return (i, Some(core.mem.replace(&mut existing.value, entry.value)), false)
 
     pub fn insert(&mut self, key: K, value: V) -> Option[V]:
         let root = self.root
-        let (next, old) = self.add_or_replace(root, TreePair(key=key, value=value))
+        let (next, old, _) = self.add_or_replace(root, TreePair(key=key, value=value))
         self.root = next
         return old
 
-    fn add_or_find(&mut self, i: usize, entry: TreePair[K, V]) -> (usize, usize):
+    fn add_or_find(&mut self, i: usize, entry: TreePair[K, V]) -> (usize, usize, bool):
         if i == usize.MAX:
             let node = Node(item=Some(entry), left=usize.MAX, right=usize.MAX, height=1)
             self.size += 1
             if self.free == usize.MAX:
                 self.nodes.push(node)
                 let idx = self.nodes.len() - 1
-                return (idx, idx)
+                return (idx, idx, true)
             let slot = self.free
             self.free = self.nodes[slot].left
             self.nodes[slot] = node
-            return (slot, slot)
+            return (slot, slot, true)
         if entry.key.less(&self.item(i).key):
             let left = self.nodes[i].left
-            let (child, target) = self.add_or_find(left, entry)
+            let (child, target, grew) = self.add_or_find(left, entry)
             self.nodes[i].left = child
-            return (self.balance(i), target)
+            if not grew:
+                return (i, target, false)
+            let (next, taller) = self.after_growth(i)
+            return (next, target, taller)
         if self.item(i).key.less(&entry.key):
             let right = self.nodes[i].right
-            let (child, target) = self.add_or_find(right, entry)
+            let (child, target, grew) = self.add_or_find(right, entry)
             self.nodes[i].right = child
-            return (self.balance(i), target)
-        return (i, i)
+            if not grew:
+                return (i, target, false)
+            let (next, taller) = self.after_growth(i)
+            return (next, target, taller)
+        return (i, i, false)
 
     pub fn get_or_insert(&mut self, key: K, default: V) -> &mut V:
         let root = self.root
-        let (next, idx) = self.add_or_find(root, TreePair(key=key, value=default))
+        let (next, idx, _) = self.add_or_find(root, TreePair(key=key, value=default))
         self.root = next
         let entry = self.nodes[idx].item.as_mut().expect("live tree node")
         return &mut entry.value

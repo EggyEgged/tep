@@ -76,41 +76,44 @@ typedef struct TepRdvNode {
 } TepRdvNode;
 
 struct TepChannel {
+    // Keep the ring cursors next to the lock. A blocking operation
+    // rarely needs the condition variables while both sides are running.
     pthread_mutex_t mu;
-    pthread_cond_t not_empty;
-    pthread_cond_t not_full;
-    int has_buf_cvs;
-
-    TepChanKind kind;
-    size_t elem_size;
-    size_t elem_align;
-    size_t elem_stride;
-    TepDropFn drop_fn;
+    size_t head;
+    size_t tail;
+    size_t len;
+    size_t waiting_send;
+    size_t waiting_recv;
+    size_t senders;
+    size_t receivers;
+    size_t selectors;
 
     /* Ring buffer storage (used for BOUNDED and UNBOUNDED). */
     unsigned char *buf;
     size_t cap;
-    size_t head;
-    size_t tail;
-    size_t len;
+    size_t elem_size;
+    size_t elem_stride;
+    size_t elem_align;
+    TepDropFn drop_fn;
+    TepChanKind kind;
 
-    size_t waiting_send;
-    size_t waiting_recv;
-
-    /* Rendezvous waiter queues (used for RENDEZVOUS). */
-    TepRdvNode *rdv_send_head;
-    TepRdvNode *rdv_send_tail;
-    TepRdvNode *rdv_recv_head;
-    TepRdvNode *rdv_recv_tail;
+    // Rendezvous queues and buffered wait predicates are disjoint.
+    union {
+        struct {
+            TepRdvNode *rdv_send_head;
+            TepRdvNode *rdv_send_tail;
+            TepRdvNode *rdv_recv_head;
+            TepRdvNode *rdv_recv_tail;
+        };
+        struct {
+            pthread_cond_t not_empty;
+            pthread_cond_t not_full;
+        };
+    };
 
     /* Registered cross-channel Select waiters (protected by mu). */
     TepSelectNode *select_head;
     TepSelectNode *select_tail;
-
-    /* Endpoint reference counts (protected by mu to prevent close/destroy races). */
-    size_t senders;
-    size_t receivers;
-    size_t selectors;
 };
 
 typedef struct TepOneshot {
@@ -323,16 +326,20 @@ static int tep_chan_grow_locked(TepChannel *ch) {
 
 static void tep_chan_push_buf_locked(TepChannel *ch, const void *item) {
     if (ch->elem_size > 0) {
-        memcpy(ch->buf + ch->tail * ch->elem_stride, item, ch->elem_size);
-        ch->tail = (ch->tail + 1) % ch->cap;
+        void *slot = ch->buf + ch->tail * ch->elem_stride;
+        if (ch->elem_size == sizeof(size_t)) memcpy(slot, item, sizeof(size_t));
+        else memcpy(slot, item, ch->elem_size);
+        if (++ch->tail == ch->cap) ch->tail = 0;
     }
     ch->len++;
 }
 
 static void tep_chan_pop_buf_locked(TepChannel *ch, void *out) {
     if (ch->elem_size > 0) {
-        memcpy(out, ch->buf + ch->head * ch->elem_stride, ch->elem_size);
-        ch->head = (ch->head + 1) % ch->cap;
+        void *slot = ch->buf + ch->head * ch->elem_stride;
+        if (ch->elem_size == sizeof(size_t)) memcpy(out, slot, sizeof(size_t));
+        else memcpy(out, slot, ch->elem_size);
+        if (++ch->head == ch->cap) ch->head = 0;
     }
     ch->len--;
 }
@@ -349,18 +356,24 @@ static TepChannel *tep_chan_create(
     size_t stride = 0;
     if (!tep_chan_calc_stride(elem_size, norm_align, &stride)) return NULL;
 
+    // Fixed-size rings have exactly the channel lifetime. Leave the
+    // payload uninitialized so a large capacity does not fault pages in.
+    size_t bytes = 0;
     unsigned char *buf = NULL;
-    if (kind == TEP_CHAN_KIND_BOUNDED && cap > 0 && stride > 0) {
-        if (cap > (size_t)PTRDIFF_MAX / stride) return NULL;
-        buf = tep_chan_alloc_aligned(cap * stride, norm_align);
-        if (buf == NULL) return NULL;
+    if (kind == TEP_CHAN_KIND_BOUNDED && stride) {
+        if (cap > ((size_t)PTRDIFF_MAX - sizeof(TepChannel)) / stride) return NULL;
+        if (norm_align <= _Alignof(TepChannel)) bytes = cap * stride;
+        else {
+            buf = tep_chan_alloc_aligned(cap * stride, norm_align);
+            if (!buf) return NULL;
+        }
     }
-
-    TepChannel *ch = calloc(1, sizeof(*ch));
+    TepChannel *ch = malloc(sizeof(*ch) + bytes);
     if (ch == NULL) {
         free(buf);
         return NULL;
     }
+    memset(ch, 0, sizeof(*ch));
 
     if (pthread_mutex_init(&ch->mu, NULL) != 0) {
         free(buf);
@@ -382,7 +395,6 @@ static TepChannel *tep_chan_create(
             free(ch);
             return NULL;
         }
-        ch->has_buf_cvs = 1;
     }
 
     ch->kind = kind;
@@ -390,7 +402,7 @@ static TepChannel *tep_chan_create(
     ch->elem_align = norm_align;
     ch->elem_stride = stride;
     ch->drop_fn = drop_fn;
-    ch->buf = buf;
+    ch->buf = bytes ? (unsigned char *)(ch + 1) : buf;
     ch->cap = (kind == TEP_CHAN_KIND_BOUNDED) ? cap : 0;
     ch->senders = 1;
     ch->receivers = 1;
@@ -405,13 +417,14 @@ static void tep_chan_destroy(TepChannel *ch) {
                 : (void *)&tep_chan_zst_storage;
             ch->drop_fn(slot);
             if (ch->elem_size > 0 && ch->cap > 0) {
-                ch->head = (ch->head + 1) % ch->cap;
+                if (++ch->head == ch->cap) ch->head = 0;
             }
             ch->len--;
         }
     }
-    free(ch->buf);
-    if (ch->has_buf_cvs) {
+    if (ch->kind == TEP_CHAN_KIND_UNBOUNDED || ch->elem_align > _Alignof(TepChannel))
+        free(ch->buf);
+    if (ch->kind != TEP_CHAN_KIND_RENDEZVOUS) {
         pthread_cond_destroy(&ch->not_full);
         pthread_cond_destroy(&ch->not_empty);
     }
@@ -666,7 +679,10 @@ static int tep_chan_send_impl(
     }
 
     tep_chan_push_buf_locked(ch, item);
-    if (ch->waiting_recv > 0) pthread_cond_signal(&ch->not_empty);
+    // The count includes signalled threads until they reacquire mu.
+    // Each previous item already offered a wake. New sleepers can only
+    // register at length zero, so surplus notifications do no work.
+    if (ch->len <= ch->waiting_recv) pthread_cond_signal(&ch->not_empty);
     if (ch->select_head != NULL) tep_chan_notify_select_locked(ch);
     pthread_mutex_unlock(&ch->mu);
     return TEP_CHAN_OK;
@@ -730,7 +746,7 @@ static int tep_chan_recv_impl(
     }
 
     tep_chan_pop_buf_locked(ch, out);
-    if (ch->kind == TEP_CHAN_KIND_BOUNDED && ch->waiting_send > 0) {
+    if (ch->kind == TEP_CHAN_KIND_BOUNDED && ch->cap - ch->len <= ch->waiting_send) {
         pthread_cond_signal(&ch->not_full);
     }
     pthread_mutex_unlock(&ch->mu);
@@ -866,7 +882,7 @@ static void tep_oneshot_destroy(TepOneshot *os) {
         os->drop_fn(slot);
         os->has_value = 0;
     }
-    free(os->slot);
+    if (os->elem_align > _Alignof(TepOneshot)) free(os->slot);
     pthread_cond_destroy(&os->cv);
     pthread_mutex_destroy(&os->mu);
     free(os);
@@ -933,19 +949,21 @@ static int tep_oneshot_recv_impl(
 void *tep_rt_oneshot_new(size_t elem_size, size_t elem_align, TepDropFn drop_fn) {
     size_t norm_align = 1;
     if (!tep_chan_norm_align(elem_align, &norm_align)) return NULL;
-    if (elem_size > (size_t)PTRDIFF_MAX) return NULL;
+    if (elem_size > (size_t)PTRDIFF_MAX - sizeof(TepOneshot)) return NULL;
 
+    size_t bytes = norm_align <= _Alignof(TepOneshot) ? elem_size : 0;
     unsigned char *slot = NULL;
-    if (elem_size > 0) {
+    if (elem_size > 0 && !bytes) {
         slot = tep_chan_alloc_aligned(elem_size, norm_align);
         if (slot == NULL) return NULL;
     }
 
-    TepOneshot *os = calloc(1, sizeof(*os));
+    TepOneshot *os = malloc(sizeof(*os) + bytes);
     if (os == NULL) {
         free(slot);
         return NULL;
     }
+    memset(os, 0, sizeof(*os));
     if (pthread_mutex_init(&os->mu, NULL) != 0) {
         free(slot);
         free(os);
@@ -961,7 +979,7 @@ void *tep_rt_oneshot_new(size_t elem_size, size_t elem_align, TepDropFn drop_fn)
     os->elem_size = elem_size;
     os->elem_align = norm_align;
     os->drop_fn = drop_fn;
-    os->slot = slot;
+    os->slot = bytes ? (unsigned char *)(os + 1) : slot;
     os->sender_alive = 1;
     os->receiver_alive = 1;
     return os;

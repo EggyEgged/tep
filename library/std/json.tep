@@ -17,24 +17,50 @@ pub struct Error:
     pub column: usize
     pub message: String
 
-struct Reader:
-    source: String
+# The parser borrows input. In formatting mode, keep a pending span of
+# verbatim source bytes and flush it only at a whitespace edit.
+struct Reader['a]:
+    source: &'a str
     nodes: Vec[Node]
     at: usize
     max_depth: usize
+    count: usize
+    formatting: bool
+    pretty: bool
+    out: String
+    pending: usize
 
-impl Reader:
+impl['a] Reader['a]:
+    fn new(source: &'a str, formatting: bool, pretty: bool) -> Reader['a]:
+        return Reader(source=source, nodes=[], at=0, max_depth=0, count=0,
+            formatting=formatting, pretty=pretty, out=String.new(), pending=0)
+
+    fn flush_to(&mut self, end: usize):
+        if end > self.pending:
+            self.out.push_str(self.source.get_range(self.pending..end).expect("token boundary"))
+        self.pending = self.at
+
+    fn indent(&mut self, depth: usize):
+        let end = self.at
+        self.flush_to(end)
+        self.out.push_str("\n")
+        for i in 0..depth:
+            self.out.push_str("  ")
+
     fn peek(&self) -> u8:
         if self.at >= self.source.len():
             return 0
         return self.source.bytes()[self.at]
 
     fn spaces(&mut self):
+        let start = self.at
         while true:
             let b = self.peek()
             if b != 32 and b != 9 and b != 10 and b != 13:
-                return
+                break
             self.at += 1
+        if self.formatting and start != self.at:
+            self.flush_to(start)
 
     fn hex(&mut self) -> Result[u32, String]:
         match self.source.get_range(self.at..self.at + 4):
@@ -91,11 +117,19 @@ impl Reader:
             if b < 32:
                 return Err(String.from("control character in string"))
             if b == 34 or b == 92:
-                out.push_str(self.source.get_range(start..self.at).expect("ASCII boundary"))
+                # Without escapes, the document already owns the exact UTF-8
+                # bytes. Only escaped strings require a second buffer.
+                if b == 34 and out.is_empty():
+                    self.at += 1
+                    return Ok(out)
+                if not self.formatting:
+                    out.push_str(self.source.get_range(start..self.at).expect("ASCII boundary"))
                 self.at += 1
                 if b == 34:
                     return Ok(out)
-                out.push(self.escape()?)
+                let scalar = self.escape()?
+                if not self.formatting:
+                    out.push(scalar)
                 start = self.at
             else:
                 self.at += 1
@@ -125,6 +159,9 @@ impl Reader:
             if self.peek() == 43 or self.peek() == 45:
                 self.at += 1
             self.digits()?
+        elif self.at - start <= 308:
+            # With no exponent, even 308 nines fit below the largest finite f64.
+            return Ok(())
         let raw = self.source.get_range(start..self.at).expect("decimal")
         if raw.parse_f64().is_none():
             return Err(String.from("number outside finite f64 range"))
@@ -147,6 +184,8 @@ impl Reader:
             self.at += 1
             return Ok(())
         while true:
+            if self.pretty:
+                self.indent(depth + 1)
             if object:
                 if self.peek() != 34:
                     return Err(String.from("expected quoted member name"))
@@ -156,9 +195,15 @@ impl Reader:
                     return Err(String.from("expected ':'"))
                 self.at += 1
                 self.spaces()
+                if self.pretty:
+                    let end = self.at
+                    self.flush_to(end)
+                    self.out.push_str(" ")
             self.value(depth + 1)?
             self.spaces()
             if self.peek() == close:
+                if self.pretty:
+                    self.indent(depth)
                 self.at += 1
                 return Ok(())
             if self.peek() != 44:
@@ -167,16 +212,19 @@ impl Reader:
             self.spaces()
 
     fn value(&mut self, depth: usize) -> Result[(), String]:
-        let index = self.nodes.len()
+        let index = self.count
         if depth > 64 or index >= 100000:
             return Err(String.from("JSON nesting or node limit exceeded"))
         if depth > self.max_depth:
             self.max_depth = depth
         let b = self.peek()
-        self.nodes.push(Node(begin=self.at, end=0, after=0, token=b, decoded=String.new()))
+        self.count += 1
+        if not self.formatting:
+            self.nodes.push(Node(begin=self.at, end=0, after=0, token=b, decoded=String.new()))
         if b == 34:
             let decoded = self.quoted()?
-            self.nodes[index].decoded = decoded
+            if not self.formatting:
+                self.nodes[index].decoded = decoded
         elif b == 123 or b == 91:
             self.sequence(b == 123, depth)?
         elif b == 110:
@@ -189,9 +237,9 @@ impl Reader:
             self.number()?
         else:
             return Err(String.from("expected JSON value"))
-        self.nodes[index].end = self.at
-        let after = self.nodes.len()
-        self.nodes[index].after = after
+        if not self.formatting:
+            self.nodes[index].end = self.at
+            self.nodes[index].after = self.count
         return Ok(())
 
     fn document(&mut self) -> Result[(), String]:
@@ -202,25 +250,37 @@ impl Reader:
             return Err(String.from("unexpected trailing input"))
         return Ok(())
 
+    fn validate(&mut self) -> Result[(), Error]:
+        if self.source.len() > 4194304:
+            return Err(Error(line=1, column=1, message=String.from("input exceeds 4 MiB")))
+        match self.document():
+            case Ok(_):
+                return Ok(())
+            case Err(reason):
+                var line: usize = 1
+                var column: usize = 1
+                let bytes = self.source.bytes()
+                for i in 0..self.at:
+                    if bytes[i] == 10:
+                        line += 1
+                        column = 1
+                    elif bytes[i] < 128 or bytes[i] >= 192:
+                        column += 1
+                return Err(Error(line=line, column=column, message=reason))
+
 ## Parse a UTF-8 JSON document with strict RFC 8259 syntax and safety limits.
 pub fn parse(text: &str) -> Result[Value, Error]:
-    if text.len() > 4194304:
-        return Err(Error(line=1, column=1, message=String.from("input exceeds 4 MiB")))
-    var reader = Reader(source=String.from(text), nodes=[], at=0, max_depth=0)
-    match reader.document():
-        case Ok(_):
-            return Ok(Value(source=reader.source, nodes=reader.nodes, max_depth=reader.max_depth))
-        case Err(reason):
-            var line: usize = 1
-            var column: usize = 1
-            let bytes = text.bytes()
-            for i in 0..reader.at:
-                if bytes[i] == 10:
-                    line += 1
-                    column = 1
-                elif bytes[i] < 128 or bytes[i] >= 192:
-                    column += 1
-            return Err(Error(line=line, column=column, message=reason))
+    var reader = Reader.new(text, false, false)
+    reader.validate()?
+    return Ok(Value(source=String.from(text), nodes=reader.nodes, max_depth=reader.max_depth))
+
+## Validate and format a complete document without materializing its tree.
+## Preserve original numeric spellings, escapes, duplicate names and order.
+pub fn reformat(text: &str, pretty: bool) -> Result[String, Error]:
+    var reader = Reader.new(text, true, pretty)
+    reader.validate()?
+    reader.flush_to(text.len())
+    return Ok(reader.out)
 
 fn compute_max_depth(nodes: &[Node], start: usize, end: usize) -> usize:
     var max_d: usize = 0
@@ -242,13 +302,21 @@ impl Value:
         let node = &self.nodes[i]
         return self.source.get_range(node.begin..node.end).expect("node boundary")
 
+    fn string_at(&self, i: usize) -> &str:
+        let node = &self.nodes[i]
+        # Every escape contributes at least one byte. Empty decoded storage
+        # therefore means an unescaped string, including the empty string.
+        if node.decoded.is_empty():
+            return self.source.get_range(node.begin + 1..node.end - 1).expect("string contents")
+        return node.decoded.as_str()
+
     fn lookup(&self, key: &str) -> Option[usize]:
         if self.nodes[0].token != 123:
             return None
         var found: Option[usize] = None
         var i: usize = 1
         while i < self.nodes.len():
-            if self.nodes[i].decoded.as_str() == key:
+            if self.string_at(i) == key:
                 found = Some(i + 1)
             i = self.nodes[i + 1].after
         return found
@@ -285,7 +353,7 @@ impl Value:
         match self.lookup(key):
             case Some(i):
                 if self.nodes[i].token == 34:
-                    return Some(self.nodes[i].decoded.as_str())
+                    return Some(self.string_at(i))
                 return None
             case None:
                 return None
@@ -346,7 +414,7 @@ impl Value:
             return out
         var i: usize = 1
         while i < self.nodes.len():
-            out.push(self.nodes[i].decoded.as_str())
+            out.push(self.string_at(i))
             i = self.nodes[i + 1].after
         return out
 
@@ -420,7 +488,7 @@ impl Value:
     ## Return the decoded string slice if this value is a string.
     pub fn as_str(&self) -> Option[&str]:
         if self.nodes[0].token == 34:
-            return Some(self.nodes[0].decoded.as_str())
+            return Some(self.string_at(0))
         return None
 
     ## Return the boolean value if this value is true or false.
@@ -479,6 +547,13 @@ fn quoted(text: &str, out: &mut String) -> Result[(), Error]:
     if out.len() > 4194304:
         return Err(too_long())
     return Ok(())
+
+## Append a quoted string using the exact encoding of json.string.
+## The 4 MiB output limit includes the existing prefix. Discard the output on error.
+pub fn append_quoted(out: &mut String, text: &str) -> Result[(), Error]:
+    if out.len() >= 4194304:
+        return Err(too_long())
+    return quoted(text, out)
 
 ## Escape a UTF-8 string into a JSON-quoted literal string.
 pub fn escape_string(text: &str) -> String:
@@ -651,17 +726,37 @@ pub fn object(entries: &[(String, Value)]) -> Result[Value, Error]:
 pub trait Serialize:
     fn serialize(&self) -> Result[Value, Error]
 
+    ## Compact output defaults to the full serializer, including its errors.
+    fn compact_json(&self) -> Result[String, Error]:
+        let doc = self.serialize()?
+        return Ok(doc.source)
+
+    ## Optional fast path for integer scalars. Append precisely the decimal
+    ## spelling produced by serialize (at most 20 bytes), or decline untouched.
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        return false
+
 ## Construct an owned result. No part of the result borrows the JSON document.
 pub trait Deserialize:
     fn deserialize(doc: &Value) -> Result[Self, Error]
 
+    ## Optional, side-effect-free fast path for a complete valid document.
+    ## Decline on any uncertainty to preserve syntax and schema error ordering.
+    fn try_decode_json(text: &str) -> Option[Self]:
+        return None
+
 ## Encode a serializable value as compact JSON.
 pub fn encode[T: Serialize](value: &T) -> Result[String, Error]:
-    let doc = Serialize.serialize(value)?
-    return Ok(doc.source)
+    return Serialize.compact_json(value)
 
 ## Decode one complete document into the expected type.
 pub fn decode[T: Deserialize](text: &str) -> Result[T, Error]:
+    if text.len() <= 4194304:
+        match T.try_decode_json(text):
+            case Some(value):
+                return Ok(value)
+            case None:
+                pass
     let doc = parse(text)?
     return T.deserialize(&doc)
 
@@ -727,12 +822,36 @@ impl[T: Deserialize] Deserialize for Option[T]:
         return Ok(Some(T.deserialize(doc)?))
 
 impl[T: Serialize] Serialize for Vec[T]:
+    fn compact_json(&self) -> Result[String, Error]:
+        if self.len() >= 100000:
+            return Err(limit_err())
+        # 99,999 integers of at most 20 bytes plus punctuation fit in 4 MiB.
+        # Ordinary serializers retain all original deferred checks and order.
+        var out = String.from("[")
+        for i in 0..self.len():
+            if i > 0:
+                out.push_str(",")
+            if not Serialize.append_json_integer(&self[i], &mut out):
+                let doc = self.serialize()?
+                return Ok(doc.source)
+            if i == 0:
+                # One digit and one separator per remaining integer, plus ']'.
+                out.reserve((self.len() - 1) * 2 + 1)
+        out.push_str("]")
+        return Ok(out)
+
     fn serialize(&self) -> Result[Value, Error]:
         if self.len() >= 100000:
             return Err(limit_err())
-        var items: Vec[Value] = Vec.with_capacity(self.len())
+        # Build directly into the destination. Each element owns its nodes,
+        # so decoded strings can move rather than being cloned by array().
+        var out = String.from("[")
+        var tree: Vec[Node] = Vec.with_capacity(self.len() + 1)
+        tree.push(Node(begin=0, end=0, after=0, token=91, decoded=String.new()))
+        var depth: usize = 0
         var bytes: usize = 2
         var nodes: usize = 1
+        var deferred: Option[Error] = None
         for value in self:
             let item = Serialize.serialize(value)?
             if item.source.len() > 4194304 - bytes:
@@ -741,18 +860,125 @@ impl[T: Serialize] Serialize for Vec[T]:
             nodes += item.nodes.len()
             if nodes > 100000:
                 return Err(limit_err())
-            items.push(item)
-        return array(&items)
+            # Depth and comma-inclusive size were checked by array() only
+            # after all element serializers and the checks above succeeded.
+            if deferred.is_some():
+                continue
+            if item.max_depth >= 64:
+                deferred = Some(limit_err())
+                continue
+            if item.max_depth + 1 > depth:
+                depth = item.max_depth + 1
+            if tree.len() > 1:
+                out.push(',')
+            if out.len() + item.source.len() >= 4194304:
+                deferred = Some(too_long())
+                continue
+            let base_byte = out.len()
+            let base_node = tree.len()
+            out.push_str(&item.source)
+            for n in item.nodes:
+                tree.push(Node(
+                    begin=n.begin + base_byte,
+                    end=n.end + base_byte,
+                    after=n.after + base_node,
+                    token=n.token,
+                    decoded=n.decoded,
+                ))
+        match deferred:
+            case Some(err):
+                return Err(err)
+            case None:
+                pass
+        out.push(']')
+        tree[0].end = out.len()
+        tree[0].after = nodes
+        return Ok(Value(source=out, nodes=tree, max_depth=depth))
+
+# Integer primitives accept exactly the JSON integer grammar. Their normal
+# base-10 parsers check digits and overflow, but allow extra signs or zeroes.
+fn integer_prefix(text: &str) -> bool:
+    if text.is_empty() or text.len() > 20:
+        return false
+    let b = text.bytes()
+    var i: usize = 0
+    if b[0] == 45:
+        i = 1
+    return i < b.len() and b[i] >= 48 and b[i] <= 57 and (b[i] != 48 or i + 1 == b.len())
+
+fn skip_spaces(b: &[u8], offset: usize) -> usize:
+    var i = offset
+    while i < b.len():
+        let c = b[i]
+        if c != 32 and c != 9 and c != 10 and c != 13:
+            break
+        i += 1
+    return i
 
 impl[T: Deserialize] Deserialize for Vec[T]:
+    fn try_decode_json(text: &str) -> Option[Vec[T]]:
+        let b = text.bytes()
+        var i = skip_spaces(b, 0)
+        if i >= b.len() or b[i] != 91:
+            return None
+        var items: Vec[T] = []
+        i = skip_spaces(b, i + 1)
+        if i < b.len() and b[i] == 93 and skip_spaces(b, i + 1) == b.len():
+            return Some(items)
+        while i < b.len() and items.len() < 99999:
+            let start = i
+            if b[i] == 45:
+                i += 1
+            while i < b.len() and b[i] >= 48 and b[i] <= 57:
+                i += 1
+            if i == start or i - start > 20:
+                return None
+            let token = text.get_range(start..i).expect("integer")
+            match T.try_decode_json(token):
+                case Some(item):
+                    if items.is_empty():
+                        # Count delimiters once for exact storage. Limit the
+                        # reservation even on a malicious or incomplete array.
+                        var count: usize = 1
+                        for j in i..b.len():
+                            if b[j] == 44:
+                                count += 1
+                        if count >= 100000:
+                            return None
+                        items.reserve(count)
+                    items.push(item)
+                case None:
+                    return None
+            i = skip_spaces(b, i)
+            if i == b.len():
+                return None
+            if b[i] == 93 and skip_spaces(b, i + 1) == b.len():
+                return Some(items)
+            if b[i] != 44:
+                return None
+            i = skip_spaces(b, i + 1)
+        return None
+
     fn deserialize(doc: &Value) -> Result[Vec[T], Error]:
         if not doc.is_array():
             return Err(invalid("expected an array"))
         var items: Vec[T] = Vec.with_capacity(doc.len())
         var cursor: usize = 1
+        # Deserialize returns an owned value. Reuse a single leaf document
+        # across calls, keeping large or nested values on the isolated path.
+        var leaf = Value(source=String.new(), nodes=[], max_depth=0)
         while cursor < doc.nodes.len():
-            let item = doc.extract_subtree(cursor)
-            match T.deserialize(&item):
+            let node = &doc.nodes[cursor]
+            let result: Result[T, Error] = if node.after == cursor + 1 and node.end - node.begin <= 256:
+                leaf.source.clear()
+                leaf.source.push_str(doc.raw(cursor))
+                leaf.nodes.clear()
+                leaf.nodes.push(Node(begin=0, end=leaf.source.len(), after=1, token=node.token, decoded=node.decoded.clone()))
+                T.deserialize(&leaf)
+            else:
+                let item = doc.extract_subtree(cursor)
+                T.deserialize(&item)
+            match result:
                 case Ok(decoded):
                     items.push(decoded)
                 case Err(e):
@@ -761,102 +987,192 @@ impl[T: Deserialize] Deserialize for Vec[T]:
         return Ok(items)
 
 impl Serialize for i8:
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        out.push_display(*self)
+        return true
+
     fn serialize(&self) -> Result[Value, Error]:
         let text = f"{*self}"
         let token = text.bytes()[0]
         return Ok(scalar_value(text, token, String.new()))
 
 impl Deserialize for i8:
+    fn try_decode_json(text: &str) -> Option[i8]:
+        if not integer_prefix(text):
+            return None
+        return text.parse_i64().ok().and_then(|n| i8.try_from(n).ok())
+
     fn deserialize(doc: &Value) -> Result[i8, Error]:
         return doc.as_i64().and_then(|n| i8.try_from(n).ok()).ok_or_else(|| invalid("expected i8"))
 
 impl Serialize for i16:
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        out.push_display(*self)
+        return true
+
     fn serialize(&self) -> Result[Value, Error]:
         let text = f"{*self}"
         let token = text.bytes()[0]
         return Ok(scalar_value(text, token, String.new()))
 
 impl Deserialize for i16:
+    fn try_decode_json(text: &str) -> Option[i16]:
+        if not integer_prefix(text):
+            return None
+        return text.parse_i64().ok().and_then(|n| i16.try_from(n).ok())
+
     fn deserialize(doc: &Value) -> Result[i16, Error]:
         return doc.as_i64().and_then(|n| i16.try_from(n).ok()).ok_or_else(|| invalid("expected i16"))
 
 impl Serialize for i32:
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        out.push_display(*self)
+        return true
+
     fn serialize(&self) -> Result[Value, Error]:
         let text = f"{*self}"
         let token = text.bytes()[0]
         return Ok(scalar_value(text, token, String.new()))
 
 impl Deserialize for i32:
+    fn try_decode_json(text: &str) -> Option[i32]:
+        if not integer_prefix(text):
+            return None
+        return text.parse_i64().ok().and_then(|n| i32.try_from(n).ok())
+
     fn deserialize(doc: &Value) -> Result[i32, Error]:
         return doc.as_i64().and_then(|n| i32.try_from(n).ok()).ok_or_else(|| invalid("expected i32"))
 
 impl Serialize for i64:
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        out.push_display(*self)
+        return true
+
     fn serialize(&self) -> Result[Value, Error]:
         let text = f"{*self}"
         let token = text.bytes()[0]
         return Ok(scalar_value(text, token, String.new()))
 
 impl Deserialize for i64:
+    fn try_decode_json(text: &str) -> Option[i64]:
+        if not integer_prefix(text):
+            return None
+        return text.parse_i64().ok()
+
     fn deserialize(doc: &Value) -> Result[i64, Error]:
         return doc.as_i64().and_then(|n| Some(n)).ok_or_else(|| invalid("expected i64"))
 
 impl Serialize for isize:
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        out.push_display(*self)
+        return true
+
     fn serialize(&self) -> Result[Value, Error]:
         let text = f"{*self}"
         let token = text.bytes()[0]
         return Ok(scalar_value(text, token, String.new()))
 
 impl Deserialize for isize:
+    fn try_decode_json(text: &str) -> Option[isize]:
+        if not integer_prefix(text):
+            return None
+        return text.parse_i64().ok().and_then(|n| isize.try_from(n).ok())
+
     fn deserialize(doc: &Value) -> Result[isize, Error]:
         return doc.as_i64().and_then(|n| isize.try_from(n).ok()).ok_or_else(|| invalid("expected isize"))
 
 impl Serialize for u8:
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        out.push_display(*self)
+        return true
+
     fn serialize(&self) -> Result[Value, Error]:
         let text = f"{*self}"
         let token = text.bytes()[0]
         return Ok(scalar_value(text, token, String.new()))
 
 impl Deserialize for u8:
+    fn try_decode_json(text: &str) -> Option[u8]:
+        if not integer_prefix(text):
+            return None
+        return text.parse_u64().ok().and_then(|n| u8.try_from(n).ok())
+
     fn deserialize(doc: &Value) -> Result[u8, Error]:
         return doc.as_u64().and_then(|n| u8.try_from(n).ok()).ok_or_else(|| invalid("expected u8"))
 
 impl Serialize for u16:
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        out.push_display(*self)
+        return true
+
     fn serialize(&self) -> Result[Value, Error]:
         let text = f"{*self}"
         let token = text.bytes()[0]
         return Ok(scalar_value(text, token, String.new()))
 
 impl Deserialize for u16:
+    fn try_decode_json(text: &str) -> Option[u16]:
+        if not integer_prefix(text):
+            return None
+        return text.parse_u64().ok().and_then(|n| u16.try_from(n).ok())
+
     fn deserialize(doc: &Value) -> Result[u16, Error]:
         return doc.as_u64().and_then(|n| u16.try_from(n).ok()).ok_or_else(|| invalid("expected u16"))
 
 impl Serialize for u32:
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        out.push_display(*self)
+        return true
+
     fn serialize(&self) -> Result[Value, Error]:
         let text = f"{*self}"
         let token = text.bytes()[0]
         return Ok(scalar_value(text, token, String.new()))
 
 impl Deserialize for u32:
+    fn try_decode_json(text: &str) -> Option[u32]:
+        if not integer_prefix(text):
+            return None
+        return text.parse_u64().ok().and_then(|n| u32.try_from(n).ok())
+
     fn deserialize(doc: &Value) -> Result[u32, Error]:
         return doc.as_u64().and_then(|n| u32.try_from(n).ok()).ok_or_else(|| invalid("expected u32"))
 
 impl Serialize for u64:
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        out.push_display(*self)
+        return true
+
     fn serialize(&self) -> Result[Value, Error]:
         let text = f"{*self}"
         let token = text.bytes()[0]
         return Ok(scalar_value(text, token, String.new()))
 
 impl Deserialize for u64:
+    fn try_decode_json(text: &str) -> Option[u64]:
+        if not integer_prefix(text):
+            return None
+        return text.parse_u64().ok()
+
     fn deserialize(doc: &Value) -> Result[u64, Error]:
         return doc.as_u64().and_then(|n| Some(n)).ok_or_else(|| invalid("expected u64"))
 
 impl Serialize for usize:
+    fn append_json_integer(&self, out: &mut String) -> bool:
+        out.push_display(*self)
+        return true
+
     fn serialize(&self) -> Result[Value, Error]:
         let text = f"{*self}"
         let token = text.bytes()[0]
         return Ok(scalar_value(text, token, String.new()))
 
 impl Deserialize for usize:
+    fn try_decode_json(text: &str) -> Option[usize]:
+        if not integer_prefix(text):
+            return None
+        return text.parse_u64().ok().and_then(|n| usize.try_from(n).ok())
+
     fn deserialize(doc: &Value) -> Result[usize, Error]:
         return doc.as_u64().and_then(|n| usize.try_from(n).ok()).ok_or_else(|| invalid("expected usize"))
 

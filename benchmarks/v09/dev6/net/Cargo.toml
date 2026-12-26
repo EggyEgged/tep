@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "tep-net-control"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "server"
+path = "server.rs"
+
+[dependencies]
+tokio = { version = "=1.54.1", features = ["rt", "macros", "net", "io-util", "sync", "time"] }
+httparse = "=1.10.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

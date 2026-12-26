@@ -109,6 +109,11 @@ impl TcpStream:
     pub fn write_all(&mut self, data: &[u8]) -> Result[(), IoError]:
         return host.send(self.fd, data)
 
+    ## Write a prefix of the concatenated slices in one vectored operation.
+    ## Returns the total bytes written, which may be shorter than either slice.
+    pub fn write_vectored(&mut self, first: &[u8], second: &[u8]) -> Result[usize, IoError]:
+        return host.send_pair(self.fd, first, second)
+
     ## Read up to `limit` bytes from the stream; an empty Vec signals EOF.
     pub fn read(&mut self, limit: usize) -> Result[Vec[u8], IoError]:
         return host.receive(self.fd, limit)
@@ -282,6 +287,10 @@ impl AsyncTcpStream:
     ## Asynchronously write all bytes in `data` (copied eagerly into the future state).
     pub fn write_all(&mut self, data: &[u8]) -> task.Future[Result[(), IoError]]:
         return aio.tcp_write_all(self.fd, data)
+
+    ## Write both slices in order using one future. Both are copied eagerly.
+    pub fn write_all_pair(&mut self, first: &[u8], second: &[u8]) -> task.Future[Result[(), IoError]]:
+        return aio.tcp_write_pair(self.fd, first, second)
 
     ## Asynchronously read HTTP headers up to `\r\n\r\n` without consuming trailing body bytes.
     pub fn read_headers(&mut self, limit: usize) -> task.Future[Result[String, IoError]]:

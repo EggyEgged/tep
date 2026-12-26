@@ -22,9 +22,21 @@ fn main():
 
 This program prints `18`. The caller owns the list. The function gets a read-only view, needs no allocation, and makes the possibility of an empty answer visible in its return type.
 
-**Status · Experimental compiler 0.9.0-dev.3, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
+**Status · Experimental compiler 0.9.0-dev.6, edition 1.** The handbook specifies the intended language. Check [implementation status](PROGRESS.md) for what currently works and [compiler internals](IMPLEMENTATION.md) for build requirements. No stable compatibility or memory safety claim is made.
 
 [Install tep](docs/tools/install.md) · [Learn by building a weather station](docs/guide/book.md) · [VS Code](docs/tools/editor.md) · [Debugger](docs/tools/debugger.md) · [Packages](docs/tools/packages.md) · [Checkpoint report](PROGRESS.md#09-performance-checkpoint)
+
+[Concurrency and networking study](docs/performance/DEV6.md) · [Offline dashboard](benchmarks/v09/reports/linux-x64-dev6/index.html) · [Application results](benchmarks/v09/reports/linux-x64-dev6/SUPPLEMENT.md) · [Regression ledger](benchmarks/v09/reports/linux-x64-dev6/REGRESSIONS.md) · [Reproduce dev.6](benchmarks/v09/dev6/README.md)
+
+The compiler can keep simple awaited children in the parent frame. Parallel workers share batches of chunks and HTTP can send a header and body together. The new study compares seven tep revisions with GCC, Clang and Rust. Its separate application trials include Tokio, SQLite and loopback network services.
+
+[Algorithm and library study](docs/performance/DEV5.md) · [Offline dashboard](benchmarks/v09/reports/linux-x64-dev5/index.html) · [Regression ledger](benchmarks/v09/reports/linux-x64-dev5/REGRESSIONS.md) · [Reproduce dev.5](benchmarks/v09/dev5/README.md)
+
+The compiler can keep short interpolations in a local buffer and specialize integer vector sorting. Applications can borrow CSV fields, reformat JSON without a document tree and look up borrowed words. The study compares six tep revisions with GCC, Clang and Rust on one Linux machine.
+
+[Runtime and memory study](docs/performance/DEV4.md) · [Interactive comparison](benchmarks/v09/reports/linux-x64-dev4/index.html) · [Memory accounting](docs/performance/MEMORY.md) · [Reproduce dev.4](benchmarks/v09/dev4/README.md)
+
+Immediate cooperative yields use the parent future's resume state. The runtime shares storage across related task objects, and the standard library copies fewer temporary buffers when parsing text. The performance study reports both improvements and regressions.
 
 [Native execution study](docs/performance/DEV3.md) · [Interactive runtime dashboard](benchmarks/v09/reports/linux-x64-dev3/index.html) · [Machine code](docs/performance/CODEGEN.md) · [Reproduce dev.3](benchmarks/v09/dev3/README.md)
 

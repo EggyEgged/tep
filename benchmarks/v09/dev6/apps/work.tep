@@ -1,0 +1,155 @@
+# Workers read independent partitions. Only the key-value workload shares a table.
+import alloc.collections.HashMap
+import std.channel
+import std.csv
+import std.env
+import std.fs
+import std.io
+import std.json
+import std.sync
+import std.thread
+
+type Dictionary = HashMap[String, usize]
+type Store = sync.Arc[sync.Mutex[HashMap[usize, usize]]]
+
+fn lines(path: &str, mixed: bool) -> usize:
+    var file = io.BufReader.new(fs.open(path).expect("open"))
+    var digest: usize = 0
+    var index: usize = 0
+    while true:
+        match file.read_line_limited(8192).expect("line"):
+            case None:
+                break
+            case Some(line):
+                index += 1
+                if mixed:
+                    var hash: usize = 0
+                    for byte in line.bytes():
+                        hash = hash.wrapping_mul(257).wrapping_add(usize.from(*byte))
+                    digest = digest.wrapping_add(hash ^ index)
+                elif line.contains("needle"):
+                    digest += index
+    return digest
+
+fn words(path: &str) -> Dictionary:
+    let input = fs.read_text(path).expect("words")
+    var tokens = io.Words.new(&input)
+    var counts: Dictionary = HashMap.new()
+    while true:
+        match tokens.next():
+            case None:
+                break
+            case Some(word):
+                let count = counts.get_or_insert_ascii_lowercase(word, 0)
+                *count += 1
+    return counts
+
+struct Columns:
+    sum: usize
+
+impl csv.Visitor for Columns:
+    fn field(&mut self, column: usize, text: &str):
+        self.sum += (column + 1) * text.parse_usize().expect("numeric field")
+
+fn process(path: &str, mode: usize) -> usize:
+    if mode < 2:
+        return lines(path, mode == 1)
+    let text = fs.read_text(path).expect("file")
+    if mode == 2:
+        let numbers: Vec[usize] = json.decode(&text).expect("numeric array")
+        var total: usize = 0
+        for i in 0..numbers.len():
+            total += (i + 1) * numbers[i]
+        return total
+    var columns = Columns(sum=0)
+    let _ = csv.visit(&text, &mut columns).expect("CSV")
+    return columns.sum
+
+fn numeric(n: usize, seed: usize) -> usize:
+    # Five-point diffusion, two alternating grids and fixed edges.
+    var a: Vec[usize] = Vec.with_capacity(n)
+    var b: Vec[usize] = Vec.with_capacity(n)
+    for i in 0..n:
+        let x = (i * 73 + seed) % 1009
+        a.push(x)
+        b.push(x)
+    for _ in 0..16:
+        for i in 2..n - 2:
+            b[i] = (a[i - 2] + a[i - 1] + a[i] * 4 + a[i + 1] + a[i + 2]) / 8
+        core.mem.swap(&mut a, &mut b)
+    var total: usize = 0
+    for i in 0..n:
+        total += (i + 1) * a[i]
+    return total
+
+fn transact(store: Store, n: usize, seed: usize):
+    for i in 0..n:
+        let key = (i * 37 + seed) % 4093
+        var table = (*store).lock()
+        let value = (*table).get_or_insert(key, 0)
+        *value += 1
+
+fn produce(tx: channel.Sender[usize], n: usize):
+    for i in 0..n:
+        tx.send(i * 37 % 1009).expect("send")
+
+fn pipeline(n: usize) -> usize:
+    let (tx, rx): (channel.Sender[usize], channel.Receiver[usize]) = channel.bounded(64)
+    let worker = thread.spawn(move || produce(tx, n)).expect("producer")
+    var total: usize = 0
+    for i in 0..n:
+        total += (i + 1) * rx.recv().expect("recv")
+    worker.join()
+    return total
+
+fn run(mode: usize, lanes: usize, n: usize) -> usize:
+    if mode == 7:
+        return pipeline(n)
+    var total: usize = 0
+    if mode == 4:
+        var tasks: Vec[thread.JoinHandle[Dictionary]] = []
+        for i in 0..lanes:
+            tasks.push(thread.spawn(move || words(&f"shard-{i}")).expect("worker"))
+        var all: Dictionary = HashMap.new()
+        for job in tasks:
+            for entry in job.join().into_entries():
+                let key = entry.0
+                let count = all.get_or_insert(key, 0)
+                *count += entry.1
+        for pair in all.into_entries():
+            var weight: usize = 0
+            for b in pair.0.bytes():
+                weight = weight.wrapping_mul(257).wrapping_add(usize.from(*b))
+            total = total.wrapping_add(weight.wrapping_mul(pair.1 * pair.1))
+    elif mode == 6:
+        let map: HashMap[usize, usize] = HashMap.new()
+        let store = sync.Arc.new(sync.Mutex.new(map))
+        var handles: Vec[thread.JoinHandle[()]] = []
+        for i in 0..lanes:
+            let copy = store.clone()
+            handles.push(thread.spawn(move || transact(copy, n, i)).expect("worker"))
+        for worker in handles:
+            worker.join()
+        let result = store.try_unwrap().expect("joined").into_inner()
+        for pair in result.into_entries():
+            total += (pair.0 + 1) * pair.1 * pair.1
+    else:
+        var jobs: Vec[thread.JoinHandle[usize]] = []
+        for i in 0..lanes:
+            if mode == 5:
+                jobs.push(thread.spawn(move || numeric(n, i)).expect("worker"))
+            else:
+                jobs.push(thread.spawn(move || process(&f"shard-{i}", mode)).expect("worker"))
+        var index: usize = 0
+        for job in jobs:
+            index += 1
+            total = total.wrapping_add(index.wrapping_mul(job.join()))
+    return total
+
+fn main():
+    let args = env.args().expect("arguments")
+    let mode = args[1].parse_usize().expect("mode")
+    let lanes = args[2].parse_usize().expect("lanes")
+    let n = args[3].parse_usize().expect("size")
+    assert(mode <= 7 and lanes > 0 and lanes <= 64 and n >= 4 and n <= 10000000)
+    print(run(mode, lanes, n))

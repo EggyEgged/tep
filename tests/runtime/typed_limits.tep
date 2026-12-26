@@ -1,0 +1,17 @@
+import std.json
+
+fn main():
+    let body = "0,".repeat(99998)
+    let text = f"[{body}0]"
+    var values: Vec[u64] = json.decode(&text).expect("limit")
+    assert(values.len() == 99999)
+    assert(json.encode(&values).expect("output").as_str() == text.as_str())
+    values.push(0)
+    assert(json.encode(&values).unwrap_err().message.as_str() == "JSON nesting or node limit exceeded")
+    let too_many: Result[Vec[usize], json.Error] = json.decode(&f"[{body}0,0]")
+    assert(too_many.unwrap_err().message.as_str() == "JSON nesting or node limit exceeded")
+    let spaces = " ".repeat(4194301)
+    let edge: Vec[i32] = json.decode(&f"{spaces}[0]").expect("4 MiB")
+    assert(edge.len() == 1 and edge[0] == 0)
+    let large: Result[Vec[usize], json.Error] = json.decode(&f" {spaces}[0]")
+    assert(large.unwrap_err().message.as_str() == "input exceeds 4 MiB")

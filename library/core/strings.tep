@@ -4,13 +4,35 @@ fn split['a](text: &'a str, delimiter: &str) -> Vec[&'a str]:
 
 fn replace_text(text: &str, old: &str, new: &str) -> String:
     var result = String.new()
-    var first = true
-    for part in text.split(old):
-        if not first:
+    if old.is_empty():
+        # An empty delimiter matches before, between and after scalars.
+        result.push_str(new)
+        for scalar in text.chars():
+            result.push(scalar)
             result.push_str(new)
-        result.push_str(part)
-        first = false
-    return result
+        return result
+    # Consume non-overlapping matches without allocating a vector of parts.
+    var start: usize = 0
+    if old.len() == 1:
+        let byte = old.bytes()[0]
+        let bytes = text.bytes()
+        for i in 0..bytes.len():
+            if bytes[i] == byte:
+                result.push_str(text.get_range(start..i).expect("ASCII delimiter"))
+                result.push_str(new)
+                start = i + 1
+        result.push_str(text.get_range(start..text.len()).expect("valid suffix"))
+        return result
+    while true:
+        let rest = text.get_range(start..text.len()).expect("delimiter boundary")
+        match rest.split_once(old):
+            case Some(parts):
+                result.push_str(parts.0)
+                result.push_str(new)
+                start = text.len() - parts.1.len()
+            case None:
+                result.push_str(rest)
+                return result
 
 fn repeat(text: &str, count: usize) -> String:
     var out = String.new()
@@ -65,6 +87,19 @@ fn splitn['a](text: &'a str, limit: usize, delimiter: &str) -> Vec[&'a str]:
     if limit == 0:
         return result
     var start: usize = 0
+    if limit > 1 and delimiter.len() == 1:
+        # An ASCII byte can only match at a scalar boundary. There is no
+        # need to validate or construct a second view of the separator.
+        let sep = delimiter.bytes()[0]
+        let bytes = text.bytes()
+        for i in 0..bytes.len():
+            if bytes[i] == sep:
+                result.push(text.get_range(start..i).expect("ASCII separator"))
+                start = i + 1
+                if result.len() == limit - 1:
+                    break
+        result.push(text.get_range(start..text.len()).expect("valid suffix"))
+        return result
     var pos: usize = 0
     if limit > 1 and delimiter.len() <= text.len():
         let last = text.len() - delimiter.len()
@@ -78,7 +113,7 @@ fn splitn['a](text: &'a str, limit: usize, delimiter: &str) -> Vec[&'a str]:
             let end = pos + delimiter.len()
             match text.get_range(pos..end):
                 case Some(piece):
-                    if pattern.len() == 1 or piece == delimiter:
+                    if piece == delimiter:
                         result.push(text.get_range(start..pos).expect("valid delimiter boundary"))
                         start = end
                         if end > pos:

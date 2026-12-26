@@ -7,9 +7,9 @@ fn parse_u32(text: &str) -> Result[u32, ParseIntError]:
         if *byte < 48 or *byte > 57:
             return Err(ParseIntError.InvalidDigit)
         let digit = u32.from(*byte) - 48
-        if result > (u32.MAX - digit) / 10:
+        if result > u32.MAX / 10 or (result == u32.MAX / 10 and digit > u32.MAX % 10):
             return Err(ParseIntError.Overflow)
-        result = result * 10 + digit
+        result = result.wrapping_mul(10).wrapping_add(digit)
     return Ok(result)
 
 fn starts_with(text: &str, prefix: &str) -> bool:
@@ -34,8 +34,10 @@ fn contains(text: &str, needle: &str) -> bool:
 
 fn char_count(text: &str) -> usize:
     var n: usize = 0
-    for scalar in text.chars():
-        n += 1
+    # A valid UTF-8 view contains exactly one non-continuation per scalar.
+    for byte in text.bytes():
+        if *byte & 192 != 128:
+            n += 1
     return n
 
 fn find(text: &str, needle: &str) -> Option[usize]:
@@ -133,6 +135,9 @@ fn parse_radix(text: &str, base: u64) -> Result[u64, ParseIntError]:
         return Err(ParseIntError.InvalidDigit)
     if text.is_empty():
         return Err(ParseIntError.Empty)
+    # Test the boundary once per digit without a data-dependent division.
+    let cutoff = u64.MAX / base
+    let last = u64.MAX % base
     var value: u64 = 0
     for byte in text.bytes():
         let c = u64.from(*byte)
@@ -147,13 +152,25 @@ fn parse_radix(text: &str, base: u64) -> Result[u64, ParseIntError]:
             return Err(ParseIntError.InvalidDigit)
         if digit >= base:
             return Err(ParseIntError.InvalidDigit)
-        if value > (u64.MAX - digit) / base:
+        if value > cutoff or (value == cutoff and digit > last):
             return Err(ParseIntError.Overflow)
-        value = value * base + digit
+        value = value.wrapping_mul(base).wrapping_add(digit)
     return Ok(value)
 
 fn parse_u64(text: &str) -> Result[u64, ParseIntError]:
-    return text.parse_radix(10)
+    if text.is_empty():
+        return Err(ParseIntError.Empty)
+    # Even nineteen nines fit. Longer inputs (including leading zeroes)
+    # still check each digit in order so the first error is unchanged.
+    if text.len() > 19:
+        return text.parse_radix(10)
+    var value: u64 = 0
+    for byte in text.bytes():
+        let digit = (*byte).wrapping_sub(48)
+        if digit > 9:
+            return Err(ParseIntError.InvalidDigit)
+        value = value.wrapping_mul(10).wrapping_add(u64.from(digit))
+    return Ok(value)
 
 fn parse_i64(text: &str) -> Result[i64, ParseIntError]:
     let negative = text.starts_with("-")

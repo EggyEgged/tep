@@ -8,12 +8,19 @@ a Result error. Allocation failure in infallible container methods can panic.
 
 `json.parse(text: &str) -> Result[json.Value, json.Error]` accepts null,
 booleans, strings, finite decimal numbers, arrays and objects. The parser
-checks numeric grammar before f64 conversion. Valid Unicode surrogate pairs
+checks numeric grammar and verifies that the result fits in finite f64.
+Decimals without exponents and at most 308 bytes need no conversion to
+prove the range. Valid Unicode surrogate pairs
 are combined. Invalid escapes, unpaired surrogates, unescaped control bytes
 and trailing input fail. Error fields are message, line and column. Positions
 start at one, count Unicode scalars and advance lines on LF. Limits are 4 MiB
 of input, 100,000 nodes including member names, and depth 64 with root depth
 zero. The [formatter](../../examples/apps/jsonfmt) buffers input before parsing.
+
+Use `json.append_quoted(&mut out, text)` to append one quoted string
+to an existing `String`. It escapes control bytes as `\u00xx`, just like
+`json.string`. The 4 MiB output limit includes the existing prefix.
+On error discard the buffer. A partial value can already be present.
 
 A Value owns the original spelling and a preorder index with subtree ends
 and decoded strings. `get(key: &str)`, `at(index: usize)` return optional raw JSON slices, while
@@ -25,6 +32,13 @@ names, and decoded string views. Type predicates include `is_null`, `is_bool`,
 wins on lookup. All duplicate members and their order survive formatting.
 `format(pretty: bool) -> String` produces compact or two-space indented JSON
 while preserving scalar spellings, including number precision.
+
+When the formatted text is the only result needed, use
+`json.reformat(text: &str, pretty: bool) -> Result[String, json.Error]`.
+It validates the same grammar and limits, then returns the equivalent of
+`json.parse(text)?.format(pretty)`. It borrows the input, edits whitespace
+while scanning and allocates the output without a node index. The caller
+receives no partial output on error.
 
 Builders include `json.null()`, `json.boolean(value)`, `json.int(value)`,
 `json.number(value)`, `json.string(text)`, `json.escape_string(text)`,
@@ -92,9 +106,19 @@ Use `match` for untrusted input. Syntax errors retain line and column.
 Schema errors use line and column 1 relative to the decoded subtree, with
 member and index context in the message. `json.invalid(message)` creates
 a schema error and `json.context(key, error)` adds context. The existing
-JSON document bounds apply. This implementation builds owned subtrees,
-so repeated nesting can copy data and the limits do not bound peak heap
-usage. Use the streaming writer below to avoid building an entire output tree.
+JSON document bounds apply. Integer scalars and flat vectors of integers
+have direct paths. If conversion fails, decoding returns to the complete
+parser, so a later syntax error still takes priority over a schema error.
+Ordinary custom serializers and deserializers keep their existing methods.
+The optional `Serialize.compact_json` and `Serialize.append_json_integer`
+hooks must reproduce `serialize` exactly. The latter may decline untouched,
+or append a valid integer of at most 20 bytes. The optional
+`Deserialize.try_decode_json` hook must be free of side effects and must
+decline any input it cannot validate completely. It may be called for
+individual tokens before their containing array is validated.
+General decoding builds owned subtrees, so repeated nesting can copy data
+and the limits do not bound peak heap usage. Use the streaming writer
+below to avoid building an entire output tree.
 Arbitrary map codecs remain open.
 
 ## Streaming output with std.codec
@@ -160,7 +184,7 @@ fn main():
 
 The [streaming fixture](../../tests/runtime/stream_codec.tep) implements
 a record producer, a second encoder that counts events and a byte-limited
-sink. Streaming parsing and automatic derives for the event protocol
+sink. Chunked JSON parsing and automatic derives for the event protocol
 remain open.
 
 ## std.csv
@@ -173,4 +197,32 @@ widths produce errors. Empty input gives no rows. There is no automatic header
 conversion. `csv.write(rows: &Vec[Vec[String]]) -> String` quotes every field
 and uses CRLF endings. Supply rectangular, nonzero-width rows for round trips.
 Parsing and writing require linear time and space in input or output length.
-See [csvstats](../../examples/apps/csvstats) for column summaries and tests.
+
+For a summary or transformation, implement `csv.Visitor` and call
+`csv.visit(text, &mut visitor)`. A successful call returns the number of
+records. Each `field(&mut self, column: usize, text: &str)` receives a
+zero-based column index and a decoded slice valid only during that call.
+The optional `start_row(&mut self, width: usize)` receives a capacity hint
+before each record. Zero means no hint. Fields arrive in source order,
+including fields in a row that later fails validation. Discard partial
+results on error. [csvstats](../../examples/apps/csvstats) shows how to
+retain a single accumulator per column.
+
+For chunks that are individually valid UTF-8, create `csv.Decoder.new()`,
+call `decoder.feed(chunk, &mut visitor)?` for each chunk, then call
+`decoder.finish(&mut visitor)` to validate the final record and get the
+row count. A quoted newline, CRLF, or doubled quote may cross chunk
+boundaries. Reuse the same visitor throughout. The decoder stages only
+unfinished records and uses scratch space for doubled quotes. After an
+error, discard both decoder and partial result. An unclosed quoted field
+can extend to EOF, so bound the input when processing untrusted data.
+See the [chunk tests](../../tests/runtime/borrowed_codecs.tep) for examples.
+
+## Borrowed words
+
+`io.Words.new(text)` produces an iterator of borrowed slices matching
+`text.split_whitespace()` with ASCII separators. After exhausting the
+iterator, `line_count()` reports the number of lines using the same LF,
+CRLF and final-line rules as `text.lines()`. The
+[word frequency example](../../examples/apps/wordfreq) combines this with
+ASCII-folded map lookup to avoid allocating a key for each occurrence.

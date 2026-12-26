@@ -1,0 +1,45 @@
+--- a/compiler/tep_compiler/src/check/closure.rs
++++ b/compiler/tep_compiler/src/check/closure.rs
+@@ -226,22 +226,6 @@
+         expr: &Expr,
+         expected: Option<&Ty>,
+         span: Span,
+-    ) -> DResult<Local> {
+-        self.closure_with_capture_policy(moved, params, expr, expected, span, false)
+-    }
+-
+-    // A stateless parallel callback can keep its symbol in the closure
+-    // type across a trampoline. Its empty field tuple occupies no storage,
+-    // so InvokeEnv calls the symbol directly with just the original inputs.
+-    // Ordinary stateless closures still coerce to function pointers.
+-    pub(super) fn closure_with_capture_policy(
+-        &mut self,
+-        moved: bool,
+-        params: &[Name],
+-        expr: &Expr,
+-        expected: Option<&Ty>,
+-        span: Span,
+-        keep_symbol: bool,
+     ) -> DResult<Local> {
+         let mut free = vec![];
+         let mut bound = params.iter().map(|p| p.kind.clone()).collect();
+@@ -330,7 +314,7 @@
+         }
+         self.lifted.push((sig, body));
+         let signature = Ty::Fn(inputs, Box::new(output));
+-        if free.is_empty() && !keep_symbol {
++        if free.is_empty() {
+             return Ok(self.value(signature, Rvalue::Function(symbol), span));
+         }
+         let mut values = vec![];
+--- a/compiler/tep_compiler/src/check/parallel.rs
++++ b/compiler/tep_compiler/src/check/parallel.rs
+@@ -492,7 +492,7 @@
+     ) -> DResult<Local> {
+         let signature = Ty::Fn(inputs, Box::new(result));
+         let id = if let ExprKind::Closure(m, params, body) = &e.kind {
+-            self.closure_with_capture_policy(*m, params, body, Some(&signature), e.span, true)?
++            self.closure(*m, params, body, Some(&signature), e.span)?
+         } else {
+             self.expr(e, None)?
+         };

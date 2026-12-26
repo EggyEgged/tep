@@ -102,12 +102,22 @@ impl Emitter<'_> {
             AsyncOp::AsyncTcpWriteAll => {
                 let fd = self.load(body, args[0]);
                 let (dp, dn) = self.aio_view_pair(body, args[1]);
-                self.declare(format!(
-                    "void @tep_rt_async_tcp_write_all_new(i64, ptr, {word}, {word}, ptr)"
-                ));
-                self.line(format!(
-                    "  call void @tep_rt_async_tcp_write_all_new(i64 {fd}, ptr {dp}, {word} {dn}, {word} {err_off}, ptr {slot})"
-                ));
+                if let Some(&second) = args.get(2) {
+                    let (sp, sn) = self.aio_view_pair(body, second);
+                    self.declare(format!(
+                        "void @tep_rt_async_tcp_write_pair_new(i64, ptr, {word}, ptr, {word}, {word}, ptr)"
+                    ));
+                    self.line(format!(
+                        "  call void @tep_rt_async_tcp_write_pair_new(i64 {fd}, ptr {dp}, {word} {dn}, ptr {sp}, {word} {sn}, {word} {err_off}, ptr {slot})"
+                    ));
+                } else {
+                    self.declare(format!(
+                        "void @tep_rt_async_tcp_write_all_new(i64, ptr, {word}, {word}, ptr)"
+                    ));
+                    self.line(format!(
+                        "  call void @tep_rt_async_tcp_write_all_new(i64 {fd}, ptr {dp}, {word} {dn}, {word} {err_off}, ptr {slot})"
+                    ));
+                }
                 Ok(self.aio_finish_fut(&slot))
             }
             AsyncOp::AsyncTcpReadHeaders => {

@@ -1,0 +1,44 @@
+import package.api
+import package.sqlite
+import std.env
+
+fn make(i: usize, extra: &str) -> sqlite.Task:
+    var due: Option[String] = None
+    if i % 2 == 0:
+        due = Some(String.from("2026-12-29"))
+    return sqlite.Task(
+        id=i.truncate_i64(),
+        title=f"task {i}",
+        description=String.from(extra),
+        status=String.from("open"),
+        priority=String.from("medium"),
+        due_date=due,
+        created_at=String.from("2026-12-26T00:00:00Z"),
+        updated_at=String.from("2026-12-26T00:00:00Z"),
+    )
+
+fn main():
+    let args = env.args().expect("args")
+    let n = args[1].parse_usize().expect("size")
+    var total: usize = 0
+    if n == 0:
+        for i in 2..args.len():
+            let task = make(i, &args[i])
+            let text = api.task_to_json(&task).expect("one")
+            print(text)
+            print(api.tasks_to_json(&[task]).expect("array"))
+        let too_big = make(1, &"a".repeat(4194304))
+        print(api.task_to_json(&too_big).unwrap_err().message)
+        var tasks: Vec[sqlite.Task] = Vec.with_capacity(5883)
+        print(api.tasks_to_json(&tasks).expect("empty"))
+        for i in 0..5882:
+            tasks.push(make(i, "boundary"))
+        print(api.tasks_to_json(&tasks).expect("array boundary"))
+        tasks.push(make(5882, "over"))
+        print(api.tasks_to_json(&tasks).unwrap_err().message)
+        return
+    let task = make(7, "separate the cost of encoding")
+    for i in 0..n:
+        let text = api.task_to_json(&task).expect("one")
+        total += text.len() + usize.from(text.bytes()[i % text.len()])
+    print(total)

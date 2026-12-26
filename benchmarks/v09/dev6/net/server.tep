@@ -1,0 +1,68 @@
+# All three servers bind IPv4 loopback on an ephemeral port.
+import std.env
+import std.fs
+import std.http
+import std.net
+import std.task
+
+const MAX_CLIENTS: usize = 1024
+
+fn route(req: http.Request, asset: &[u8]) -> http.Response:
+    if req.method.as_str() == "GET":
+        if req.path.as_str() == "/":
+            return http.Response.ok("hello\n")
+        if req.path.as_str() == "/asset":
+            var copy: Vec[u8] = Vec.with_capacity(asset.len())
+            copy.extend_from_slice(asset)
+            return http.Response.bytes(200, "application/octet-stream", copy)
+    return http.Response.text(404, "missing\n")
+
+async fn serve_http(asset: Vec[u8]):
+    let limits = http.Limits.default().with_timeout(10000)
+    let server = (await http.AsyncServer.with_limits("127.0.0.1", 0, limits, MAX_CLIENTS)).expect("bind")
+    print(server.local_port().expect("port"))
+    let stop = task.CancellationToken.new()
+    (await server.serve(stop, move |req| route(req, &asset))).expect("serve")
+
+async fn echo(conn: net.AsyncTcpStream, available: task.AsyncSender[()]):
+    var stream = conn
+    while true:
+        let data = match await stream.read(8192):
+            case Ok(buf):
+                buf
+            case Err(_):
+                break
+        if data.is_empty() or (await stream.write_all(&data)).is_err():
+            break
+    drop(stream)
+    available.try_send(()).expect("release slot")
+
+async fn serve_tcp():
+    let listener = (await net.AsyncTcpListener.bind("127.0.0.1", 0)).expect("bind")
+    let (tx, rx): (task.AsyncSender[()], task.AsyncReceiver[()]) = task.bounded(MAX_CLIENTS)
+    for _ in 0..MAX_CLIENTS:
+        tx.try_send(()).expect("slot")
+    print(listener.local_port().expect("port"))
+    while true:
+        (await rx.recv()).expect("acquire")
+        let stream = (await listener.accept()).expect("accept")
+        stream.set_nodelay(true).expect("nodelay")
+        let _connection = task.spawn(echo(stream, tx.clone()))
+
+async fn serve_udp():
+    var socket = (await net.AsyncUdpSocket.bind("127.0.0.1", 0)).expect("bind")
+    print(socket.local_port().expect("port"))
+    while true:
+        let (data, ip, port) = (await socket.recv_from(8192)).expect("receive")
+        (await socket.send_to(&data, ip.as_str(), port)).expect("reply")
+
+fn main():
+    let args = env.args().expect("args")
+    let runtime = task.Runtime.current_thread()
+    if args[1].as_str() == "tcp":
+        runtime.block_on(serve_tcp())
+    elif args[1].as_str() == "udp":
+        runtime.block_on(serve_udp())
+    else:
+        runtime.block_on(serve_http(fs.read_bytes(args[2].as_str()).expect("asset")))
+    runtime.shutdown()

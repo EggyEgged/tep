@@ -119,6 +119,9 @@ pub struct World {
 
     pub defs: BTreeMap<String, Definition>,
     pub methods: BTreeMap<String, Ty>,
+    /// Populated only by specialization of compiler-supplied Vec methods.
+    #[serde(skip)]
+    pub integer_vectors: BTreeMap<String, (&'static str, crate::types::Int)>,
     pub(crate) builtin_methods: std::collections::BTreeSet<String>,
     data_ready: bool,
     pub(crate) signatures_ready: bool,
@@ -158,6 +161,7 @@ impl World {
 
                 defs: BTreeMap::new(),
                 methods: BTreeMap::new(),
+                integer_vectors: BTreeMap::new(),
                 builtin_methods: Default::default(),
                 data_ready: false,
                 signatures_ready: false,

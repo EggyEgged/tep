@@ -1,0 +1,156 @@
+{
+  "host": "Linux-7.3.10-artix1-1-x86_64-with-glibc2.44",
+  "compiler": {
+    "version": "tep 0.9.0-dev.6\nedition 1\nhost x86_64-pc-linux-gnu\nbackend clang version 23.1.7",
+    "sha256": "338da52d04ab18c87712ab5b099ad4ac5de59ab30d2de37b51b8bef9dcc571a4"
+  },
+  "product_sources_sha256": "e2f296caddf73e5efd25002a79088e8bb042f0346b8f3e991254d10892b19392",
+  "snapshot_manifest_sha256": "880458e347d0055167562e8d986ac5ad202c7cc7c4a987da9ab6cc5fddd218f2",
+  "debug": {
+    "passed": 299,
+    "failed": 0,
+    "ignored": 0
+  },
+  "release": {
+    "passed": 299,
+    "failed": 0,
+    "ignored": 0
+  },
+  "first_pass_exit_codes": {
+    "fmt": 0,
+    "pytests": 0,
+    "pyharness": 0,
+    "pytests2": 0,
+    "decimals": 0,
+    "text": 0,
+    "targets": 0,
+    "differential": 0,
+    "equivalence": 0,
+    "edits": 0,
+    "release_objects": 0,
+    "utf8": 0,
+    "text_differential": 0,
+    "spans": 0,
+    "appcheck": 0,
+    "numcheck": 0,
+    "heapcheck": 0,
+    "kernels": 0,
+    "modes": 0,
+    "concurrency": 0,
+    "sanitize": 0,
+    "kernel": 0,
+    "apps_sanitize": 0,
+    "boards": 0,
+    "aarch64-unknown-linux-gnu": 0,
+    "templates": 0,
+    "freestanding": 0,
+    "debug": 0,
+    "book": 0,
+    "clippy": 0,
+    "ecosystem": 0,
+    "editor": 0,
+    "playground": 0,
+    "playground_node": 0,
+    "browser": 0,
+    "i686-unknown-linux-gnu": 0,
+    "apps_release": 0,
+    "windows": 0,
+    "release": 0,
+    "riscv64-unknown-linux-gnu": 0,
+    "apps": 0,
+    "apple": 0,
+    "ffi": 0,
+    "net_headers": 0,
+    "wine": 0,
+    "armv7": 0
+  },
+  "followup": {
+    "editor-host": [
+      "Verified tep activation, definition, formatting and live diagnostics.",
+      "Exit code:   0"
+    ],
+    "dashboard": "Offline dashboard navigation, comparisons and mobile width passed\n",
+    "models": "32 join paths, 60 pending transitions, 90 registry orders\nchannel states 4792\nhandle states 15\n",
+    "scoring": "....\n----------------------------------------------------------------------\nRan 4 tests in 0.002s\n\nOK\n",
+    "wine": [
+      "tep 0.9.0-dev.6",
+      "42",
+      "Installed 0.9.0-dev.6 (0.9.0-dev.6) in C:\\tep-dev",
+      "0.9.0-dev.6 (default) \u00b7 0.9.0-dev.6",
+      "Hello, world!"
+    ]
+  },
+  "targets": [
+    "x86_64-pc-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "i686-unknown-linux-gnu",
+    "riscv64-unknown-linux-gnu",
+    "armv7-unknown-linux-gnueabihf",
+    "x86_64-pc-windows-gnu",
+    "aarch64-pc-windows-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "wasm32-unknown-unknown",
+    "wasm32-wasip1",
+    "x86_64-unknown-none-elf",
+    "thumbv7m-none-eabi",
+    "aarch64-unknown-none",
+    "riscv64imac-unknown-none-elf"
+  ],
+  "native": "Linux x86-64. WASI and browser modules ran in local engines.",
+  "emulated": [
+    "QEMU aarch64, armv7, i686 and riscv64 Linux",
+    "QEMU kernel and board harnesses",
+    "Windows x64 driver smoke in Wine"
+  ],
+  "cross_builds": {
+    "Windows x64": "GNU linker option warnings. Native operation unverified.",
+    "macOS arm64": "SDK discovery warning. Cross-linked only."
+  },
+  "cli_and_numbers": {
+    "calc": 79,
+    "csvstats": 149,
+    "jsonfmt": 328,
+    "numbers": 19,
+    "numeric_inputs": 1110,
+    "wordfreq": 79
+  },
+  "formatting": {
+    "integer_formats": 44008,
+    "float_formats": 67202,
+    "fields": 40154
+  },
+  "differential_programs": 63,
+  "sanitizer": [
+    "checked tests/runtime/custom_json.tep",
+    "checked tests/runtime/dev5_collections.tep",
+    "checked forced allocation failure",
+    "checked rehash allocation failure 2",
+    "checked hosted files, streams, paths, arguments and clocks",
+    "checked pool storage, alignment and destruction",
+    "header boundaries OK",
+    "9528 integer-sort cases passed",
+    "427809 UTF-8 checks passed",
+    "427809 UTF-8 checks passed"
+  ],
+  "kernel_sanitizer": "2580 total checks passed with ASan, leak checks and C UBSan",
+  "concurrency": "37 programs passed (dev, release, LLVM verification, ASan/UBSan, TSan), 3 link checks passed",
+  "matrix_oracles": {
+    "portable-compute-dev5": 3564,
+    "portable-library-dev5": 3348,
+    "portable-systems-dev5": 2376,
+    "native-compute-dev5": 3564,
+    "native-library-dev5": 3348,
+    "native-systems-dev5": 2376,
+    "portable-compute-tep": 396,
+    "portable-library-tep": 372,
+    "portable-systems-tep": 264,
+    "native-compute-tep": 396,
+    "native-library-tep": 372,
+    "native-systems-tep": 264
+  },
+  "interrupted_after_completed": 30,
+  "validation_note": "The shell was interrupted after 30 successful checks. The remaining 16 commands were restarted in full."
+}

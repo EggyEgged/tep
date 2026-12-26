@@ -1,6 +1,6 @@
 # tep implementation status
 
-**2026-12-25 UTC · 0.9.0-dev.3 · edition 1 · native execution**
+**2026-12-26 UTC · 0.9.0-dev.6 · edition 1 · concurrency and networking**
 
 This is a development checkpoint — **not** a stable release. The language,
 bundled interfaces, and private ABI can still change, and no independent
@@ -14,7 +14,87 @@ longer-term designs. Commit `eb84842` is the 0.3.0-dev.2 baseline,
 
 ## 0.9 performance checkpoint
 
-The workspace reports `0.9.0-dev.3`. The starting dev.2 working tree
+### 0.9.0-dev.6 · Concurrency, parallel execution and networking
+
+[Results](docs/performance/DEV6.md) · [Offline dashboard](benchmarks/v09/reports/linux-x64-dev6/index.html) · [Applications](benchmarks/v09/reports/linux-x64-dev6/SUPPLEMENT.md) · [Regression ledger](benchmarks/v09/reports/linux-x64-dev6/REGRESSIONS.md) · [Reproduction](benchmarks/v09/dev6/README.md)
+
+* The primary Linux x86-64 run compared ten implementations across the
+  same 86 kernels, three sizes and two profiles. Against the frozen
+  dev.5 working tree, 47 comparisons were faster, 469 were unresolved
+  and none was demonstrably slower. Peak live heap fell in 78 and tied
+  in 438. [Memory](docs/performance/MEMORY.md) includes retention after
+  teardown and the extended application measurements.
+* Against the best of GCC, Clang and Rust, 62 timings were faster, 311
+  slower and 143 unresolved. Of the 62, 51 used equal or less live heap.
+  Strictly lower live heap occurred in 24 rows overall. Zero rows won
+  strictly on time, live heap and RSS together. The report separates
+  primary wins from the subset confirmed on a fresh relink.
+* [Async execution](docs/performance/ASYNC6.md) embeds eligible scalar
+  futures and reduces task and cancellation storage.
+  [Parallel execution](docs/performance/CONCURRENCY.md) specializes
+  stateless callbacks and integer sorting and fixes a partition overrun.
+  [Networking](docs/performance/NETWORKING.md) indexes readiness by
+  generation, scans HTTP incrementally and combines short writes.
+  Streamed line scanning and direct task serialization improved file
+  search and the single-client SQLite service. Worker-pool retries,
+  contention, retained socket memory and tail behavior remain open.
+* All 46 [validation steps](benchmarks/v09/results/linux-x64-dev6/validation.json)
+  succeeded, including 299 workspace tests in each profile, 15 applications,
+  37 concurrency programs and object generation for 17 targets. Native
+  testing and installation cover Linux x86-64. Windows x64 had a Wine
+  smoke test. macOS arm64 was cross-linked only. QEMU, Wasm and archive
+  checks provide separate evidence. See the [dev.7 and dev.8 plan](docs/performance/OPTIMIZATION_PLAN.md#090-dev7--binary-size-and-deployment).
+
+### 0.9.0-dev.5 · Algorithms and standard library
+
+[Results](docs/performance/DEV5.md) · [Implementation and rejected experiments](docs/performance/ALGORITHMS.md) · [Dashboard](benchmarks/v09/reports/linux-x64-dev5/index.html) · [Adverse results](benchmarks/v09/reports/linux-x64-dev5/REGRESSIONS.md) · [Reproduction](benchmarks/v09/dev5/README.md)
+
+The dev.4 reference includes the uncommitted source overlay, its existing
+debug and release binaries and the previous distributions. The nine-way
+study keeps all 516 kernel comparisons. Larger application inputs, cache
+lifetime and sort distributions are separate experiments. Dev.5 won
+92 time comparisons against dev.4, lost seven and left 417 unresolved.
+It won 59 against the fastest C or Rust control. Two met the additional
+heap and bounded RSS test. None met all three strict conditions.
+
+- Added specialized integer sorting, borrowed hash queries, bulk heap
+  insertion and faster proven vacant-slot construction.
+- Bounded interpolation, shared UTF-8 validation and checked numeric
+  conversion avoid repeated heap traffic or decoding.
+- CSV callbacks, incremental records, tree-free JSON formatting, direct
+  typed integer arrays and borrowed words serve the example packages.
+  csvstats still buffers the input file. JSON formatting needs a full input.
+- The [validation record](benchmarks/v09/results/linux-x64-dev5/validation.json)
+  distinguishes native, cross-compiled and emulated tests. Windows and
+  macOS native distribution testing remains open.
+
+### 0.9.0-dev.4 · Runtime and memory
+
+[Results](docs/performance/DEV4.md) · [Memory](docs/performance/MEMORY.md) · [Interactive dashboard](benchmarks/v09/reports/linux-x64-dev4/index.html) · [Regressions](benchmarks/v09/reports/linux-x64-dev4/REGRESSIONS.md) · [Reproduction](benchmarks/v09/dev4/README.md)
+
+At that checkpoint the workspace reported `0.9.0-dev.4`. The dev.3 source, binaries,
+runtime and libraries were preserved before editing at `2e1633d`.
+
+- A direct cooperative yield uses the parent resume state. At 512 yields
+  portable time fell from 195.03 to 13.56 µs and allocation requests
+  from 517 to three. Tasks share storage with wakers and ordinary results.
+- CSV, JSON, HTTP, replacement, number conversion, binary heaps and
+  ordered maps changed. CSV and JSON builders can retain different spare
+  capacity. Public layouts and ownership rules are unchanged.
+- Across 516 Linux x86-64 comparisons, time improved in 78, regressed
+  in 17 and remained unresolved in 421 against dev.3. Peak live requested
+  bytes fell in 48. Dev.4 beat all C and Rust controls on time in 33,
+  on live heap in 12 and on time, live heap and RSS together in zero.
+- Both workspace profiles passed 293 tests each. All 17 targets passed
+  object checks. Windows and macOS drivers were cross-built on Linux.
+  Windows had additional Wine checks. Native validation on both remains open.
+- A private edit took 38.14 ms against a 30 ms goal. Streaming applications,
+  scheduler fairness and placement-sensitive collection code remain on
+  the [roadmap](docs/performance/OPTIMIZATION_PLAN.md).
+
+### 0.9.0-dev.3 · Native execution
+
+At this checkpoint the starting dev.2 working tree
 and driver were preserved before editing. The Rust compiler, LLVM
 backend, ownership model, edition and library layers remain in place.
 

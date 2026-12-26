@@ -1,0 +1,53 @@
+import std.task
+import std.thread
+import std.sync
+
+async fn immediate(value: usize) -> usize:
+    return value + 1
+
+async fn delayed(value: usize) -> usize:
+    await task.yield_now()
+    return value + 2
+
+async fn captured(value: sync.Arc[String]) -> sync.Arc[String]:
+    await task.yield_now()
+    return value
+
+async fn loops() -> usize:
+    var total: usize = 0
+    for i in 0..128:
+        total += await immediate(i)
+        total += await delayed(i)
+    return total
+
+async fn stopped(value: sync.Arc[String]):
+    let _ = await delayed(8)
+    print(*value)
+    panic("cancelled subframe resumed")
+
+async fn exercise():
+    assert(await loops() == 128 * 130)
+    let marker = sync.Arc.new(String.from("kept"))
+    let original = await captured(marker.clone())
+    let stored = delayed(41)
+    assert(await stored == 43)
+    let handle = task.spawn(stopped(marker.clone()))
+    await task.yield_now()
+    handle.cancel()
+    await task.yield_now()
+    assert(handle.is_finished())
+    assert(marker.strong_count() == 2)
+    assert((*original).as_str() == "kept")
+
+async fn check_progress():
+    let sleeper = task.spawn(task.sleep_ms(1))
+    await task.yield_now()
+    thread.sleep_ms(8)
+    # A continuously self-waking root must not starve a parked task's timer.
+    for _ in 0..256:
+        await task.yield_now()
+    assert(sleeper.is_finished())
+
+fn main():
+    task.block_on(exercise())
+    task.block_on(check_progress())

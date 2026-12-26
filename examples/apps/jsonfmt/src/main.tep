@@ -22,12 +22,12 @@ fn main() -> i32:
             eprint(e)
             return 1
         case Ok(text):
-            match json.parse(&text):
+            match json.reformat(&text, not compact):
                 case Err(e):
                     eprint(f"{e.line}:{e.column}: {e.message}")
                     return 1
                 case Ok(data):
-                    print(data.format(not compact))
+                    print(data)
                     return 0
 
 test "strict grammar and surrogate pairs":

@@ -133,8 +133,8 @@ fn unsupported(browser: bool, op: &Builtin, body: &Body, args: &[Local]) -> Opti
         Host(
             "listen" | "connect" | "connect_timeout" | "udp" | "shutdown" | "shutdown_how"
             | "accept" | "port" | "local_addr" | "peer_addr" | "timeout" | "read_timeout"
-            | "write_timeout" | "nodelay" | "net_now_ms" | "send" | "send_to" | "receive"
-            | "datagram" | "datagram_from" | "headers" | "headers_timeout",
+            | "write_timeout" | "nodelay" | "net_now_ms" | "send" | "send_pair" | "send_to"
+            | "receive" | "datagram" | "datagram_from" | "headers" | "headers_timeout",
         ) => "network sockets",
         Host(symbol) if browser => symbol,
         Host(

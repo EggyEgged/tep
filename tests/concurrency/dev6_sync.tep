@@ -1,0 +1,67 @@
+import std.par
+import std.sync
+
+fn increment(part: &mut [usize]):
+    for i in 0..part.len():
+        part[i] += 1
+
+fn pipelines(pool: &par.ParPool, n: usize):
+    var input: Vec[usize] = Vec.with_capacity(n)
+    for i in 0..n:
+        input.push(i)
+    let output = pool.install(|| input.par_iter().map(|x| *x + 1).collect())
+    assert(output.len() == n)
+    let count = pool.install(|| input.par_iter().count())
+    assert(count == n)
+    let sum = pool.install(|| input.par_iter().map(|x| *x).sum())
+    assert(sum + n == n * (n + 1) / 2)
+    pool.install(|| par.chunks_mut(&mut input, 1, |part| increment(part)))
+    for i in 0..n:
+        assert(input[i] == i + 1)
+        assert(output[i] == i + 1)
+
+fn integer_sort():
+    var a: Vec[u8] = [255, 0, 1, 255]
+    var b: Vec[i16] = [-10, 2, -27, 8]
+    var c: Vec[u32] = [9000, 9, 9100, 3]
+    var d: Vec[i64] = [-3000000, 9, 99, -9000000]
+    par.sort(&mut a)
+    par.sort(&mut b)
+    par.sort(&mut c)
+    par.sort(&mut d)
+    assert(a[0] == 0 and a[3] == 255)
+    assert(b[0] == -27 and b[3] == 8)
+    assert(c[0] == 3 and c[3] == 9100)
+    assert(d[0] == -9000000 and d[3] == 99)
+    par.sort_by(&mut c, |x, y| *x > *y)
+    assert(c[0] == 9100 and c[3] == 3)
+
+fn atomic(old: usize, order: sync.Ordering):
+    let counter = sync.Arc.new(sync.AtomicUsize.new(old))
+    let copy = counter.clone()
+    assert((*counter).fetch_add(9, order) == old)
+    assert((*copy).fetch_min(8, order) == old + 9)
+    assert((*counter).fetch_max(10, order) == 8)
+    assert((*counter).load(sync.Ordering.SeqCst) == 10)
+
+fn main():
+    atomic(1, sync.Ordering.Relaxed)
+    atomic(2, sync.Ordering.Acquire)
+    atomic(3, sync.Ordering.Release)
+    atomic(4, sync.Ordering.AcqRel)
+    atomic(5, sync.Ordering.SeqCst)
+    integer_sort()
+    let pool = par.ParPool.new(4).expect("pool")
+    for n in 0..50:
+        pipelines(&pool, n)
+    pipelines(&pool, 2003)
+    pool.shutdown()
+
+    let table: sync.ConcurrentMap[usize, usize] = sync.ConcurrentMap.new()
+    for i in 0..256:
+        assert(table.insert(i, i).is_none())
+        assert(table.insert(i, i + 1).expect("replace") == i)
+    for i in 0..256:
+        assert(table.remove(&i).expect("remove") == i + 1)
+    assert(table.is_empty())
+    print("ok")

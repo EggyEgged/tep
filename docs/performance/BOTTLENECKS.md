@@ -1,5 +1,15 @@
 # Where the time goes
 
+Use [dev.5](DEV5.md) for the latest comparisons and the
+[opportunity inventory](../../benchmarks/v09/reports/linux-x64-dev5/REGRESSIONS.md#competitive-gaps-by-kernel)
+for every kernel. The [algorithm ledger](ALGORITHMS.md) explains why the
+old short-float estimate no longer describes the dev.4 baseline and which
+parts of the formatted-string, collection and application costs remain.
+
+The historical measurements below remain available for comparison.
+See the [dev.4 follow-up](DEV4.md) and [memory study](MEMORY.md)
+for the newer async, parsing and collection measurements.
+
 [Measurements](RESULTS.md) · [Experiments and risks](OPTIMIZATION_PLAN.md)
 
 The measurements below are portable base-size medians unless a profile

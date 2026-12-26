@@ -10,6 +10,91 @@ Use stable Rust with Cargo, rustfmt and Clippy. The initial host is x86-64 Linux
 Clang/LLVM 23 and a system C toolchain. Use `cargo test --workspace --locked` as the
 workspace test command. Keep new code formatted and add a regression test for each fix.
 
+## 0.9.0-dev.6 · suspension, sharing and I/O
+
+The native emitter describes storage at each suspension in
+[`async_sm.rs`](compiler/tep_llvm/src/emit/async_sm.rs). A locally proven
+child may share the pinned lifetime of the parent's frame. A general
+escaping child keeps its own allocation and drop path. A poll can still
+return Pending. Eliding storage never makes a yield ready on its first
+poll. The [executor](runtime/async.inc) holds a reference while queued or
+polling. The unique consuming join uses a waker exchange and rechecks
+the terminal state. [The async notes](docs/performance/ASYNC6.md) cover
+publication, cancellation, event identity and progress.
+
+Native atomic lowering preserves the requested ordering and runtime
+fallback. The 64-bit shared-owner projection depends on a checked C layout.
+Literal stateless parallel callbacks keep their lifted symbol inside
+an empty closure environment. This preserves a direct call target without
+adding captured fields. Function-pointer arguments still dispatch at run
+time. The parallel emitter clamps the count of rounded default partitions before
+forming any pointer. Worker-local execution reduces queue traffic without
+changing the index of an output or the order of reduction. Integer order
+on identical primitive keys permits an in-place sort. Custom comparators
+retain stable merging. See [synchronization and worker invariants](docs/performance/CONCURRENCY.md).
+
+The hosted ABI now exposes private primitives for locating a newline and
+writing two byte spans. Reads use the initialized portion of a buffer and
+decode a complete line before the next refill. A split line uses owned
+scratch storage. The HTTP sender advances by the accepted byte count
+before retrying. The [network study](docs/performance/NETWORKING.md)
+covers partial progress, limits and platform fallbacks. The SQLite example
+keeps transaction handling separate from serialization.
+
+Run the [validation and performance protocol](benchmarks/v09/dev6/README.md)
+against independent source roots. The compiler driver embeds runtime and
+library inputs. Rebuild it before any cross-version comparison.
+
+## 0.9.0-dev.5 · proofs for library operations
+
+The checked program records which concrete instances originated in the
+built-in integer vector methods. The backend uses this provenance to
+select signed or unsigned 8-, 16-, 32- or 64-bit entry points in
+`runtime/sort.inc`. Custom comparators, observable user values and wide
+integers take the original path. Hosted native code and the interpreter
+retain distinct implementations with shared behavior tests.
+
+`compiler/tep_llvm/src/emit/format.rs` examines uses of an interpolation
+owner in one basic block. It accepts a fixed upper bound and a restricted
+set of header uses. Observing capacity, changing the owner or returning it
+requires normal heap storage. The view still follows checked MIR lifetimes.
+Only the proven owners omit destruction. Entry-block scratch payload has a
+256-byte budget per function before LLVM inlining.
+
+`ranges.rs` verifies bulk reserve/copy and vacant-fill patterns before
+lowering. In a reserved scalar copy, capacity minus length bounds both the
+byte offset and the updated length. The slow path retains checked growth.
+UTF-8 ownership conversion and hosted input share the block validator.
+The release Linux backend recognizes the private prelude find function
+and its full signature. The runtime returns an index or the word maximum.
+Ordinary unrecognized code retains the original checked operations.
+
+Keep compiler, embedded library and hosted runtime revisions together.
+See [algorithm choices](docs/performance/ALGORITHMS.md), [reproduction](benchmarks/v09/dev5/README.md)
+and [API examples](docs/systems/structured.md).
+
+## 0.9.0-dev.4 task storage and owned buffers
+
+The checked MIR recognizer in `compiler/tep_llvm/src/emit/async_sm.rs`
+accepts the intrinsic and an exact forwarding body. The future must
+flow directly into its unit await. The resume state records suspension,
+so no child object needs to escape to the allocator. All other waits
+poll the existing pinned local. The moved local's ordinary drop flag
+is clear, and the suspension state selects its destructor on cancellation.
+Keep the compiler and hosted runtime together when distributing a release.
+
+The embedded waker is the first field of its owner. A poll borrows it,
+and a stored waker retains the owner. Queue writers serialize under the
+existing mutex. The atomic length is a scheduling budget, never permission
+to read an unprotected queue node. Cancellation links remain protected by
+the parent lock until detachment. The canceller retains the detached
+children before using their sibling links as work storage.
+
+For allocation, object lifetimes, numeric proofs and the limits of
+measurement see [memory accounting](docs/performance/MEMORY.md).
+The [comparison protocol](benchmarks/v09/dev4/README.md) includes
+the regression and allocation tests.
+
 ## 0.9.0-dev.3 native code
 
 The release path in `compiler/tep_llvm/src/emit/ranges.rs` inspects the

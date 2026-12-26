@@ -1,0 +1,54 @@
+import std.env
+import std.fs
+import std.io
+
+fn observe(path: &str, cap: usize, limit: usize) -> Result[(), io.Error]:
+    var reader = io.BufReader.with_capacity(fs.open(path)?, cap)
+    while true:
+        var record: Result[Option[String], io.Error] = Ok(None)
+        if limit == usize.MAX:
+            record = reader.read_line()
+        else:
+            record = reader.read_line_limited(limit)
+        match record:
+            case Ok(line):
+                match line:
+                    case Some(s):
+                        print(f"line {s.len()} {s}")
+                    case None:
+                        break
+            case Err(e):
+                print(f"error {e.code()}")
+        if cap % 2 == 0:
+            print(reader.seek_from(io.SeekFrom.Current(0))?)
+    return Ok(())
+
+fn main() -> Result[(), io.Error]:
+    let args = env.args()?
+    for i in 1..args.len():
+        let path = args[i].as_str()
+        let bytes = fs.read_bytes(path)?
+        let capacities: [usize; 7] = [1, 2, 3, 7, 16, 127, 8192]
+        for cap in capacities:
+            var w = io.BufWriter.with_capacity(fs.create("copy")?, cap)
+            var pos: usize = 0
+            while pos < bytes.len():
+                var end = pos + pos % 13 + 1
+                if end > bytes.len():
+                    end = bytes.len()
+                if pos % 2 == 0:
+                    pos += w.write(&bytes[pos..end])?
+                else:
+                    w.write_all(&bytes[pos..end])?
+                    pos = end
+            w.into_inner()?.close()?
+            var r = io.BufReader.with_capacity(fs.open("copy")?, cap)
+            assert(r.read(0)?.is_empty())
+            let copy = r.read_exact(bytes.len())?
+            for j in 0..copy.len():
+                assert(copy[j] == bytes[j])
+            assert(r.read_byte()?.is_none())
+            let limits: [usize; 7] = [0, 1, 2, 5, 15, 31, usize.MAX]
+            for limit in limits:
+                observe(path, cap, limit)?
+    return Ok(())

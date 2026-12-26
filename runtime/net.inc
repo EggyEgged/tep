@@ -115,12 +115,60 @@ static int net_set_nonblock(int fd, int enabled) {
 
 #endif
 
+// Keep a single numeric endpoint on the calling thread. A DNS result is
+// still owned by getaddrinfo and must be released using its matching API.
+typedef struct {
+    struct addrinfo *first;
+#ifdef __linux__
+    struct addrinfo literal;
+    union { struct sockaddr_in v4; struct sockaddr_in6 v6; } addr;
+#endif
+} NetAddresses;
+
+static void net_addresses_free(NetAddresses *list) {
+#ifdef __linux__
+    if (list->first == &list->literal) return;
+#endif
+    freeaddrinfo(list->first);
+}
+
 static int resolve_host(const unsigned char *host, size_t len, uint64_t port,
-                        int type, struct addrinfo **addresses) {
+                        int type, NetAddresses *addresses) {
 #ifdef _WIN32
     if (!InitOnceExecuteOnce(&winsock_once, start_winsock, NULL, NULL)) return EIO;
 #endif
     if (port > 65535 || !len) return EINVAL;
+#ifdef __linux__
+    // inet_pton accepts only literal addresses. Leave scoped IPv6, legacy
+    // IPv4 spellings and all other names to the system resolver unchanged.
+    if (len < INET6_ADDRSTRLEN && !memchr(host, 0, len)) {
+        char text[INET6_ADDRSTRLEN];
+        memcpy(text, host, len);
+        text[len] = 0;
+        struct sockaddr_in *v4 = &addresses->addr.v4;
+        struct sockaddr_in6 *v6 = &addresses->addr.v6;
+        int family = memchr(host, ':', len) ? AF_INET6 : AF_INET;
+        memset(&addresses->addr, 0, sizeof(addresses->addr));
+        void *ip = family == AF_INET ? (void *)&v4->sin_addr : (void *)&v6->sin6_addr;
+        if (inet_pton(family, text, ip) == 1) {
+            if (family == AF_INET) {
+                v4->sin_family = AF_INET;
+                v4->sin_port = htons((uint16_t)port);
+            } else {
+                v6->sin6_family = AF_INET6;
+                v6->sin6_port = htons((uint16_t)port);
+            }
+            addresses->literal = (struct addrinfo){
+                .ai_family = family, .ai_socktype = type,
+                .ai_protocol = type == SOCK_DGRAM ? IPPROTO_UDP : IPPROTO_TCP,
+                .ai_addr = (struct sockaddr *)&addresses->addr,
+                .ai_addrlen = family == AF_INET ? sizeof(*v4) : sizeof(*v6)
+            };
+            addresses->first = &addresses->literal;
+            return 0;
+        }
+    }
+#endif
     char *name;
     int error = terminated(host, len, &name);
     if (error) return error;
@@ -128,7 +176,7 @@ static int resolve_host(const unsigned char *host, size_t len, uint64_t port,
     snprintf(service, sizeof service, "%u", (unsigned)port);
     struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = type,
                              .ai_flags = AI_NUMERICSERV};
-    int rc = getaddrinfo(name, service, &hints, addresses);
+    int rc = getaddrinfo(name, service, &hints, &addresses->first);
 #ifdef _WIN32
     if (rc) error = EADDRNOTAVAIL;
 #else
@@ -140,11 +188,11 @@ static int resolve_host(const unsigned char *host, size_t len, uint64_t port,
 
 static int open_socket(const unsigned char *host, size_t len, uint64_t port,
                        int type, int server, uint64_t *out) {
-    struct addrinfo *addresses;
+    NetAddresses addresses;
     int error = resolve_host(host, len, port, type, &addresses);
     if (error) return error;
     error = EADDRNOTAVAIL;
-    for (struct addrinfo *a = addresses; a; a = a->ai_next) {
+    for (struct addrinfo *a = addresses.first; a; a = a->ai_next) {
         TepSocket fd = tep_socket(a->ai_family, type, a->ai_protocol, 0);
         if (fd == NET_INVALID) { error = net_error(); continue; }
         if (server && type == SOCK_STREAM) {
@@ -162,17 +210,17 @@ static int open_socket(const unsigned char *host, size_t len, uint64_t port,
         error = net_error();
         net_close(fd);
     }
-    freeaddrinfo(addresses);
+    net_addresses_free(&addresses);
     return error;
 }
 
 static int connect_tcp_deadline(const unsigned char *host, size_t len, uint64_t port,
                                 uint64_t deadline, int keep_nonblock, TepSocket *out_fd) {
-    struct addrinfo *addresses;
+    NetAddresses addresses;
     int error = resolve_host(host, len, port, SOCK_STREAM, &addresses);
     if (error) return error;
     error = EADDRNOTAVAIL;
-    for (struct addrinfo *a = addresses; a; a = a->ai_next) {
+    for (struct addrinfo *a = addresses.first; a; a = a->ai_next) {
         if (deadline != UINT64_MAX) {
             int rem;
             int derr = net_remaining_ms(deadline, &rem);
@@ -202,7 +250,7 @@ static int connect_tcp_deadline(const unsigned char *host, size_t len, uint64_t 
         net_close(fd);
         if (error == ETIMEDOUT) break;
     }
-    freeaddrinfo(addresses);
+    net_addresses_free(&addresses);
     return error;
 }
 
@@ -344,22 +392,48 @@ int tep_rt_send(uint64_t fd, const unsigned char *data, size_t n) {
     }
     return 0;
 }
+// One native gather write. Never report more than a representable ssize_t
+// or Winsock send length. The caller owns both slices and handles short writes.
+int tep_rt_send_pair(uint64_t fd, const unsigned char *a, size_t an,
+                     const unsigned char *b, size_t bn, size_t *out) {
+    if (fd == TEP_CLOSED_FD) return EBADF;
+    if (!an && !bn) { *out = 0; return 0; }
+    if (an > INT_MAX) an = INT_MAX;
+    if (bn > INT_MAX - an) bn = INT_MAX - an;
+    for (;;) {
+#ifdef _WIN32
+        WSABUF parts[2] = {{(ULONG)an, (char *)a}, {(ULONG)bn, (char *)b}};
+        DWORD sent = 0;
+        int rc = WSASend(net_socket_id(fd), parts, 2, &sent, 0, NULL, NULL);
+        ssize_t k = rc ? -1 : (ssize_t)sent;
+#else
+        struct iovec parts[2] = {{(void *)a, an}, {(void *)b, bn}};
+        struct msghdr msg = {.msg_iov = parts, .msg_iovlen = 2};
+        ssize_t k = sendmsg(net_socket_id(fd), &msg, NET_NO_SIGNAL);
+#endif
+        if (k < 0 && net_error() == EINTR) continue;
+        if (k <= 0) return k ? net_io_error() : EPIPE;
+        *out = (size_t)k;
+        return 0;
+    }
+}
+
 int tep_rt_send_to(uint64_t fd, const unsigned char *data, size_t n,
                    const unsigned char *host, size_t len, uint64_t port) {
     if (fd == TEP_CLOSED_FD) return EBADF;
-    struct addrinfo *addresses;
+    NetAddresses addresses;
     if (n > INT_MAX) return EMSGSIZE;
     int error = resolve_host(host, len, port, SOCK_DGRAM, &addresses);
     if (error) return error;
     error = EADDRNOTAVAIL;
-    for (struct addrinfo *a = addresses; a; a = a->ai_next) {
+    for (struct addrinfo *a = addresses.first; a; a = a->ai_next) {
         ssize_t k;
         do { k = sendto(net_socket_id(fd), (const void *)data, n, NET_NO_SIGNAL, a->ai_addr, a->ai_addrlen); }
         while (k < 0 && net_error() == EINTR);
         if (k >= 0) { error = (size_t)k == n ? 0 : EIO; break; }
         error = net_io_error();
     }
-    freeaddrinfo(addresses);
+    net_addresses_free(&addresses);
     return error;
 }
 
@@ -443,6 +517,59 @@ int tep_rt_datagram_from(uint64_t fd, size_t limit, TepDatagram *out) {
     return finish_datagram(out, err);
 }
 
+// Number of bytes to consume from this peek, or zero for an incomplete
+// header. Only three starts can straddle the boundary. Inspect them before
+// scanning the contiguous span, so the first terminator always wins.
+static size_t net_header_end(const TepBuffer *head, const unsigned char *peek, size_t n) {
+    static const unsigned char end[] = "\r\n\r\n";
+    for (size_t tail = head->len < 3 ? head->len : 3; tail; --tail) {
+        if (n >= 4 - tail && !memcmp(head->data + head->len - tail, end, tail) &&
+            !memcmp(peek, end + tail, 4 - tail))
+            return 4 - tail;
+    }
+    size_t pos = 0;
+    while (n - pos >= 4) {
+        const unsigned char *p = memchr(peek + pos, '\r', n - pos - 3);
+        if (!p) break;
+        pos = (size_t)(p - peek);
+        if (!memcmp(p, end, 4)) return pos + 4;
+        ++pos;
+    }
+    return 0;
+}
+
+// Do not change O_NONBLOCK on an open file description potentially shared
+// by several owners. A timed read on POSIX parks only when the socket would
+// block. Recheck the same absolute deadline after any interruption or wake.
+static int net_recv_header(TepSocket fd, unsigned char *dst, size_t n, int flags,
+                           uint64_t deadline, size_t *count) {
+    for (;;) {
+        if (deadline != UINT64_MAX) {
+#if defined(MSG_DONTWAIT) && !defined(_WIN32)
+            int rem;
+            int error = net_remaining_ms(deadline, &rem);
+            flags |= MSG_DONTWAIT;
+#else
+            int error = net_poll_fd(fd, POLLIN, deadline);
+#endif
+            if (error) return error;
+        }
+        ssize_t k = recv(fd, (void *)dst, n, flags);
+        if (k > 0) { *count = (size_t)k; return 0; }
+        if (!k) return ECONNRESET;
+        int error = net_error();
+        if (error == EINTR) continue;
+#if defined(MSG_DONTWAIT) && !defined(_WIN32)
+        if (deadline != UINT64_MAX && (error == EAGAIN || error == EWOULDBLOCK)) {
+            error = net_poll_fd(fd, POLLIN, deadline);
+            if (!error) continue;
+            return error;
+        }
+#endif
+        return net_io_error();
+    }
+}
+
 // Read exact HTTP header block up to "\r\n\r\n" using chunked MSG_PEEK + recv
 // so trailing body bytes remain untouched in the kernel receive queue.
 static int headers_impl(uint64_t fd, size_t limit, uint64_t deadline, TepBuffer *out) {
@@ -453,40 +580,19 @@ static int headers_impl(uint64_t fd, size_t limit, uint64_t deadline, TepBuffer 
     while (out->len < limit) {
         size_t want = limit - out->len;
         if (want > sizeof peek) want = sizeof peek;
-        if (deadline != UINT64_MAX) {
-            int perr = net_poll_fd(net_socket_id(fd), POLLIN, deadline);
-            if (perr) return finish_bytes(out, 0, perr);
-        }
-        ssize_t n;
-        do { n = recv(net_socket_id(fd), (void *)(peek), want, MSG_PEEK); } while (n < 0 && net_error() == EINTR);
-        if (n <= 0) return finish_bytes(out, 0, n ? net_io_error() : ECONNRESET);
-        size_t tail_len = out->len < 3 ? out->len : 3;
-        unsigned char tail[3];
-        if (tail_len) memcpy(tail, out->data + out->len - tail_len, tail_len);
-        size_t total = tail_len + (size_t)n;
-        size_t found_end = 0;
-        for (size_t i = 0; i + 4 <= total; ++i) {
-            unsigned char b0 = i < tail_len ? tail[i] : peek[i - tail_len];
-            unsigned char b1 = i + 1 < tail_len ? tail[i + 1] : peek[i + 1 - tail_len];
-            unsigned char b2 = i + 2 < tail_len ? tail[i + 2] : peek[i + 2 - tail_len];
-            unsigned char b3 = i + 3 < tail_len ? tail[i + 3] : peek[i + 3 - tail_len];
-            if (b0 == '\r' && b1 == '\n' && b2 == '\r' && b3 == '\n') {
-                found_end = (i + 4) - tail_len;
-                break;
-            }
-        }
-        size_t consume = found_end ? found_end : (size_t)n;
+        size_t n;
+        int error = net_recv_header(net_socket_id(fd), peek, want, MSG_PEEK, deadline, &n);
+        if (error) return finish_bytes(out, 0, error);
+        size_t found_end = net_header_end(out, peek, n);
+        size_t consume = found_end ? found_end : n;
         if (!grow(out, consume, 1)) return finish_bytes(out, 0, ENOMEM);
         size_t got = 0;
         while (got < consume) {
-            if (deadline != UINT64_MAX) {
-                int perr = net_poll_fd(net_socket_id(fd), POLLIN, deadline);
-                if (perr) return finish_bytes(out, 0, perr);
-            }
-            ssize_t k = recv(net_socket_id(fd), (void *)(out->data + out->len + got), consume - got, 0);
-            if (k < 0 && net_error() == EINTR) continue;
-            if (k <= 0) return finish_bytes(out, 0, k ? net_io_error() : ECONNRESET);
-            got += (size_t)k;
+            size_t k;
+            error = net_recv_header(net_socket_id(fd), out->data + out->len + got,
+                                    consume - got, 0, deadline, &k);
+            if (error) return finish_bytes(out, 0, error);
+            got += k;
         }
         out->len += consume;
         if (found_end) return finish_bytes(out, 1, 0);

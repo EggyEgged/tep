@@ -1,0 +1,35 @@
+import std.sync
+import std.task
+
+async fn result(value: sync.Arc[String]) -> sync.Arc[String]:
+    await task.yield_now()
+    let stored = task.yield_now()
+    await stored
+    await task.yield_now()
+    return value
+
+async fn pending(value: sync.Arc[String]):
+    await task.yield_now()
+    panic("cancelled child resumed")
+
+async fn exercise():
+    let marker = sync.Arc.new(String.from("kept"))
+    let handle = task.spawn(pending(marker.clone()))
+    # On this single-thread runtime one root yield must run the child once.
+    await task.yield_now()
+    handle.cancel()
+    await task.yield_now()
+    assert(handle.is_finished())
+    assert(marker.strong_count() == 1)
+
+    let first = task.spawn(result(marker.clone()))
+    let second = task.spawn(result(marker.clone()))
+    let saved = first.join()
+    let a = await second.join()
+    let b = await saved
+    assert(marker.strong_count() == 3)
+    assert((*a).as_str() == "kept")
+    assert((*b).as_str() == "kept")
+
+fn main():
+    task.block_on(exercise())

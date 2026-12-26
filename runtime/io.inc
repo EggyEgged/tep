@@ -61,20 +61,19 @@ static int terminated(const unsigned char *s, size_t n, char **name) {
 }
 
 static int finish_bytes(TepBuffer *out, int text, int error) {
-    if (!error && text) {
-        size_t i = 0;
-        while (i < out->len) {
-            if (decode(out->data, out->len, &i) == UINT32_MAX) {
-                error = EILSEQ;
-                break;
-            }
-        }
-    }
+    if (!error && text && !tep_rt_valid_utf8(out->data, out->len)) error = EILSEQ;
     if (error) {
         tep_rt_free(out->data);
         tep_rt_buffer(out, 0, 1);
     }
     return error;
+}
+
+// Search raw bytes before validation. A scalar (or CRLF) may span refills.
+int tep_rt_line_span(const unsigned char *data, size_t n, size_t *out) {
+    const unsigned char *lf = n ? memchr(data, '\n', n) : NULL;
+    *out = lf ? (size_t)(lf - data) : n;
+    return 0;
 }
 
 int tep_rt_decode_output(const unsigned char *data, size_t n, TepBuffer *out) {
@@ -421,12 +420,55 @@ int tep_rt_write_atomic(const unsigned char *p, size_t n, const unsigned char *d
 #endif
 #endif
 #include <locale.h>
+#include <float.h>
 #include <math.h>
+// Integers up to 2^53 fit exactly in binary64. So do 10^0 through 10^22
+// (5^22 fits in the significand). One multiply or divide therefore rounds
+// just once. Leave extended evaluation and all boundary cases to libc.
+#if FLT_RADIX == 2 && DBL_MANT_DIG == 53 && FLT_EVAL_METHOD == 0
+static int short_decimal(const unsigned char *s, size_t n, double *out) {
+    static const double power[] = {
+        1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+    };
+    int negative = s[0] == '-';
+    size_t i = negative || s[0] == '+';
+    size_t start = i;
+    uint64_t mantissa = 0;
+    while (i < n && (unsigned)(s[i] - '0') < 10)
+        mantissa = mantissa * 10 + (s[i++] - '0');
+    int scale = 0;
+    if (i < n && s[i] == '.') {
+        size_t point = ++i;
+        while (i < n && (unsigned)(s[i] - '0') < 10)
+            mantissa = mantissa * 10 + (s[i++] - '0');
+        if (i == start + 1) return 0;
+        scale = (int)point - (int)i;
+    } else if (i == start) return 0;
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        ++i;
+        int minus = i < n && s[i] == '-';
+        if (i < n && (minus || s[i] == '+')) ++i;
+        if (i == n || n - i > 2) return 0;
+        int e = 0;
+        while (i < n && (unsigned)(s[i] - '0') < 10)
+            e = e * 10 + (s[i++] - '0');
+        scale += minus ? -e : e;
+    }
+    if (i != n || scale < -22 || scale > 22 || mantissa > (UINT64_C(1) << 53)) return 0;
+    double value = (double)(int64_t)mantissa;
+    if (negative) value = -value;
+    *out = scale < 0 ? value / power[-scale] : value * power[scale];
+    return 1;
+}
+#endif
+
 // Restrict strtod to finite decimal forms accepted by the checked oracle.
 // Use a per-call C locale without changing the caller's locale.
-int tep_rt_parse_f64(const unsigned char *s, size_t n, double *out) {
-    *out = 0;
-    if (!n) return 0;
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static int parse_long_decimal(const unsigned char *s, size_t n, double *out) {
     for (size_t i = 0; i < n; ++i)
         if (!(s[i] >= '0' && s[i] <= '9') && s[i] != '+' && s[i] != '-' &&
             s[i] != '.' && s[i] != 'e' && s[i] != 'E') return 0;
@@ -461,6 +503,16 @@ int tep_rt_parse_f64(const unsigned char *s, size_t n, double *out) {
     if (ok) *out = number;
     if (copy != local) free(copy);
     return ok;
+}
+
+int tep_rt_parse_f64(const unsigned char *s, size_t n, double *out) {
+    *out = 0;
+    if (!n) return 0;
+#if FLT_RADIX == 2 && DBL_MANT_DIG == 53 && FLT_EVAL_METHOD == 0
+    // Even 19 digits of all nines cannot overflow the unsigned accumulator.
+    if (n <= 19 && short_decimal(s, n, out)) return 1;
+#endif
+    return parse_long_decimal(s, n, out);
 }
 
 // File owns a single close-on-exec descriptor. No C pointer crosses into tep.

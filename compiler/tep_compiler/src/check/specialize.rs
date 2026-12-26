@@ -147,6 +147,20 @@ impl Work {
         }
         let symbol = format!("__instance{}_{}", self.instances.len(), name);
         let sig = world.functions[name].instantiate(world, subs, span)?;
+        // Record provenance here instead of matching a generated symbol in
+        // the backend. No custom comparison, drop glue or stability payload.
+        if matches!(name, "Vec.sort" | "Vec.sort_unstable" | "Vec.dedup")
+            && world.builtin_methods.contains(name)
+            && let [Ty::Ref(true, vec)] = sig.args.as_slice()
+            && vec.is_adt("Vec")
+            && let Some(Ty::Int(int)) = vec.sequence_item()
+            && int.bits <= 64
+        {
+            let operation = if name == "Vec.dedup" { "dedup" } else { "sort" };
+            world
+                .integer_vectors
+                .insert(symbol.clone(), (operation, *int));
+        }
         world.functions.insert(symbol.clone(), sig);
         world.items.insert(symbol.clone(), item.clone());
         let ItemKind::Function(f) = &world.items[name].kind else {
